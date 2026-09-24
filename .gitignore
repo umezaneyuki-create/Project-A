@@ -1,0 +1,23 @@
+# Node.js dependencies
+node_modules/
+
+# Local / temporary work area
+.artifact-work/
+
+# Generated preview images
+*_preview.png
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# Office temporary files
+~$*.xlsx
+~$*.docx
+~$*.pptx
+
+# Temporary / backup files
+*.tmp
+*.temp
+*.bak
+*.log
