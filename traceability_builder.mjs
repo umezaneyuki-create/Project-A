@@ -45,7 +45,7 @@ const br = parseTable(brMd, 'BR', 5).map(x => ({type:'BR', id:x.id, category:x.v
 const fr = parseTable(frMd, 'FR', 6).map(x => ({type:'FR', id:x.id, category:x.values[0], related:x.values[1], requirement:x.values[2], notes:x.values[3] || '', source:'04_FR.md', status:'確定'}));
 const nfr = parseTable(nfrMd, 'NFR', 5).map(x => ({type:'NFR', id:x.id, category:x.values[0], requirement:x.values[1], notes:x.values[2] || '', source:'05_NFR.md', status:'確定'}));
 const dr = parseTable(drMd, 'DR', 6).map(x => ({type:'DR', id:x.id, category:x.values[0], related:x.values[1], requirement:x.values[2], notes:x.values[3] || '', source:'06_DR.md', status:'確定'}));
-if (br.length!==19 || fr.length!==113 || nfr.length!==50 || dr.length!==59) throw new Error(`Counts: ${br.length}/${fr.length}/${nfr.length}/${dr.length}`);
+if (br.length!==19 || fr.length!==115 || nfr.length!==50 || dr.length!==59) throw new Error(`Counts: ${br.length}/${fr.length}/${nfr.length}/${dr.length}`);
 const requirements = [...br,...fr,...nfr,...dr];
 const reqIds = new Set(requirements.map(r=>r.id));
 
@@ -72,7 +72,7 @@ readme.getRange('A1:B10').values = [
   ['プロジェクト','Project A'],
   ['目的','要件間の追跡可能性を管理する'],
   ['現在の対象','BR / FR / NFR / DR'],
-  ['BR','19件'],['FR','113件'],['NFR','50件'],['DR','59件'],
+  ['BR','19件'],['FR','115件'],['NFR','50件'],['DR','59件'],
   ['正本','ローカル移行確定済み要件文書']
 ];
 readme.getRange('A11:B12').values = [['更新原則','推測で関連付けを追加しない'],['将来拡張','Entity / Attribute / UI / Test']];
@@ -113,7 +113,7 @@ coverageSheet.getRange(`E2:E${coverageRows.length+1}`).conditionalFormats.add('c
 coverageSheet.getRange(`E2:E${coverageRows.length+1}`).conditionalFormats.add('containsText',{text:'要確認',format:{fill:'#FFF2CC',font:{color:'#9C6500',bold:true}}});
 
 const checkLabels = [
-  ['CHK-01','BR件数 = 19',''],['CHK-02','FR件数 = 113',''],['CHK-03','NFR件数 = 50',''],['CHK-04','DR件数 = 59',''],
+  ['CHK-01','BR件数 = 19',''],['CHK-02','FR件数 = 115',''],['CHK-03','NFR件数 = 50',''],['CHK-04','DR件数 = 59',''],
   ['CHK-05','BR孤立 = 0件',''],['CHK-06','FRのBR未関連 = 0件',''],['CHK-07','DRの上流未関連 = 0件',''],['CHK-08','存在しないIDへのリンク = 0件',''],['CHK-09','重複リンク = 0件',''],['CHK-10','ID重複 = 0件','']
 ];
 checksSheet.getRange('A1:D11').values = [['Check_ID','Check','Value','Result'],...checkLabels];
@@ -121,7 +121,7 @@ setupTable(checksSheet,'A1:D11','ChecksTable'); checksSheet.freezePanes.freezeRo
 const reqEnd = reqRows.length+1, covEnd = coverageRows.length+1;
 const formulas = [
   [`=COUNTIF(Requirements!$A$2:$A$${reqEnd},"BR")`,'=IF(C2=19,"OK","ERROR")'],
-  [`=COUNTIF(Requirements!$A$2:$A$${reqEnd},"FR")`,'=IF(C3=113,"OK","ERROR")'],
+  [`=COUNTIF(Requirements!$A$2:$A$${reqEnd},"FR")`,'=IF(C3=115,"OK","ERROR")'],
   [`=COUNTIF(Requirements!$A$2:$A$${reqEnd},"NFR")`,'=IF(C4=50,"OK","ERROR")'],
   [`=COUNTIF(Requirements!$A$2:$A$${reqEnd},"DR")`,'=IF(C5=59,"OK","ERROR")'],
   [`=COUNTIFS(Coverage!$A$2:$A$${covEnd},"BR",Coverage!$E$2:$E$${covEnd},"要確認")`,'=IF(C6=0,"OK","要確認")'],

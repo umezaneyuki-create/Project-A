@@ -56,7 +56,7 @@ for (const s of specs) parsed[s.type]=parseTable(await fs.readFile(`${reqDir}/${
 const reqs=[];
 for (const s of specs) for (const r of parsed[s.type].rows) reqs.push({type:s.type,id:r[s.idKey],category:r[s.catKey],requirement:r[s.reqKey],notes:r[s.noteKey]||"",source:s.file,status:"確定"});
 const reqMap=new Map(reqs.map(r=>[r.id,r]));
-if (reqs.length!==241) throw new Error(`requirements count ${reqs.length}`);
+if (reqs.length!==243) throw new Error(`requirements count ${reqs.length}`);
 const links=[];
 for (const r of parsed.FR.rows) {
   for (const fromId of collectRefs(r["関連BR"]||"", new Set(["BR"]))) {
@@ -88,7 +88,7 @@ const checks=wb.worksheets.add("Checks");
 for (const sh of [readme,requirements,linkSheet,coverage,checks]) { sh.showGridLines=false; sh.getRange("A1:Z1000").format.font={name:"Aptos",size:10,color:"#1F2937"}; }
 
 readme.getRange("A1:B12").values=[
- ["項目","内容"],["ファイル名","traceability.xlsx"],["プロジェクト","Project A"],["目的","要件間の追跡可能性を管理する"],["現在の対象","BR / FR / NFR / DR"],["BR","19件"],["FR","113件"],["NFR","50件"],["DR","59件"],["正本","ローカル移行確定済み要件文書"],["更新原則","推測で関連付けを追加しない"],["将来拡張","Entity / Attribute / UI / Test"]
+ ["項目","内容"],["ファイル名","traceability.xlsx"],["プロジェクト","Project A"],["目的","要件間の追跡可能性を管理する"],["現在の対象","BR / FR / NFR / DR"],["BR","19件"],["FR","115件"],["NFR","50件"],["DR","59件"],["正本","ローカル移行確定済み要件文書"],["更新原則","推測で関連付けを追加しない"],["将来拡張","Entity / Attribute / UI / Test"]
 ];
 
 requirements.getRange("A1:G1").values=[["Type","ID","Category","Requirement","Notes","Source","Status"]];
@@ -110,16 +110,16 @@ coverage.tables.add(`A1:E${reqs.length+1}`,true,"CoverageTable");
 
 checks.getRange("A1:D1").values=[["Check_ID","Check","Result","Detail"]];
 checks.getRange("A2:B11").values=[
- ["CHK-01","BR件数 = 19"],["CHK-02","FR件数 = 113"],["CHK-03","NFR件数 = 50"],["CHK-04","DR件数 = 59"],["CHK-05","BR孤立 = 0件"],["CHK-06","FRのBR未関連 = 0件"],["CHK-07","DRの上流未関連 = 0件"],["CHK-08","存在しないIDへのリンク = 0件"],["CHK-09","重複リンク = 0件"],["CHK-10","ID重複 = 0件"]
+ ["CHK-01","BR件数 = 19"],["CHK-02","FR件数 = 115"],["CHK-03","NFR件数 = 50"],["CHK-04","DR件数 = 59"],["CHK-05","BR孤立 = 0件"],["CHK-06","FRのBR未関連 = 0件"],["CHK-07","DRの上流未関連 = 0件"],["CHK-08","存在しないIDへのリンク = 0件"],["CHK-09","重複リンク = 0件"],["CHK-10","ID重複 = 0件"]
 ];
 checks.getRange("D2:D11").values=[["RequirementsのBR件数"],["RequirementsのFR件数"],["RequirementsのNFR件数"],["RequirementsのDR件数"],["CoverageでBRかつ下流0"],["CoverageでFRかつ上流0"],["CoverageでDRかつ上流0"],["Linksの参照先/元ID存在確認"],["Linksの関係重複確認"],["RequirementsのID重複確認"]];
-checks.getRange("C2").formulas=[[`=IF(COUNTIF(Requirements!$A$2:$A$242,\"BR\")=19,\"OK\",\"ERROR\")`]];
-checks.getRange("C3").formulas=[[`=IF(COUNTIF(Requirements!$A$2:$A$242,\"FR\")=113,\"OK\",\"ERROR\")`]];
-checks.getRange("C4").formulas=[[`=IF(COUNTIF(Requirements!$A$2:$A$242,\"NFR\")=50,\"OK\",\"ERROR\")`]];
-checks.getRange("C5").formulas=[[`=IF(COUNTIF(Requirements!$A$2:$A$242,\"DR\")=59,\"OK\",\"ERROR\")`]];
-checks.getRange("C6").formulas=[[`=IF(COUNTIFS(Coverage!$A$2:$A$242,\"BR\",Coverage!$D$2:$D$242,0)=0,\"OK\",\"要確認\")`]];
-checks.getRange("C7").formulas=[[`=IF(COUNTIFS(Coverage!$A$2:$A$242,\"FR\",Coverage!$C$2:$C$242,0)=0,\"OK\",\"要確認\")`]];
-checks.getRange("C8").formulas=[[`=IF(COUNTIFS(Coverage!$A$2:$A$242,\"DR\",Coverage!$C$2:$C$242,0)=0,\"OK\",\"要確認\")`]];
+checks.getRange("C2").formulas=[[`=IF(COUNTIF(Requirements!$A$2:$A$244,\"BR\")=19,\"OK\",\"ERROR\")`]];
+checks.getRange("C3").formulas=[[`=IF(COUNTIF(Requirements!$A$2:$A$244,\"FR\")=115,\"OK\",\"ERROR\")`]];
+checks.getRange("C4").formulas=[[`=IF(COUNTIF(Requirements!$A$2:$A$244,\"NFR\")=50,\"OK\",\"ERROR\")`]];
+checks.getRange("C5").formulas=[[`=IF(COUNTIF(Requirements!$A$2:$A$244,\"DR\")=59,\"OK\",\"ERROR\")`]];
+checks.getRange("C6").formulas=[[`=IF(COUNTIFS(Coverage!$A$2:$A$244,\"BR\",Coverage!$D$2:$D$244,0)=0,\"OK\",\"要確認\")`]];
+checks.getRange("C7").formulas=[[`=IF(COUNTIFS(Coverage!$A$2:$A$244,\"FR\",Coverage!$C$2:$C$244,0)=0,\"OK\",\"要確認\")`]];
+checks.getRange("C8").formulas=[[`=IF(COUNTIFS(Coverage!$A$2:$A$244,\"DR\",Coverage!$C$2:$C$244,0)=0,\"OK\",\"要確認\")`]];
 // ID existence is checked with COUNTIF against Requirements IDs on both ends
 checks.getRange("C9").formulas=[[`=IF(${invalidLinkCount}=0,\"OK\",\"ERROR\")`]];
 checks.getRange("C10").formulas=[[`=IF(${duplicateLinkCount}=0,\"OK\",\"ERROR\")`]];
