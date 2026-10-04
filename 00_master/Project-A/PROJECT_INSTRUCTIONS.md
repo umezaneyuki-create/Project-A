@@ -40,7 +40,7 @@ Project A に関する作業を開始するときは、
 1. `README.md`
 2. `PROJECT_INSTRUCTIONS.md`
 3. `DECISIONS.md`
-4. `00_master/Project-A_master.xlsx`
+4. `00_master/Project-A_master.xlsm`
 5. 各工程の確定済み Markdown ファイル
 6. `CHANGELOG.md`
 7. 現在のチャット内で明示された確定事項
@@ -115,7 +115,7 @@ DECISIONS.md を参照する。
 CHANGELOG.md には変更事実を簡潔に記録する。
 
 
-### 00_master/Project-A_master.xlsx
+### 00_master/Project-A_master.xlsm
 
 Project A の要件情報に関するローカル正本の一つとする。
 
@@ -130,7 +130,7 @@ Project A の要件情報に関するローカル正本の一つとする。
 - トレーサビリティに関わる情報
 
 要件番号・件数・関連要件について判断する場合は、
-原則として `00_master/Project-A_master.xlsx` を確認する。
+原則として `00_master/Project-A_master.xlsm` を確認する。
 
 
 ### 各工程の Markdown ファイル
@@ -211,7 +211,7 @@ Project A では、
 
 ### 要件情報
 
-以下は `_master.xlsx` を原則として正本とする。
+以下は `_master.xlsm` を原則として正本とする。
 
 - 業務要件 BR
 - 機能要件 FR
@@ -261,7 +261,7 @@ CHANGELOG.md には変更事実を簡潔に記録する。
 ### ローカル正本とChatGPT情報源
 
 Project Aでは、`C:\Project A\` 配下のユーザー承認済み最新版を現行正本とする。
-情報の種類ごとの正本は、要件情報については `00_master/Project-A_master.xlsx`、
+情報の種類ごとの正本は、要件情報については `00_master/Project-A_master.xlsm`、
 設計判断については `DECISIONS.md`、各工程の詳細については対応する確定済み成果物とする。
 
 ChatGPTの「Project A｜設計・レビュー」プロジェクトに登録する情報源は、
@@ -457,7 +457,7 @@ Codexは、ユーザー承認済みの内容に基づいてChatGPTが整理し�
 - PROJECT_INSTRUCTIONS.md
 - README.md
 - DECISIONS.md
-- 00_master/Project-A_master.xlsx
+- 00_master/Project-A_master.xlsm
 - 関連する Markdown・Excel ファイル
 - CHANGELOG.md
 - ChatGPTから引き継がれた作業指示
@@ -560,7 +560,7 @@ Project A では、
 - README.md の記載が現状と一致しているか
 - DECISIONS.md に重要な設計判断が記録されているか
 - CHANGELOG.md に変更履歴が記録されているか
-- `_master.xlsx` と関連 Markdown の内容が一致しているか
+- `_master.xlsm` と関連 Markdown の内容が一致しているか
 - 採番・件数・参照先に不整合がないか
 - 関連する要件・ER・属性・UIへの影響が反映されているか
 
