@@ -1,3 +1,14 @@
+## 2026-10-26
+
+### A-4「家族・本人アカウント管理」Step 1～4 正本反映
+
+- 承認済み論理UIを `03_ui/screen-list.md` と `DECISIONS.md`（DEC-065）へ反映し、DEC-064の期限停止表示を管理一覧の限定例外として明記。
+- FR-01～04、DR-01～04、No.1・No.2・No.3・No.29・No.32の既存属性・設計ルール、README進捗を同期。要件ID、属性構成、設計ルール行数は維持。
+- `00_master/Project-A_master.xlsm`、`02_data-model/data-dictionary.xlsx`、`01_requirements/traceability.xlsx` の対象既存セルを同期。Linksは407件を維持。
+- 確認：BR 18／FR 110／NFR 50／DR 54／Entity 31／Attribute 317／設計ルール180、Requirements 232／Coverage 232、数式706件。Excel再計算後Checks 10/10 OK、数式エラー0件。マスターの既存シート名・パッケージ部品構成を維持（基準ブックにもVBAプロジェクト部品なし）。
+- 要確認：マスター `属性設計!H6`（No.1「氏名」必要理由）は既存値「利用者本人を識別する。」で、`03_attributes.md` の「記録者・公開者・送信者等を人が識別するため。」と異なる。今回の承認変更範囲外のため維持。
+- `git diff --check` を実施。認証方式、種別訂正の具体的影響判定、No.2固定ロール実レコード、物理保存・競合制御、視覚デザイン等は未確定として維持。Gitコミット・プッシュなし。
+
 ## 2026-10-25
 - 2026-10-26：A-4施設利用者管理の④家族窓口情報・システムアカウント情報、D-1～D-3未設定検知、③関連予定導線を承認事項（DEC-063）として反映。家族・本人アカウントの自動無効化固定条件と期限アクセス制御を追加（DEC-064）。No.1属性を4件追加し、要件・属性設計・ER説明・関連Excel・traceability・READMEを同期。A-4施設利用者管理の論理UI設計完了。A-4管理・設定全体は継続中。
 - 件数：BR 18／FR 110／NFR 50／DR 54／Entity 31／Attribute 317／設計ルール 180。traceability Requirements 232／Links 407／Coverage 232。
