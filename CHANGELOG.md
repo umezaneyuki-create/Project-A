@@ -1,4 +1,6 @@
 ## 2026-10-25
+- 2026-10-26：A-4施設利用者管理の④家族窓口情報・システムアカウント情報、D-1～D-3未設定検知、③関連予定導線を承認事項（DEC-063）として反映。家族・本人アカウントの自動無効化固定条件と期限アクセス制御を追加（DEC-064）。No.1属性を4件追加し、要件・属性設計・ER説明・関連Excel・traceability・READMEを同期。A-4施設利用者管理の論理UI設計完了。A-4管理・設定全体は継続中。
+- 件数：BR 18／FR 110／NFR 50／DR 54／Entity 31／Attribute 317／設計ルール 180。traceability Requirements 232／Links 407／Coverage 232。
 - A-4施設利用者管理③のUI-1・UI-2・V-1・V-2・UI-3・UI-4を正本へ反映（DEC-062）。FR-05/06/08/52/59、DR-09/10、No.4属性・既存日付ルール、マスターExcel、データ辞書、traceability Requirementsを同期。No.37の14曜日入力旧記述を承認済み「未設定から開始」へ訂正。
 - BR 18／FR 110／NFR 50／DR 54／Entity 31／Attribute 313／設計ルール180、traceability Requirements 232／Links 407／Coverage 232、式706件を維持。A-4全体のUI設計は継続中。
 
