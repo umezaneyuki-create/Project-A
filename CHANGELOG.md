@@ -7,6 +7,25 @@
 - Djangoからの`SELECT 1`、開発サーバーのHTTP 200、PostgreSQLのヘルスチェックを確認。業務テーブルは0件、マイグレーション未実行、初期データ未投入。
 - Git登録前安全確認：候補10ファイルで秘密情報の検出なし。ローカル`.env`・`.venv`・生成キャッシュの除外根拠を確認し、`05_app/`に対象外ソースなし。既存Docker環境と未コミット変更2件を保護。コミット・プッシュなし。
 
+### 第49チャット：No.1独自ユーザーモデルと初回DB物理設計
+
+- DEC-110を追加。No.1は`AbstractBaseUser`、BigAutoField主キー、No.2必須FK、No.4任意・一意のOneToOneField、`last_login`等の標準特権列なしとし、No.4利用状態は日付から導出する方針を記録。
+- No.1・No.2・No.4のみの`core.0001_initial`を作成・適用。業務テーブル3件と内部の`django_migrations`表を作成し、業務レコード・初期ロール・アカウント・初期データは未投入。
+- Djangoの構成チェックとマイグレーション差分確認は正常。標準テスト13件が隔離テストDBで成功し、同テストDBは終了後に削除。
+- PostgreSQL 17.11の実DBでカラム・制約・マイグレーション適用を確認。`last_login`、`auth_user`、Django Group／Permission、No.4利用状態列は存在しない。開発DBの業務レコードは0件。
+- 要件・論理データモデル・権限体系・Excel・Traceabilityは変更なし。Gitコミット・プッシュなし。
+
+### 第50チャット：第3作業単位 No.3・No.29・No.30の物理モデル構築
+
+- DEC-111を追加。DEC-090〜094・DEC-097〜110および既存の承認済み要件・属性・権限条件を維持し、No.3の31機能コード・7権限値、No.29の主体と操作者ID条件、No.30の独立性を記録。
+- `core.models`へ`FunctionPermission`、`OperationHistory`、`SystemLog`を追加し、`core.0002_systemlog_functionpermission_operationhistory`を作成・適用。No.3の機能コード・7権限値チェック、ロール＋機能一意制約、PROTECT、No.29の操作種別・主体区分・操作者条件・対象必須制約と複合索引、No.30のログレベル制約・日時索引を設定。
+- PostgreSQL 17.11で業務テーブルが6件になったこと、`core.0001_initial`・`core.0002`の適用、6テーブルのレコード数0を確認。初期ロール・権限値・利用者・履歴・ログの実データは未投入。
+- `manage.py check`、`makemigrations --check --dry-run`を確認し、隔離テストDBで既存分を含む21テストが成功。DB制約、参照保護、JSON保存、検索索引を検証。
+- READMEの進捗を実測に合わせ、`issuance_id`のDB型・NULL可・一意制約はDEC-110で確定済み、UUID v4生成等の実装は後工程とする限定訂正を反映。
+- 対象外の要件・ER・Attribute・UI・Excel・Traceability・`core.0001_initial`は変更なし。Gitコミット・プッシュなし。
+- 第3作業単位の着手時に、`PROJECT_INSTRUCTIONS.md`の正規パスを確認せず、リポジトリ直下のみを検索して未発見と判断した手順上の確認漏れが判明。事後に`00_master/Project-A/PROJECT_INSTRUCTIONS.md`の全文を確認し、今回の承認済み実装内容との矛盾がないことを確認した。
+- 着手時確認漏れは手順違反として記録に残し、設計レビューでは第3作業単位を正式完了と判定した。事後確認は読み取り専用で実施し、追加の実装変更・DB操作・再テストは行っていない。
+
 ## 2026-11-04
 
 ### 第46チャット承認事項の情報源反映

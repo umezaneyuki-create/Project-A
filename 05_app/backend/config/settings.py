@@ -39,9 +39,10 @@ DEBUG = True
 ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
 
 # Keep the bootstrap free of auth, admin, and business models.
-INSTALLED_APPS = []
+INSTALLED_APPS = ["core.apps.CoreConfig"]
 MIDDLEWARE = []
 ROOT_URLCONF = "config.urls"
+AUTH_USER_MODEL = "core.SystemUser"
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",

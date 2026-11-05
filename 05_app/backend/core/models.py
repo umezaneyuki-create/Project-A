@@ -1,0 +1,485 @@
+from django.contrib.auth.base_user import AbstractBaseUser
+from django.core.validators import RegexValidator
+from django.db import models
+from django.db.models import F, Q, Value
+from django.db.models.functions import Trim
+from django.db.models.lookups import Exact
+
+from .managers import SystemUserManager
+
+
+BUSINESS_FUNCTION_CODES = (
+    "HEALTH_RECORD", "BATH_RECORD", "MEAL_RECORD", "WATER_RECORD", "ACTIVITY_RECORD",
+    "ACTIVITY_OBSERVATION", "OTHER_RECORD", "PHOTO_MANAGE", "NOTEBOOK_MANAGE",
+    "MESSAGE_MANAGE", "PHOTO_PUBLISH", "ACTIVITY_PLAN", "MEAL_MENU", "VISIT_CHANGE",
+    "BATH_PLAN", "CALENDAR_EXCEPTION", "STAFF_ACCOUNT", "ROLE_MANAGE",
+    "OPERATION_HISTORY_VIEW", "SYSTEM_LOG_VIEW", "RECORD_DATA_EXPORT",
+    "NOTEBOOK_SYSTEM_SETTING", "FACILITY_OPERATION_SETTING", "BATH_RECORD_SETTING",
+    "FAMILY_EXPIRY_SETTING", "BATH_SLOT_SETTING", "CLIENT_MANAGE", "BASIC_WEEKLY_PLAN",
+    "FAMILY_ACCOUNT", "ACTIVITY_MASTER", "PAST_SCHEDULE_CORRECTION",
+)
+PERMISSION_VALUES = ("ALLOW", "DENY", "NOT_APPLICABLE")
+HISTORY_OPERATION_TYPES = ("登録", "変更", "削除", "状態変更", "関連追加", "関連削除", "確認")
+HISTORY_ACTOR_TYPES = ("システム利用者", "システム")
+SYSTEM_LOG_LEVELS = ("INFO", "WARN", "ERROR")
+
+
+class TimestampedModel(models.Model):
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="作成日時")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="更新日時")
+
+    class Meta:
+        abstract = True
+
+
+class PermissionRole(TimestampedModel):
+    class AccountGroup(models.TextChoices):
+        STAFF = "職員系", "職員系"
+        FAMILY_AND_PERSON = "家族・本人系", "家族・本人系"
+
+    class Status(models.TextChoices):
+        ENABLED = "有効", "有効"
+        DISABLED = "無効", "無効"
+
+    role_name = models.TextField(verbose_name="権限ロール名")
+    description = models.TextField(blank=True, verbose_name="権限ロール説明")
+    target_account_group = models.CharField(
+        max_length=6,
+        choices=AccountGroup,
+        verbose_name="対象アカウントグループ",
+    )
+    status = models.CharField(max_length=2, choices=Status, verbose_name="有効状態")
+
+    class Meta:
+        verbose_name = "権限ロール"
+        verbose_name_plural = "権限ロール"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(target_account_group__in=["職員系", "家族・本人系"]),
+                name="core_role_account_group_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(status__in=["有効", "無効"]),
+                name="core_role_status_values",
+            ),
+            models.CheckConstraint(
+                condition=~Exact(Trim("role_name"), Value("")),
+                name="core_role_name_nonblank",
+            ),
+            models.CheckConstraint(
+                condition=~Exact(Trim("role_name"), Value("家族・本人")),
+                name="core_role_name_reserved_fixed",
+            ),
+            models.UniqueConstraint(
+                Trim("role_name"),
+                name="core_role_name_trimmed_uniq",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        self.role_name = self.role_name.strip()
+        return super().save(*args, **kwargs)
+
+
+class FacilityUser(TimestampedModel):
+    class CareLevel(models.TextChoices):
+        SUPPORT_1 = "要支援1", "要支援1"
+        SUPPORT_2 = "要支援2", "要支援2"
+        CARE_1 = "要介護1", "要介護1"
+        CARE_2 = "要介護2", "要介護2"
+        CARE_3 = "要介護3", "要介護3"
+        CARE_4 = "要介護4", "要介護4"
+        CARE_5 = "要介護5", "要介護5"
+
+    full_name = models.TextField(verbose_name="氏名")
+    name_kana = models.TextField(verbose_name="氏名カナ")
+    date_of_birth = models.DateField(null=True, blank=True, verbose_name="生年月日")
+    gender = models.TextField(blank=True, verbose_name="性別")
+    care_level = models.CharField(max_length=4, choices=CareLevel, verbose_name="要介護度")
+
+    # 利用状態は承認済みの日付属性から導出し、DB列として重複保存しない。
+    start_date = models.DateField(null=True, blank=True, verbose_name="利用開始日")
+    suspension_start_date = models.DateField(null=True, blank=True, verbose_name="休止開始日")
+    resumption_date = models.DateField(null=True, blank=True, verbose_name="利用再開日")
+    end_date = models.DateField(null=True, blank=True, verbose_name="利用終了日")
+
+    contact_name = models.TextField(blank=True, verbose_name="窓口者氏名")
+    contact_relationship = models.TextField(blank=True, verbose_name="本人との続柄")
+    contact_phone = models.CharField(
+        max_length=13,
+        blank=True,
+        validators=[RegexValidator(r"^[0-9-]*$")],
+        verbose_name="窓口電話番号",
+    )
+    contact_email = models.TextField(blank=True, verbose_name="窓口メールアドレス")
+    resident_address = models.TextField(blank=True, verbose_name="利用者住所")
+    contact_address = models.TextField(blank=True, verbose_name="窓口者住所")
+    body_condition = models.TextField(blank=True, verbose_name="身体機能・状態")
+    cognitive_condition = models.TextField(blank=True, verbose_name="認知機能・状態")
+    health_notes = models.TextField(blank=True, verbose_name="健康状態・留意事項")
+    care_notes = models.TextField(blank=True, verbose_name="介助上の注意事項")
+    remarks = models.TextField(blank=True, verbose_name="備考")
+
+    class Meta:
+        verbose_name = "施設利用者"
+        verbose_name_plural = "施設利用者"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(care_level__in=["要支援1", "要支援2", "要介護1", "要介護2", "要介護3", "要介護4", "要介護5"]),
+                name="core_facility_care_level_values",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(suspension_start_date__isnull=True)
+                    | Q(start_date__isnull=True)
+                    | Q(suspension_start_date__gte=F("start_date"))
+                ),
+                name="core_facility_pause_gte_start",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(resumption_date__isnull=True)
+                    | Q(suspension_start_date__isnull=False, resumption_date__gt=F("suspension_start_date"))
+                ),
+                name="core_facility_resume_gt_pause",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(end_date__isnull=True)
+                    | Q(start_date__isnull=True)
+                    | Q(end_date__gte=F("start_date"))
+                ),
+                name="core_facility_end_gte_start",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(suspension_start_date__isnull=True)
+                    | Q(end_date__isnull=True)
+                    | Q(suspension_start_date__lte=F("end_date"))
+                ),
+                name="core_facility_pause_lte_end",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(resumption_date__isnull=True)
+                    | Q(end_date__isnull=True)
+                    | Q(resumption_date__lte=F("end_date"))
+                ),
+                name="core_facility_resume_lte_end",
+            ),
+            models.CheckConstraint(
+                condition=Q(suspension_start_date__isnull=True) | Q(start_date__isnull=False),
+                name="core_facility_pause_requires_start",
+            ),
+            models.CheckConstraint(
+                condition=Q(resumption_date__isnull=True) | Q(suspension_start_date__isnull=False),
+                name="core_facility_resume_requires_pause",
+            ),
+            models.CheckConstraint(
+                condition=Q(contact_phone__regex=r"^[0-9-]*$"),
+                name="core_facility_phone_digits_hyphens",
+            ),
+        ]
+
+
+class FunctionPermission(TimestampedModel):
+    class BusinessFunction(models.TextChoices):
+        HEALTH_RECORD = "HEALTH_RECORD", "HEALTH_RECORD"
+        BATH_RECORD = "BATH_RECORD", "BATH_RECORD"
+        MEAL_RECORD = "MEAL_RECORD", "MEAL_RECORD"
+        WATER_RECORD = "WATER_RECORD", "WATER_RECORD"
+        ACTIVITY_RECORD = "ACTIVITY_RECORD", "ACTIVITY_RECORD"
+        ACTIVITY_OBSERVATION = "ACTIVITY_OBSERVATION", "ACTIVITY_OBSERVATION"
+        OTHER_RECORD = "OTHER_RECORD", "OTHER_RECORD"
+        PHOTO_MANAGE = "PHOTO_MANAGE", "PHOTO_MANAGE"
+        NOTEBOOK_MANAGE = "NOTEBOOK_MANAGE", "NOTEBOOK_MANAGE"
+        MESSAGE_MANAGE = "MESSAGE_MANAGE", "MESSAGE_MANAGE"
+        PHOTO_PUBLISH = "PHOTO_PUBLISH", "PHOTO_PUBLISH"
+        ACTIVITY_PLAN = "ACTIVITY_PLAN", "ACTIVITY_PLAN"
+        MEAL_MENU = "MEAL_MENU", "MEAL_MENU"
+        VISIT_CHANGE = "VISIT_CHANGE", "VISIT_CHANGE"
+        BATH_PLAN = "BATH_PLAN", "BATH_PLAN"
+        CALENDAR_EXCEPTION = "CALENDAR_EXCEPTION", "CALENDAR_EXCEPTION"
+        STAFF_ACCOUNT = "STAFF_ACCOUNT", "STAFF_ACCOUNT"
+        ROLE_MANAGE = "ROLE_MANAGE", "ROLE_MANAGE"
+        OPERATION_HISTORY_VIEW = "OPERATION_HISTORY_VIEW", "OPERATION_HISTORY_VIEW"
+        SYSTEM_LOG_VIEW = "SYSTEM_LOG_VIEW", "SYSTEM_LOG_VIEW"
+        RECORD_DATA_EXPORT = "RECORD_DATA_EXPORT", "RECORD_DATA_EXPORT"
+        NOTEBOOK_SYSTEM_SETTING = "NOTEBOOK_SYSTEM_SETTING", "NOTEBOOK_SYSTEM_SETTING"
+        FACILITY_OPERATION_SETTING = "FACILITY_OPERATION_SETTING", "FACILITY_OPERATION_SETTING"
+        BATH_RECORD_SETTING = "BATH_RECORD_SETTING", "BATH_RECORD_SETTING"
+        FAMILY_EXPIRY_SETTING = "FAMILY_EXPIRY_SETTING", "FAMILY_EXPIRY_SETTING"
+        BATH_SLOT_SETTING = "BATH_SLOT_SETTING", "BATH_SLOT_SETTING"
+        CLIENT_MANAGE = "CLIENT_MANAGE", "CLIENT_MANAGE"
+        BASIC_WEEKLY_PLAN = "BASIC_WEEKLY_PLAN", "BASIC_WEEKLY_PLAN"
+        FAMILY_ACCOUNT = "FAMILY_ACCOUNT", "FAMILY_ACCOUNT"
+        ACTIVITY_MASTER = "ACTIVITY_MASTER", "ACTIVITY_MASTER"
+        PAST_SCHEDULE_CORRECTION = "PAST_SCHEDULE_CORRECTION", "PAST_SCHEDULE_CORRECTION"
+
+    class PermissionValue(models.TextChoices):
+        ALLOW = "ALLOW", "ALLOW"
+        DENY = "DENY", "DENY"
+        NOT_APPLICABLE = "NOT_APPLICABLE", "NOT_APPLICABLE"
+
+    permission_role = models.ForeignKey(
+        PermissionRole,
+        on_delete=models.PROTECT,
+        related_name="function_permissions",
+        verbose_name="権限ロール",
+    )
+    business_function = models.CharField(
+        max_length=27,
+        choices=BusinessFunction,
+        verbose_name="対象業務機能",
+    )
+    view_permission = models.CharField(max_length=14, choices=PermissionValue, verbose_name="閲覧権限")
+    create_permission = models.CharField(max_length=14, choices=PermissionValue, verbose_name="作成権限")
+    edit_permission = models.CharField(max_length=14, choices=PermissionValue, verbose_name="編集権限")
+    delete_permission = models.CharField(max_length=14, choices=PermissionValue, verbose_name="削除権限")
+    confirm_permission = models.CharField(max_length=14, choices=PermissionValue, verbose_name="確認・確定権限")
+    publish_permission = models.CharField(max_length=14, choices=PermissionValue, verbose_name="公開権限")
+    manage_permission = models.CharField(max_length=14, choices=PermissionValue, verbose_name="管理権限")
+
+    class Meta:
+        verbose_name = "機能別権限設定"
+        verbose_name_plural = "機能別権限設定"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(business_function__in=BUSINESS_FUNCTION_CODES),
+                name="core_funcperm_function_values",
+            ),
+            *[
+                models.CheckConstraint(
+                    condition=Q(**{f"{field}__in": PERMISSION_VALUES}),
+                    name=f"core_funcperm_{field}_values",
+                )
+                for field in (
+                    "view_permission",
+                    "create_permission",
+                    "edit_permission",
+                    "delete_permission",
+                    "confirm_permission",
+                    "publish_permission",
+                    "manage_permission",
+                )
+            ],
+            models.UniqueConstraint(
+                fields=("permission_role", "business_function"),
+                name="core_funcperm_role_function_uniq",
+            ),
+        ]
+
+
+class OperationHistory(models.Model):
+    class OperationType(models.TextChoices):
+        CREATE = "登録", "登録"
+        UPDATE = "変更", "変更"
+        DELETE = "削除", "削除"
+        STATUS_CHANGE = "状態変更", "状態変更"
+        RELATION_ADD = "関連追加", "関連追加"
+        RELATION_DELETE = "関連削除", "関連削除"
+        CONFIRM = "確認", "確認"
+
+    class ActorType(models.TextChoices):
+        SYSTEM_USER = "システム利用者", "システム利用者"
+        SYSTEM = "システム", "システム"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="変更操作履歴ID")
+    target_entity = models.TextField(verbose_name="対象エンティティ")
+    target_record_id = models.TextField(verbose_name="対象レコードID")
+    operation_type = models.CharField(max_length=5, choices=OperationType, verbose_name="操作種別")
+    actor_type = models.CharField(max_length=7, choices=ActorType, verbose_name="実行主体区分")
+    actor = models.ForeignKey(
+        "SystemUser",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="operation_histories",
+        verbose_name="操作者",
+    )
+    change_details = models.JSONField(null=True, blank=True, verbose_name="変更内容")
+    operated_at = models.DateTimeField(verbose_name="操作日時")
+
+    class Meta:
+        verbose_name = "変更・操作履歴"
+        verbose_name_plural = "変更・操作履歴"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(operation_type__in=HISTORY_OPERATION_TYPES),
+                name="core_history_operation_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(actor_type__in=HISTORY_ACTOR_TYPES),
+                name="core_history_actor_type_values",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(actor_type="システム利用者", actor__isnull=False)
+                    | Q(actor_type="システム", actor__isnull=True)
+                ),
+                name="core_history_actor_matches_type",
+            ),
+            models.CheckConstraint(
+                condition=~Exact(Trim("target_entity"), Value("")),
+                name="core_history_target_entity_nonblank",
+            ),
+            models.CheckConstraint(
+                condition=~Exact(Trim("target_record_id"), Value("")),
+                name="core_history_target_record_nonblank",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=("target_entity", "target_record_id", "operated_at"),
+                name="core_history_target_time_idx",
+            ),
+        ]
+
+
+class SystemLog(models.Model):
+    class LogLevel(models.TextChoices):
+        INFO = "INFO", "INFO"
+        WARN = "WARN", "WARN"
+        ERROR = "ERROR", "ERROR"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="システムログID")
+    occurred_at = models.DateTimeField(db_index=True, verbose_name="発生日時")
+    log_level = models.CharField(max_length=5, choices=LogLevel, verbose_name="ログレベル")
+    source = models.TextField(verbose_name="発生箇所・処理")
+    event_details = models.TextField(verbose_name="事象内容")
+    related_info = models.JSONField(null=True, blank=True, verbose_name="関連情報")
+    error_info = models.JSONField(null=True, blank=True, verbose_name="エラー情報")
+
+    class Meta:
+        verbose_name = "システムログ"
+        verbose_name_plural = "システムログ"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(log_level__in=SYSTEM_LOG_LEVELS),
+                name="core_syslog_level_values",
+            ),
+        ]
+
+
+class SystemUser(TimestampedModel, AbstractBaseUser):
+    class AccountType(models.TextChoices):
+        STAFF = "職員", "職員"
+        FAMILY = "家族", "家族"
+        PERSON = "本人", "本人"
+
+    class AccountStatus(models.TextChoices):
+        ENABLED = "有効", "有効"
+        DISABLED = "無効", "無効"
+
+    class AutoDisableSetting(models.TextChoices):
+        ON = "ON", "ON"
+        OFF = "OFF", "OFF"
+        UNDETERMINED = "未判定", "未判定"
+
+    class CredentialStatus(models.TextChoices):
+        NOT_ISSUED = "未発行", "未発行"
+        PREPARING = "発行準備中", "発行準備中"
+        TEMPORARY = "一時認証可能", "一時認証可能"
+        REGULAR = "通常認証可能", "通常認証可能"
+        REVOKED = "失効", "失効"
+
+    permission_role = models.ForeignKey(
+        PermissionRole,
+        on_delete=models.PROTECT,
+        related_name="system_users",
+        verbose_name="権限ロール",
+    )
+    facility_user = models.OneToOneField(
+        FacilityUser,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="contact_account",
+        verbose_name="施設利用者",
+    )
+    full_name = models.TextField(verbose_name="氏名")
+    name_kana = models.TextField(blank=True, verbose_name="氏名カナ")
+    account_type = models.CharField(max_length=2, choices=AccountType, verbose_name="アカウント種別")
+    position = models.TextField(blank=True, verbose_name="役職・立場")
+    login_identifier = models.CharField(
+        max_length=15,
+        unique=True,
+        validators=[RegexValidator(r"^PA-[A-Z0-9]{12}$")],
+        verbose_name="ログイン識別子",
+    )
+    email = models.TextField(blank=True, verbose_name="メールアドレス")
+    phone = models.CharField(
+        max_length=13,
+        blank=True,
+        validators=[RegexValidator(r"^[0-9-]*$")],
+        verbose_name="電話番号",
+    )
+    user_relationship = models.TextField(blank=True, verbose_name="使用者続柄")
+    account_status = models.CharField(max_length=2, choices=AccountStatus, verbose_name="アカウント状態")
+    auto_disable_setting = models.CharField(
+        max_length=3,
+        choices=AutoDisableSetting,
+        default=AutoDisableSetting.UNDETERMINED,
+        verbose_name="適用自動無効化設定",
+    )
+    auto_disable_grace_days = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        verbose_name="適用猶予日数",
+    )
+    auto_disable_exempt = models.BooleanField(default=False, verbose_name="自動無効化対象外")
+
+    credential_status = models.CharField(
+        max_length=6,
+        choices=CredentialStatus,
+        default=CredentialStatus.NOT_ISSUED,
+        verbose_name="認証状態",
+    )
+    temporary_expires_at = models.DateTimeField(null=True, blank=True, verbose_name="一時有効期限")
+    issuance_id = models.UUIDField(null=True, blank=True, unique=True, verbose_name="発行処理ID")
+
+    # AbstractBaseUser supplies this field; disabling it prevents a last_login DB column.
+    last_login = None
+    objects = SystemUserManager()
+
+    USERNAME_FIELD = "login_identifier"
+
+    class Meta:
+        verbose_name = "システム利用者"
+        verbose_name_plural = "システム利用者"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(account_type__in=["職員", "家族", "本人"]),
+                name="core_user_account_type_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(account_status__in=["有効", "無効"]),
+                name="core_user_account_status_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(auto_disable_setting__in=["ON", "OFF", "未判定"]),
+                name="core_user_auto_disable_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(credential_status__in=["未発行", "発行準備中", "一時認証可能", "通常認証可能", "失効"]),
+                name="core_user_credential_status_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(login_identifier__regex=r"^PA-[A-Z0-9]{12}$"),
+                name="core_user_login_identifier_format",
+            ),
+            models.CheckConstraint(
+                condition=Q(auto_disable_grace_days__isnull=True)
+                | Q(auto_disable_grace_days__gte=1, auto_disable_grace_days__lte=365),
+                name="core_user_grace_days_range",
+            ),
+            models.CheckConstraint(
+                condition=Q(phone__regex=r"^[0-9-]*$"),
+                name="core_user_phone_digits_hyphens",
+            ),
+        ]
+
+    @property
+    def is_active(self):
+        """Expose Django's expected flag from the existing business status only."""
+        return self.account_status == self.AccountStatus.ENABLED
