@@ -38,11 +38,17 @@ if not DB_PASSWORD:
 DEBUG = True
 ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
 
-# Keep the bootstrap free of auth, admin, and business models.
-INSTALLED_APPS = ["core.apps.CoreConfig"]
-MIDDLEWARE = []
+# Use Django's standard database sessions and authentication API with the
+# existing No.1 user model; Django Group/Permission are not enabled.
+INSTALLED_APPS = ["django.contrib.sessions", "core.apps.CoreConfig"]
+MIDDLEWARE = [
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "core.services.session_authentication.StaffSessionMiddleware",
+]
 ROOT_URLCONF = "config.urls"
 AUTH_USER_MODEL = "core.SystemUser"
+AUTHENTICATION_BACKENDS = ["core.services.staff_authentication.StaffAuthenticationBackend"]
 TEMPLATES = [
     {
         "BACKEND": "django.template.backends.django.DjangoTemplates",
@@ -71,3 +77,8 @@ USE_I18N = True
 USE_TZ = True
 STATIC_URL = "static/"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+SESSION_ENGINE = "django.contrib.sessions.backends.db"
+SESSION_COOKIE_AGE = 1800
+SESSION_SAVE_EVERY_REQUEST = False
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"

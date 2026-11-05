@@ -5,7 +5,7 @@ import threading
 import time
 import unittest
 from collections import Counter
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,11 +17,14 @@ from django.core.management.base import CommandError
 from django.db import IntegrityError, close_old_connections, connection, models, transaction
 from django.db.models import BigAutoField, OneToOneField, ProtectedError
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
+from django.test.utils import override_settings
+from django.utils import timezone as django_timezone
 
 from .models import (
     BUSINESS_FUNCTION_CODES,
     FacilityUser,
     FunctionPermission,
+    LoginAttemptState,
     OperationHistory,
     PermissionRole,
     SystemLog,
@@ -107,10 +110,12 @@ class DatabaseConstraintTests(TestCase):
             "core_functionpermission",
             "core_operationhistory",
             "core_systemlog",
+            "core_loginattemptstate",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
         self.assertEqual({name for name in tables if name.startswith("core_")}, expected - {"django_migrations"})
+        self.assertIn("django_session", tables)
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
@@ -713,3 +718,812 @@ class InitializeFacilityConcurrencyTests(TransactionTestCase):
         self.assertEqual(SystemUser.objects.count(), 1)
         self.assertEqual(OperationHistory.objects.count(), 97)
         self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.INFO).count(), 1)
+
+class StaffPermissionTests(TestCase):
+    def setUp(self):
+        from django.test import RequestFactory
+
+        self.role = PermissionRole.objects.create(
+            role_name="権限判定テスト職員",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.user = SystemUser.objects.create_user(
+            login_identifier="PA-STAFFTEST123",
+            full_name="架空の権限判定職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+            permission_role=self.role,
+        )
+        self.request = RequestFactory().get("/")
+        self.request.user = self.user
+        self.permission = FunctionPermission.objects.create(
+            permission_role=self.role,
+            business_function="HEALTH_RECORD",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.ALLOW,
+            publish_permission=FunctionPermission.PermissionValue.ALLOW,
+            manage_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+
+    def check(self, business_function="HEALTH_RECORD", operation="view"):
+        from .services.staff_permissions import has_staff_permission
+
+        return has_staff_permission(self.request, business_function, operation)
+
+    def test_enabled_authenticated_staff_with_allow_is_permitted(self):
+        self.assertTrue(self.check())
+
+    def test_deny_and_not_applicable_are_refused_independently(self):
+        self.assertFalse(self.check(operation="create"))
+        self.assertFalse(self.check(operation="edit"))
+
+    def test_missing_function_permission_is_refused(self):
+        self.permission.delete()
+        self.assertFalse(self.check())
+
+    def test_unknown_function_and_operation_are_refused(self):
+        self.assertFalse(self.check(business_function="UNKNOWN_FUNCTION"))
+        self.assertFalse(self.check(operation="unknown"))
+
+    def test_non_applicable_operation_is_refused(self):
+        self.assertFalse(self.check("PHOTO_PUBLISH", "view"))
+
+    def test_operation_applicability_matches_the_approved_setup_matrix(self):
+        from core.management.commands.initialize_facility import (
+            APPLICABLE_OPERATIONS as setup_applicable_operations,
+        )
+        from .services.staff_permissions import APPLICABLE_OPERATIONS
+
+        setup_matrix = {
+            business_function: frozenset(field.removesuffix("_permission") for field in fields)
+            for business_function, fields in setup_applicable_operations.items()
+        }
+        self.assertEqual(APPLICABLE_OPERATIONS, setup_matrix)
+
+    def test_unauthenticated_request_is_refused(self):
+        self.request.user = SimpleNamespace(is_authenticated=False, pk=self.user.pk)
+        self.assertFalse(self.check())
+
+    def test_user_type_account_status_and_all_non_regular_credentials_are_refused(self):
+        self.request.user = SimpleNamespace(is_authenticated=False, pk=self.user.pk)
+        self.assertFalse(self.check())
+        self.request.user = self.user
+
+        for account_type, account_status, credential_status in (
+            (SystemUser.AccountType.FAMILY, SystemUser.AccountStatus.ENABLED, SystemUser.CredentialStatus.REGULAR),
+            (SystemUser.AccountType.STAFF, SystemUser.AccountStatus.DISABLED, SystemUser.CredentialStatus.REGULAR),
+            (SystemUser.AccountType.STAFF, SystemUser.AccountStatus.ENABLED, SystemUser.CredentialStatus.NOT_ISSUED),
+            (SystemUser.AccountType.STAFF, SystemUser.AccountStatus.ENABLED, SystemUser.CredentialStatus.PREPARING),
+            (SystemUser.AccountType.STAFF, SystemUser.AccountStatus.ENABLED, SystemUser.CredentialStatus.TEMPORARY),
+            (SystemUser.AccountType.STAFF, SystemUser.AccountStatus.ENABLED, SystemUser.CredentialStatus.REVOKED),
+        ):
+            with self.subTest(account_type=account_type, account_status=account_status, credential_status=credential_status):
+                SystemUser.objects.filter(pk=self.user.pk).update(
+                    account_type=account_type,
+                    account_status=account_status,
+                    credential_status=credential_status,
+                )
+                self.assertFalse(self.check())
+
+    def test_disabled_or_non_staff_role_is_refused(self):
+        for group, status in (
+            (PermissionRole.AccountGroup.STAFF, PermissionRole.Status.DISABLED),
+            (PermissionRole.AccountGroup.FAMILY_AND_PERSON, PermissionRole.Status.ENABLED),
+        ):
+            with self.subTest(group=group, status=status):
+                PermissionRole.objects.filter(pk=self.role.pk).update(
+                    target_account_group=group,
+                    status=status,
+                )
+                self.assertFalse(self.check())
+                PermissionRole.objects.filter(pk=self.role.pk).update(
+                    target_account_group=PermissionRole.AccountGroup.STAFF,
+                    status=PermissionRole.Status.ENABLED,
+                )
+
+    def test_database_state_changes_are_seen_on_the_next_check(self):
+        self.assertTrue(self.check())
+        SystemUser.objects.filter(pk=self.user.pk).update(
+            credential_status=SystemUser.CredentialStatus.REVOKED
+        )
+        self.assertFalse(self.check())
+        SystemUser.objects.filter(pk=self.user.pk).update(
+            credential_status=SystemUser.CredentialStatus.REGULAR
+        )
+        self.assertTrue(self.check())
+
+        FunctionPermission.objects.filter(pk=self.permission.pk).update(
+            view_permission=FunctionPermission.PermissionValue.DENY
+        )
+        self.assertFalse(self.check())
+
+    def test_permission_database_failure_fails_closed(self):
+        from types import SimpleNamespace
+
+        with patch.object(
+            FunctionPermission.objects,
+            "filter",
+            return_value=SimpleNamespace(
+                values_list=lambda *args, **kwargs: SimpleNamespace(
+                    get=lambda: (_ for _ in ()).throw(RuntimeError("simulated database error"))
+                )
+            ),
+        ):
+            self.assertFalse(self.check())
+
+    def test_user_database_failure_fails_closed(self):
+        with patch.object(SystemUser.objects, "only", side_effect=RuntimeError("simulated database error")):
+            self.assertFalse(self.check())
+
+    def test_service_does_not_change_permission_data(self):
+        before = list(
+            FunctionPermission.objects.filter(pk=self.permission.pk).values_list(
+                "view_permission", "create_permission", "edit_permission", "delete_permission",
+                "confirm_permission", "publish_permission", "manage_permission",
+            )
+        )
+        self.assertTrue(self.check())
+        after = list(
+            FunctionPermission.objects.filter(pk=self.permission.pk).values_list(
+                "view_permission", "create_permission", "edit_permission", "delete_permission",
+                "confirm_permission", "publish_permission", "manage_permission",
+            )
+        )
+        self.assertEqual(after, before)
+
+
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+class StaffAuthenticationTests(TestCase):
+    login_identifier = "PA-LOGINTEST001"
+    password = "Correct-Project-A-Password-5"
+    source_address = "192.0.2.45"
+
+    def setUp(self):
+        from django.test import RequestFactory
+        from django.contrib.sessions.backends.db import SessionStore
+
+        self.request_factory = RequestFactory()
+        self.session_store = SessionStore
+        self.role = PermissionRole.objects.create(
+            role_name="ログインテスト職員ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.user = SystemUser.objects.create_user(
+            login_identifier=self.login_identifier,
+            password=self.password,
+            full_name="架空のログインテスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+            permission_role=self.role,
+        )
+
+    def make_request(self, source_address=None, session_key=None):
+        request = self.request_factory.post(
+            "/login/",
+            REMOTE_ADDR=source_address or self.source_address,
+        )
+        request.session = self.session_store(session_key=session_key)
+        from .services.session_authentication import AnonymousStaffUser
+
+        request.user = AnonymousStaffUser()
+        return request
+
+    def attempt(self, login_identifier=None, password=None, source_address=None):
+        from .services.login_attempts import login_staff
+
+        request = self.make_request(source_address=source_address)
+        result = login_staff(
+            request,
+            self.login_identifier if login_identifier is None else login_identifier,
+            self.password if password is None else password,
+        )
+        return result, request
+
+    def test_valid_staff_login_uses_django_auth_session_and_logs_no_success_event(self):
+        from .services.login_attempts import LoginResult
+
+        result, request = self.attempt()
+        self.assertEqual(result, LoginResult.AUTHENTICATED)
+        self.assertTrue(request.user.is_authenticated)
+        self.assertEqual(request.session["_auth_user_id"], str(self.user.pk))
+        self.assertEqual(request.session["_auth_user_backend"], "core.services.staff_authentication.StaffAuthenticationBackend")
+        self.assertEqual(request.session.get_expiry_age(), 1800)
+        self.assertEqual(SystemLog.objects.count(), 0)
+
+    def test_logout_uses_django_logout_and_clears_the_database_session(self):
+        from .services.login_attempts import LoginResult
+        from .services.session_authentication import logout_staff
+
+        result, request = self.attempt()
+        self.assertEqual(result, LoginResult.AUTHENTICATED)
+        session_key = request.session.session_key
+        logout_staff(request)
+        self.assertFalse(request.user.is_authenticated)
+        self.assertFalse(request.session.session_key)
+        self.assertFalse(self.session_store(session_key=session_key).exists(session_key))
+
+    def test_temporary_credential_is_distinguished_without_issuing_a_session(self):
+        from .services.login_attempts import LoginResult
+
+        self.user.credential_status = SystemUser.CredentialStatus.TEMPORARY
+        self.user.temporary_expires_at = django_timezone.now() + timedelta(days=1)
+        self.user.save(update_fields=("credential_status", "temporary_expires_at"))
+        result, request = self.attempt()
+        self.assertEqual(result, LoginResult.TEMPORARY_PASSWORD_CHANGE_REQUIRED)
+        self.assertFalse(request.user.is_authenticated)
+        self.assertNotIn("_auth_user_id", request.session)
+        self.assertEqual(SystemLog.objects.count(), 0)
+
+    def test_expired_temporary_credential_is_rejected(self):
+        from .services.login_attempts import LoginResult
+
+        self.user.credential_status = SystemUser.CredentialStatus.TEMPORARY
+        self.user.temporary_expires_at = django_timezone.now() - timedelta(seconds=1)
+        self.user.save(update_fields=("credential_status", "temporary_expires_at"))
+        result, request = self.attempt()
+        self.assertEqual(result, LoginResult.INVALID_CREDENTIALS)
+        self.assertFalse(request.user.is_authenticated)
+
+    def test_disabled_family_and_non_regular_credentials_are_rejected(self):
+        from .services.login_attempts import LoginResult
+
+        rejected_states = (
+            (SystemUser.AccountType.STAFF, SystemUser.AccountStatus.DISABLED, SystemUser.CredentialStatus.REGULAR),
+            (SystemUser.AccountType.FAMILY, SystemUser.AccountStatus.ENABLED, SystemUser.CredentialStatus.REGULAR),
+            (SystemUser.AccountType.PERSON, SystemUser.AccountStatus.ENABLED, SystemUser.CredentialStatus.REGULAR),
+            (SystemUser.AccountType.STAFF, SystemUser.AccountStatus.ENABLED, SystemUser.CredentialStatus.NOT_ISSUED),
+            (SystemUser.AccountType.STAFF, SystemUser.AccountStatus.ENABLED, SystemUser.CredentialStatus.PREPARING),
+            (SystemUser.AccountType.STAFF, SystemUser.AccountStatus.ENABLED, SystemUser.CredentialStatus.REVOKED),
+        )
+        for account_type, account_status, credential_status in rejected_states:
+            with self.subTest(account_type=account_type, account_status=account_status, credential_status=credential_status):
+                LoginAttemptState.objects.all().delete()
+                SystemUser.objects.filter(pk=self.user.pk).update(
+                    account_type=account_type,
+                    account_status=account_status,
+                    credential_status=credential_status,
+                    temporary_expires_at=None,
+                )
+                result, request = self.attempt()
+                self.assertEqual(result, LoginResult.INVALID_CREDENTIALS)
+                self.assertFalse(request.user.is_authenticated)
+                SystemUser.objects.filter(pk=self.user.pk).update(
+                    account_type=SystemUser.AccountType.STAFF,
+                    account_status=SystemUser.AccountStatus.ENABLED,
+                    credential_status=SystemUser.CredentialStatus.REGULAR,
+                )
+
+    def test_disabled_or_non_staff_role_is_rejected(self):
+        from .services.login_attempts import LoginResult
+
+        for group, status in (
+            (PermissionRole.AccountGroup.STAFF, PermissionRole.Status.DISABLED),
+            (PermissionRole.AccountGroup.FAMILY_AND_PERSON, PermissionRole.Status.ENABLED),
+        ):
+            with self.subTest(group=group, status=status):
+                PermissionRole.objects.filter(pk=self.role.pk).update(
+                    target_account_group=group,
+                    status=status,
+                )
+                result, request = self.attempt()
+                self.assertEqual(result, LoginResult.INVALID_CREDENTIALS)
+                self.assertFalse(request.user.is_authenticated)
+                PermissionRole.objects.filter(pk=self.role.pk).update(
+                    target_account_group=PermissionRole.AccountGroup.STAFF,
+                    status=PermissionRole.Status.ENABLED,
+                )
+
+    def test_wrong_password_and_unknown_identifier_have_the_same_result(self):
+        from .services.login_attempts import LoginResult
+
+        wrong_password_result, _ = self.attempt(password="incorrect")
+        unknown_id_result, _ = self.attempt(
+            login_identifier="PA-UNKNOWN0001",
+            password="incorrect",
+        )
+        self.assertEqual(wrong_password_result, LoginResult.INVALID_CREDENTIALS)
+        self.assertEqual(unknown_id_result, LoginResult.INVALID_CREDENTIALS)
+
+    def test_remote_address_is_used_and_forwarded_headers_are_ignored(self):
+        from .services.login_attempts import _target_digests
+
+        direct = self.request_factory.post("/login/", REMOTE_ADDR=self.source_address)
+        forwarded = self.request_factory.post(
+            "/login/",
+            REMOTE_ADDR=self.source_address,
+            HTTP_X_FORWARDED_FOR="203.0.113.99",
+        )
+        self.assertEqual(
+            _target_digests(direct, self.login_identifier),
+            _target_digests(forwarded, self.login_identifier),
+        )
+
+    def test_successful_login_resets_consecutive_identifier_failures(self):
+        from .services.login_attempts import LoginResult, _target_digests
+
+        self.attempt(password="wrong")
+        self.attempt(password="wrong")
+        id_type, id_digest = _target_digests(self.make_request(), self.login_identifier)[0]
+        state = LoginAttemptState.objects.get(target_type=id_type, target_digest=id_digest)
+        self.assertEqual(state.failure_count, 2)
+        self.assertEqual(self.attempt()[0], LoginResult.AUTHENTICATED)
+        state.refresh_from_db()
+        self.assertEqual(state.failure_count, 0)
+        self.assertIsNone(state.window_started_at)
+
+    def test_password_change_between_verification_and_session_creation_is_rejected(self):
+        from .services.login_attempts import LoginResult, _current_staff_user_locked, login_staff
+
+        original_loader = _current_staff_user_locked
+
+        def change_password_after_initial_verification(user_id, now):
+            current = original_loader(user_id, now)
+            current.set_password("Changed-During-Login-9")
+            current.save(update_fields=("password",))
+            return current
+
+        request = self.make_request()
+        with patch(
+            "core.services.login_attempts._current_staff_user_locked",
+            side_effect=change_password_after_initial_verification,
+        ):
+            result = login_staff(request, self.login_identifier, self.password)
+        self.assertEqual(result, LoginResult.INVALID_CREDENTIALS)
+        self.assertFalse(request.user.is_authenticated)
+        self.assertNotIn("_auth_user_id", request.session)
+
+    def test_identifier_failure_limit_blocks_at_fifth_attempt_without_extension(self):
+        from .services.login_attempts import BLOCK_DURATION, LoginResult, _target_digests, login_staff
+
+        fixed_now = datetime(2026, 11, 5, 12, 0, tzinfo=timezone.utc)
+        with patch("django.utils.timezone.now", return_value=fixed_now):
+            results = [self.attempt(password="wrong")[0] for _ in range(4)]
+            self.assertEqual(results, [LoginResult.INVALID_CREDENTIALS] * 4)
+            self.assertEqual(self.attempt(password="wrong")[0], LoginResult.RATE_LIMITED)
+
+            id_type, id_digest = _target_digests(self.make_request(), self.login_identifier)[0]
+            state = LoginAttemptState.objects.get(target_type=id_type, target_digest=id_digest)
+            original_block = state.blocked_until
+            original_log_count = SystemLog.objects.count()
+            self.assertEqual(original_block, fixed_now + BLOCK_DURATION)
+            self.assertEqual(login_staff(self.make_request(), self.login_identifier, "wrong"), LoginResult.RATE_LIMITED)
+            state.refresh_from_db()
+            self.assertEqual(state.blocked_until, original_block)
+            self.assertEqual(SystemLog.objects.count(), original_log_count)
+
+        with patch("django.utils.timezone.now", return_value=fixed_now + BLOCK_DURATION + timedelta(seconds=1)):
+            self.assertEqual(self.attempt(password="wrong")[0], LoginResult.INVALID_CREDENTIALS)
+            state.refresh_from_db()
+            self.assertEqual(state.failure_count, 1)
+            self.assertIsNone(state.blocked_until)
+
+    def test_source_limit_uses_rolling_five_minutes_and_releases(self):
+        from .services.login_attempts import BLOCK_DURATION, LoginResult, SOURCE_WINDOW, _target_digests
+
+        fixed_now = django_timezone.now()
+        targets = _target_digests(self.make_request(), self.login_identifier)
+        source_type, source_digest = targets[1]
+        timestamps = [
+            (fixed_now - timedelta(seconds=140 + i * 5)).isoformat()
+            for i in range(29)
+        ]
+        LoginAttemptState.objects.create(
+            target_type=source_type,
+            target_digest=source_digest,
+            failure_timestamps=timestamps,
+        )
+        with patch("django.utils.timezone.now", return_value=fixed_now):
+            self.assertEqual(self.attempt(login_identifier="PA-UNKNOWN0001", password="wrong")[0], LoginResult.RATE_LIMITED)
+        state = LoginAttemptState.objects.get(target_type=source_type, target_digest=source_digest)
+        self.assertEqual(len(state.failure_timestamps), 30)
+        self.assertEqual(state.blocked_until, fixed_now + BLOCK_DURATION)
+
+        with patch("django.utils.timezone.now", return_value=fixed_now + BLOCK_DURATION + timedelta(seconds=1)):
+            self.assertEqual(self.attempt(login_identifier="PA-UNKNOWN0002", password="wrong")[0], LoginResult.INVALID_CREDENTIALS)
+        state.refresh_from_db()
+        self.assertIsNone(state.blocked_until)
+        self.assertEqual(len(state.failure_timestamps), 1)
+
+    def test_different_identifiers_share_the_source_limit(self):
+        from .services.login_attempts import LoginResult
+
+        for index in range(29):
+            result, _ = self.attempt(
+                login_identifier=f"PA-UNKNOWN{index:04d}",
+                password="wrong",
+            )
+            self.assertEqual(result, LoginResult.INVALID_CREDENTIALS)
+        result, _ = self.attempt(login_identifier="PA-UNKNOWN0029", password="wrong")
+        self.assertEqual(result, LoginResult.RATE_LIMITED)
+
+    def test_rate_limit_state_and_logs_do_not_store_raw_identifiers_passwords_or_ip(self):
+        import json
+        from .services.login_attempts import _target_digests
+
+        self.attempt(password="Never-Store-This-Password")
+        state_values = list(LoginAttemptState.objects.values_list("target_digest", "failure_timestamps"))
+        self.assertTrue(all(len(digest) == 64 and digest not in {self.login_identifier, self.source_address} for digest, _ in state_values))
+        serialized = json.dumps(
+            list(SystemLog.objects.values_list("event_details", "related_info", "error_info")),
+            ensure_ascii=False,
+        )
+        for secret in (self.login_identifier, "Never-Store-This-Password", self.source_address):
+            self.assertNotIn(secret, serialized)
+
+    def test_system_log_failure_rolls_back_attempt_state_and_denies_authentication(self):
+        from .services.login_attempts import LoginResult
+
+        with patch.object(SystemLog.objects, "create", side_effect=RuntimeError("log unavailable")):
+            result, request = self.attempt(password="wrong")
+        self.assertEqual(result, LoginResult.TECHNICAL_FAILURE)
+        self.assertFalse(request.user.is_authenticated)
+        self.assertEqual(LoginAttemptState.objects.count(), 0)
+
+    def test_session_storage_failure_cannot_leave_an_authenticated_request(self):
+        from django.db import DatabaseError
+        from .services.login_attempts import LoginResult, login_staff
+
+        request = self.make_request()
+        with patch.object(request.session, "save", side_effect=DatabaseError("session storage unavailable")):
+            result = login_staff(request, self.login_identifier, self.password)
+        self.assertEqual(result, LoginResult.TECHNICAL_FAILURE)
+        self.assertFalse(request.user.is_authenticated)
+        self.assertNotIn("_auth_user_id", request.session)
+
+    def test_database_failure_before_authentication_fails_closed(self):
+        from django.db import DatabaseError
+        from .services.login_attempts import LoginResult
+
+        with patch.object(LoginAttemptState.objects, "filter", side_effect=DatabaseError("database unavailable")):
+            result, request = self.attempt()
+        self.assertEqual(result, LoginResult.TECHNICAL_FAILURE)
+        self.assertFalse(request.user.is_authenticated)
+
+    def test_session_store_database_failure_is_anonymous(self):
+        from django.db import DatabaseError
+        from .services.session_authentication import StaffSessionMiddleware
+
+        request = self.make_request()
+        with patch.object(request.session, "load", side_effect=DatabaseError("session database unavailable")):
+            StaffSessionMiddleware(lambda req: req)(request)
+        self.assertFalse(request.user.is_authenticated)
+
+    def test_session_rechecks_current_account_and_role_on_each_request(self):
+        from .services.login_attempts import LoginResult
+        from .services.session_authentication import StaffSessionMiddleware
+
+        result, login_request = self.attempt()
+        self.assertEqual(result, LoginResult.AUTHENTICATED)
+        session_key = login_request.session.session_key
+
+        def load_request():
+            request = self.make_request(session_key=session_key)
+            StaffSessionMiddleware(lambda req: req)(request)
+            return request
+
+        self.assertTrue(load_request().user.is_authenticated)
+        SystemUser.objects.filter(pk=self.user.pk).update(account_status=SystemUser.AccountStatus.DISABLED)
+        disabled_request = load_request()
+        self.assertFalse(disabled_request.user.is_authenticated)
+        self.assertNotIn("_auth_user_id", disabled_request.session)
+
+        SystemUser.objects.filter(pk=self.user.pk).update(account_status=SystemUser.AccountStatus.ENABLED)
+        result, second_login = self.attempt()
+        self.assertEqual(result, LoginResult.AUTHENTICATED)
+        second_key = second_login.session.session_key
+        PermissionRole.objects.filter(pk=self.role.pk).update(status=PermissionRole.Status.DISABLED)
+        role_request = self.make_request(session_key=second_key)
+        StaffSessionMiddleware(lambda req: req)(role_request)
+        self.assertFalse(role_request.user.is_authenticated)
+        self.assertNotIn("_auth_user_id", role_request.session)
+
+    def test_session_hash_change_invalidates_next_request(self):
+        from .services.login_attempts import LoginResult
+        from .services.session_authentication import StaffSessionMiddleware
+
+        result, login_request = self.attempt()
+        self.assertEqual(result, LoginResult.AUTHENTICATED)
+        session_key = login_request.session.session_key
+        self.user.set_password("Changed-Password-7")
+        self.user.save(update_fields=("password",))
+        request = self.make_request(session_key=session_key)
+        StaffSessionMiddleware(lambda req: req)(request)
+        self.assertFalse(request.user.is_authenticated)
+        self.assertNotIn("_auth_user_id", request.session)
+
+    def test_idle_session_is_not_extended_unless_valid_operation_refreshes_it(self):
+        from django.contrib.sessions.models import Session
+        from .services.login_attempts import LoginResult
+        from .services.session_authentication import StaffSessionMiddleware, refresh_staff_session
+
+        result, login_request = self.attempt()
+        self.assertEqual(result, LoginResult.AUTHENTICATED)
+        session_key = login_request.session.session_key
+        stored_expiry = Session.objects.get(session_key=session_key).expire_date
+        request = self.make_request(session_key=session_key)
+        StaffSessionMiddleware(lambda req: req)(request)
+        self.assertTrue(request.user.is_authenticated)
+        self.assertFalse(request.session.modified)
+        self.assertEqual(Session.objects.get(session_key=session_key).expire_date, stored_expiry)
+
+        self.assertFalse(
+            refresh_staff_session(
+                request,
+                "HEALTH_RECORD",
+                "view",
+                business_operation_allowed=False,
+            )
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.role,
+            business_function="HEALTH_RECORD",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.DENY,
+            publish_permission=FunctionPermission.PermissionValue.DENY,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        self.assertTrue(
+            refresh_staff_session(
+                request,
+                "HEALTH_RECORD",
+                "view",
+                business_operation_allowed=True,
+            )
+        )
+        self.assertTrue(request.session.modified)
+        self.assertEqual(request.session.get_expiry_age(), 1800)
+
+    def test_database_session_expired_after_thirty_minutes_is_anonymous(self):
+        from django.contrib.sessions.models import Session
+        from .services.login_attempts import LoginResult
+        from .services.session_authentication import StaffSessionMiddleware
+
+        result, login_request = self.attempt()
+        self.assertEqual(result, LoginResult.AUTHENTICATED)
+        session_key = login_request.session.session_key
+        Session.objects.filter(session_key=session_key).update(
+            expire_date=django_timezone.now() - timedelta(seconds=1)
+        )
+        request = self.make_request(session_key=session_key)
+        StaffSessionMiddleware(lambda req: req)(request)
+        self.assertFalse(request.user.is_authenticated)
+        self.assertNotIn("_auth_user_id", request.session)
+
+    def test_t6_01_locked_attempt_state_read_failure_denies_login(self):
+        from django.db import DatabaseError
+        from django.db.models.query import QuerySet
+        from .services.login_attempts import LoginResult, login_staff
+
+        original_get = QuerySet.get
+        locked_reads = []
+
+        def fail_locked_attempt_state_read(queryset, *args, **kwargs):
+            if queryset.model is LoginAttemptState and queryset.query.select_for_update:
+                locked_reads.append(queryset.model)
+                raise DatabaseError("locked attempt-state read failed")
+            return original_get(queryset, *args, **kwargs)
+
+        request = self.make_request()
+        with patch.object(QuerySet, "get", new=fail_locked_attempt_state_read):
+            result = login_staff(request, self.login_identifier, self.password)
+
+        self.assertEqual(locked_reads, [LoginAttemptState])
+        self.assertEqual(result, LoginResult.TECHNICAL_FAILURE)
+        self.assertFalse(request.user.is_authenticated)
+        self.assertNotIn("_auth_user_id", request.session)
+        self.assertEqual(LoginAttemptState.objects.count(), 0)
+
+    def test_t6_02_attempt_state_update_failure_denies_login_and_rolls_back(self):
+        from django.db import DatabaseError
+        from .services.login_attempts import LoginResult, _target_digests, login_staff
+
+        id_type, id_digest = _target_digests(
+            self.make_request(),
+            self.login_identifier,
+        )[0]
+        original_window_start = django_timezone.now() - timedelta(minutes=1)
+        state = LoginAttemptState.objects.create(
+            target_type=id_type,
+            target_digest=id_digest,
+            failure_count=2,
+            window_started_at=original_window_start,
+        )
+        original_save = LoginAttemptState.save
+        failed_updates = []
+
+        def fail_attempt_state_update(instance, *args, **kwargs):
+            if kwargs.get("update_fields"):
+                failed_updates.append(instance.pk)
+                raise DatabaseError("attempt-state update failed")
+            return original_save(instance, *args, **kwargs)
+
+        request = self.make_request()
+        with patch.object(LoginAttemptState, "save", new=fail_attempt_state_update):
+            result = login_staff(request, self.login_identifier, self.password)
+
+        self.assertEqual(failed_updates, [state.pk])
+        self.assertEqual(result, LoginResult.TECHNICAL_FAILURE)
+        self.assertFalse(request.user.is_authenticated)
+        self.assertNotIn("_auth_user_id", request.session)
+        self.assertEqual(LoginAttemptState.objects.count(), 1)
+        state.refresh_from_db()
+        self.assertEqual(state.failure_count, 2)
+        self.assertEqual(state.window_started_at, original_window_start)
+
+    def test_t6_03_source_window_excludes_exact_and_older_five_minute_boundary(self):
+        from .services.login_attempts import SOURCE_WINDOW, _source_timestamps
+
+        fixed_now = django_timezone.make_aware(datetime(2026, 11, 5, 12, 0, 0))
+        cutoff = fixed_now - SOURCE_WINDOW
+        cases = (
+            ("just before five minutes", cutoff + timedelta(microseconds=1), True),
+            ("exactly five minutes", cutoff, False),
+            ("just after five minutes", cutoff - timedelta(microseconds=1), False),
+        )
+
+        for label, failure_time, expected_in_window in cases:
+            with self.subTest(boundary=label):
+                state = LoginAttemptState(
+                    failure_timestamps=[failure_time.isoformat()],
+                )
+                retained = _source_timestamps(state, fixed_now)
+                self.assertEqual(retained, [failure_time] if expected_in_window else [])
+
+    def test_t6_04_source_timestamps_trim_oldest_entries_to_thirty(self):
+        from .services.login_attempts import MAX_SOURCE_FAILURE_TIMESTAMPS, SOURCE_WINDOW, _source_timestamps
+
+        fixed_now = django_timezone.make_aware(datetime(2026, 11, 5, 12, 0, 0))
+        recent_times = [fixed_now - timedelta(seconds=age) for age in range(35)]
+        expired_times = [
+            fixed_now - SOURCE_WINDOW - timedelta(seconds=1),
+            fixed_now - SOURCE_WINDOW - timedelta(seconds=30),
+        ]
+        state = LoginAttemptState(
+            failure_timestamps=[
+                timestamp.isoformat()
+                for timestamp in (*recent_times, *expired_times)
+            ],
+        )
+
+        retained = _source_timestamps(state, fixed_now)
+
+        expected = sorted(recent_times)[-MAX_SOURCE_FAILURE_TIMESTAMPS:]
+        self.assertEqual(len(retained), 30)
+        self.assertEqual(retained, expected)
+        self.assertEqual(retained[0], fixed_now - timedelta(seconds=29))
+        self.assertEqual(retained[-1], fixed_now)
+
+    def test_login_attempt_state_schema_and_unique_target_constraint(self):
+        from django.db import IntegrityError
+        from django.db.models import BigAutoField
+
+        self.assertIsInstance(LoginAttemptState._meta.pk, BigAutoField)
+        self.assertEqual(
+            {field.name for field in LoginAttemptState._meta.fields},
+            {
+                "id", "target_type", "target_digest", "failure_count",
+                "window_started_at", "blocked_until", "updated_at", "failure_timestamps",
+            },
+        )
+        digest = "a" * 64
+        LoginAttemptState.objects.create(
+            target_type=LoginAttemptState.TargetType.LOGIN_ID,
+            target_digest=digest,
+        )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            LoginAttemptState.objects.create(
+                target_type=LoginAttemptState.TargetType.LOGIN_ID,
+                target_digest=digest,
+            )
+
+
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+@unittest.skipUnless(connection.vendor == "postgresql", "PostgreSQL row locks are required")
+class LoginAttemptConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        from django.test import RequestFactory
+        from django.contrib.sessions.backends.db import SessionStore
+
+        self.factory = RequestFactory()
+        self.session_store = SessionStore
+        self.role = PermissionRole.objects.create(
+            role_name="並列ログイン試験ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.user = SystemUser.objects.create_user(
+            login_identifier="PA-CONCURTEST01",
+            password="Concurrent-Valid-Password-8",
+            full_name="架空の並列試験職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+            permission_role=self.role,
+        )
+
+    def _run_threads(self, count, login_identifiers, source_address):
+        from .services.login_attempts import login_staff
+
+        barrier = threading.Barrier(count)
+        outcomes = []
+        result_lock = threading.Lock()
+
+        def run(index):
+            close_old_connections()
+            request = self.factory.post("/login/", REMOTE_ADDR=source_address)
+            request.session = self.session_store()
+            from .services.session_authentication import AnonymousStaffUser
+
+            request.user = AnonymousStaffUser()
+            try:
+                barrier.wait(timeout=10)
+                outcome = login_staff(request, login_identifiers[index], "wrong-password")
+                with result_lock:
+                    outcomes.append(outcome)
+            finally:
+                close_old_connections()
+
+        threads = [
+            threading.Thread(target=run, args=(index,), name=f"login-attempt-{index}")
+            for index in range(count)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(len(outcomes), count)
+        return outcomes
+
+    def test_concurrent_failures_on_one_identifier_stop_at_five(self):
+        from .services.login_attempts import LoginResult, _target_digests
+
+        outcomes = self._run_threads(
+            5,
+            [self.user.login_identifier] * 5,
+            "192.0.2.60",
+        )
+        id_type, id_digest = _target_digests(
+            self.factory.post("/login/", REMOTE_ADDR="192.0.2.60"),
+            self.user.login_identifier,
+        )[0]
+        state = LoginAttemptState.objects.get(target_type=id_type, target_digest=id_digest)
+        self.assertEqual(state.failure_count, 5)
+        self.assertIsNotNone(state.blocked_until)
+        self.assertEqual(outcomes.count(LoginResult.INVALID_CREDENTIALS), 4)
+        self.assertEqual(outcomes.count(LoginResult.RATE_LIMITED), 1)
+
+    def test_concurrent_distinct_identifiers_share_one_source_limit(self):
+        from .services.login_attempts import LoginResult, SOURCE_WINDOW, _target_digests
+
+        source_address = "192.0.2.61"
+        request = self.factory.post("/login/", REMOTE_ADDR=source_address)
+        source_type, source_digest = _target_digests(request, "seed-id")[1]
+        now = django_timezone.now()
+        LoginAttemptState.objects.create(
+            target_type=source_type,
+            target_digest=source_digest,
+            failure_timestamps=[
+                (now - timedelta(seconds=index + 1)).isoformat()
+                for index in range(25)
+            ],
+        )
+        identifiers = [f"PA-UNKNOWN{index:04d}" for index in range(8)]
+        outcomes = self._run_threads(8, identifiers, source_address)
+        state = LoginAttemptState.objects.get(target_type=source_type, target_digest=source_digest)
+        self.assertEqual(len(state.failure_timestamps), 30)
+        self.assertIsNotNone(state.blocked_until)
+        self.assertEqual(outcomes.count(LoginResult.INVALID_CREDENTIALS), 4)
+        self.assertEqual(outcomes.count(LoginResult.RATE_LIMITED), 4)

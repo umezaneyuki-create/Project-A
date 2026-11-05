@@ -361,6 +361,37 @@ class SystemLog(models.Model):
         ]
 
 
+class LoginAttemptState(models.Model):
+    class TargetType(models.TextChoices):
+        LOGIN_ID = "LOGIN_ID", "LOGIN_ID"
+        SOURCE = "SOURCE", "SOURCE"
+
+    id = models.BigAutoField(primary_key=True)
+    target_type = models.CharField(max_length=8, choices=TargetType)
+    target_digest = models.CharField(max_length=64)
+    failure_count = models.PositiveIntegerField(default=0)
+    window_started_at = models.DateTimeField(null=True, blank=True)
+    blocked_until = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    failure_timestamps = models.JSONField(default=list)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(target_type__in=("LOGIN_ID", "SOURCE")),
+                name="core_login_attempt_target_type",
+            ),
+            models.CheckConstraint(
+                condition=Q(target_digest__regex=r"^[0-9a-f]{64}$"),
+                name="core_login_attempt_digest_format",
+            ),
+            models.UniqueConstraint(
+                fields=("target_type", "target_digest"),
+                name="core_login_attempt_target_uniq",
+            ),
+        ]
+
+
 class SystemUser(TimestampedModel, AbstractBaseUser):
     class AccountType(models.TextChoices):
         STAFF = "職員", "職員"
