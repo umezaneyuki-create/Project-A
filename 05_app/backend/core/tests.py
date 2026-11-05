@@ -1,10 +1,22 @@
+import hashlib
+import json
+import re
+import threading
+import time
+import unittest
+from collections import Counter
 from datetime import date, datetime, timezone
+from io import StringIO
+from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
-from django.db import IntegrityError, connection, models, transaction
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import IntegrityError, close_old_connections, connection, models, transaction
 from django.db.models import BigAutoField, OneToOneField, ProtectedError
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, TransactionTestCase
 
 from .models import (
     BUSINESS_FUNCTION_CODES,
@@ -326,3 +338,378 @@ class DatabaseConstraintTests(TestCase):
     def test_history_composite_index_is_declared(self):
         indexes = {tuple(index.fields) for index in OperationHistory._meta.indexes}
         self.assertIn(("target_entity", "target_record_id", "operated_at"), indexes)
+
+
+class InitializeFacilityCommandTests(TestCase):
+    admin_name = "架空の初回管理者"
+    admin_kana = "カクウノカンリシャ"
+    admin_email = "initial-admin@example.test"
+
+    def run_initialize(self, **overrides):
+        options = {
+            "admin_name": self.admin_name,
+            "admin_name_kana": self.admin_kana,
+            "admin_email": self.admin_email,
+        }
+        options.update(overrides)
+        return call_command("initialize_facility", stdout=StringIO(), stderr=StringIO(), **options)
+
+    def get_setup_log(self, level=SystemLog.LogLevel.INFO):
+        return SystemLog.objects.get(log_level=level)
+
+    def get_setup_id(self):
+        return self.get_setup_log().related_info["initial_setup_id"]
+
+    def test_success_creates_the_six_dec094_conditions_and_expected_record_counts(self):
+        self.run_initialize()
+
+        self.assertEqual(SystemUser.objects.count(), 1)
+        self.assertEqual(PermissionRole.objects.count(), 3)
+        self.assertEqual(FunctionPermission.objects.count(), 93)
+        self.assertEqual(FacilityUser.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 97)
+        self.assertEqual(SystemLog.objects.count(), 1)
+
+        roles = {role.role_name: role for role in PermissionRole.objects.all()}
+        self.assertEqual(set(roles), {"一般職員", "記録確認担当", "施設管理者"})
+        self.assertTrue(all(role.target_account_group == "職員系" for role in roles.values()))
+        self.assertEqual(roles["一般職員"].status, PermissionRole.Status.DISABLED)
+        self.assertEqual(roles["記録確認担当"].status, PermissionRole.Status.DISABLED)
+        self.assertEqual(roles["施設管理者"].status, PermissionRole.Status.ENABLED)
+        self.assertFalse(SystemUser.objects.filter(permission_role=roles["一般職員"]).exists())
+        self.assertFalse(SystemUser.objects.filter(permission_role=roles["記録確認担当"]).exists())
+
+        admin = SystemUser.objects.get()
+        self.assertEqual(admin.full_name, self.admin_name)
+        self.assertEqual(admin.name_kana, self.admin_kana)
+        self.assertEqual(admin.email, self.admin_email)
+        self.assertEqual(admin.account_type, SystemUser.AccountType.STAFF)
+        self.assertEqual(admin.account_status, SystemUser.AccountStatus.ENABLED)
+        self.assertEqual(admin.permission_role_id, roles["施設管理者"].pk)
+        self.assertEqual(admin.credential_status, SystemUser.CredentialStatus.NOT_ISSUED)
+        self.assertFalse(admin.has_usable_password())
+        self.assertIsNone(admin.temporary_expires_at)
+        self.assertIsNone(admin.issuance_id)
+
+        setup_id = self.get_setup_id()
+        setup_history = OperationHistory.objects.filter(change_details__initial_setup_id=setup_id)
+        self.assertEqual(setup_history.count(), 97)
+        self.assertEqual(
+            Counter(setup_history.values_list("target_entity", flat=True)),
+            Counter({"No.2": 3, "No.3": 93, "No.1": 1}),
+        )
+        self.assertTrue(
+            all(
+                row.operation_type == OperationHistory.OperationType.CREATE
+                and row.actor_type == OperationHistory.ActorType.SYSTEM
+                and row.actor_id is None
+                for row in setup_history
+            )
+        )
+        success_log = self.get_setup_log()
+        self.assertEqual(success_log.related_info["result"], "success")
+        self.assertEqual(success_log.related_info["operation_history_count"], 97)
+        self.assertEqual(success_log.related_info["initial_setup_id"], setup_id)
+
+        serialized_audit = json.dumps(
+            list(setup_history.values_list("change_details", flat=True)),
+            ensure_ascii=False,
+        )
+        self.assertNotIn(self.admin_email, serialized_audit)
+        self.assertNotIn("password", serialized_audit.lower())
+        self.assertNotIn("token", serialized_audit.lower())
+
+    def test_all_651_permission_values_match_approved_matrix_fingerprint_and_totals(self):
+        from core.management.commands.initialize_facility import (
+            APPLICABLE_OPERATIONS,
+            OPERATION_FIELDS,
+            ROLE_NAMES,
+            Command as InitializeFacilityCommand,
+        )
+
+        self.run_initialize()
+        rows = list(FunctionPermission.objects.select_related("permission_role"))
+        self.assertEqual(len(rows), 93)
+        self.assertEqual(len(rows) * len(OPERATION_FIELDS), 651)
+        self.assertEqual(len(APPLICABLE_OPERATIONS), 31)
+
+        expected_counts = {
+            "一般職員": {"ALLOW": 47, "DENY": 69, "NOT_APPLICABLE": 101},
+            "記録確認担当": {"ALLOW": 69, "DENY": 47, "NOT_APPLICABLE": 101},
+            "施設管理者": {"ALLOW": 45, "DENY": 71, "NOT_APPLICABLE": 101},
+        }
+        all_counts = Counter()
+        for role_name, counts in expected_counts.items():
+            role_rows = [row for row in rows if row.permission_role.role_name == role_name]
+            values = [getattr(row, field) for row in role_rows for field in OPERATION_FIELDS]
+            actual_counts = Counter(values)
+            self.assertEqual(
+                {key: actual_counts[key] for key in ("ALLOW", "DENY", "NOT_APPLICABLE")},
+                counts,
+            )
+            all_counts.update(actual_counts)
+        self.assertEqual(
+            {key: all_counts[key] for key in ("ALLOW", "DENY", "NOT_APPLICABLE")},
+            {"ALLOW": 161, "DENY": 187, "NOT_APPLICABLE": 303},
+        )
+
+        # Lock the complete 651-cell matrix so a single permission change is detected.
+        ordered = sorted(rows, key=lambda row: (row.permission_role.role_name, row.business_function))
+        canonical = "\n".join(
+            "\t".join(
+                [row.permission_role.role_name, row.business_function]
+                + [getattr(row, field) for field in OPERATION_FIELDS]
+            )
+            for row in ordered
+        )
+        self.assertEqual(
+            hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+            "27a5754f8a4986b396f2957c87bb4f96214c6e732d4a45e9456be8213a16ff00",
+        )
+
+        manager = {row.business_function: row for row in rows if row.permission_role.role_name == "施設管理者"}
+        for role_name in ("一般職員", "記録確認担当"):
+            role_rows = [row for row in rows if row.permission_role.role_name == role_name]
+            history = next(row for row in role_rows if row.business_function == "OPERATION_HISTORY_VIEW")
+            self.assertEqual(history.view_permission, "DENY")
+        self.assertEqual(manager["OPERATION_HISTORY_VIEW"].view_permission, "ALLOW")
+        for feature in ("SYSTEM_LOG_VIEW", "RECORD_DATA_EXPORT"):
+            row = manager[feature]
+            self.assertEqual(row.view_permission, "DENY")
+            if feature == "RECORD_DATA_EXPORT":
+                self.assertEqual(row.manage_permission, "DENY")
+
+        # Runtime verification also checks each cell against its approved table-derived value.
+        initializer = InitializeFacilityCommand()
+        for row in rows:
+            expected = initializer._permission_values(row.permission_role.role_name, row.business_function)
+            self.assertEqual({field: getattr(row, field) for field in OPERATION_FIELDS}, expected)
+
+    def test_completed_setup_rerun_is_rejected_without_duplicate_business_records(self):
+        self.run_initialize()
+        before = (
+            SystemUser.objects.count(),
+            PermissionRole.objects.count(),
+            FunctionPermission.objects.count(),
+            OperationHistory.objects.count(),
+        )
+        with self.assertRaises(CommandError):
+            self.run_initialize(admin_name="別の架空管理者")
+        after = (
+            SystemUser.objects.count(),
+            PermissionRole.objects.count(),
+            FunctionPermission.objects.count(),
+            OperationHistory.objects.count(),
+        )
+        self.assertEqual(after, before)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.INFO).count(), 1)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.ERROR).count(), 1)
+
+    def test_existing_success_marker_blocks_reinitialization(self):
+        SystemLog.objects.create(
+            occurred_at=datetime.now(timezone.utc),
+            log_level=SystemLog.LogLevel.INFO,
+            source="core.initialize_facility",
+            event_details="prior setup success marker",
+            related_info={"initial_setup_id": str(uuid4()), "result": "success"},
+        )
+        with self.assertRaises(CommandError):
+            self.run_initialize()
+        self.assertEqual(PermissionRole.objects.count(), 0)
+        self.assertEqual(FunctionPermission.objects.count(), 0)
+        self.assertEqual(SystemUser.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_blank_required_admin_name_is_rejected_and_error_is_logged(self):
+        with self.assertRaises(CommandError):
+            self.run_initialize(admin_name="   ")
+        self.assertEqual(PermissionRole.objects.count(), 0)
+        self.assertEqual(FunctionPermission.objects.count(), 0)
+        self.assertEqual(SystemUser.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        error_log = self.get_setup_log(SystemLog.LogLevel.ERROR)
+        self.assertEqual(error_log.related_info["result"], "error")
+
+    def test_login_identifier_format_and_retry_after_unique_collision(self):
+        from core.management.commands.initialize_facility import Command as InitializeFacilityCommand
+
+        candidate_ids = ["PA-AAAAAAAAAAAA", "PA-BBBBBBBBBBBB"]
+        create_user = SystemUser.objects.create_user
+        user_filter = SystemUser.objects.filter
+        create_calls = 0
+
+        def collide_once(**kwargs):
+            nonlocal create_calls
+            create_calls += 1
+            if create_calls == 1:
+                raise IntegrityError("simulated unique collision")
+            return create_user(**kwargs)
+
+        def mark_first_identifier_as_existing(*args, **kwargs):
+            if kwargs.get("login_identifier") == candidate_ids[0]:
+                return SimpleNamespace(exists=lambda: True)
+            return user_filter(*args, **kwargs)
+
+        with (
+            patch.object(InitializeFacilityCommand, "_new_login_identifier", side_effect=candidate_ids) as generate,
+            patch.object(SystemUser.objects, "create_user", side_effect=collide_once),
+            patch.object(SystemUser.objects, "filter", side_effect=mark_first_identifier_as_existing),
+        ):
+            self.run_initialize()
+
+        admin = SystemUser.objects.get()
+        self.assertEqual(generate.call_count, 2)
+        self.assertEqual(create_calls, 2)
+        self.assertEqual(admin.login_identifier, candidate_ids[1])
+        self.assertRegex(admin.login_identifier, r"^PA-[A-HJ-KM-NP-Z2-9]{12}$")
+        self.assertFalse(any(char in admin.login_identifier for char in "01ILO"))
+
+    def test_login_identifier_collision_retries_at_most_five_times(self):
+        from core.management.commands.initialize_facility import Command as InitializeFacilityCommand
+
+        with (
+            patch.object(InitializeFacilityCommand, "_new_login_identifier", return_value="PA-AAAAAAAAAAAA") as generate,
+            patch.object(SystemUser.objects, "create_user", side_effect=IntegrityError("simulated collision")),
+            patch.object(SystemUser.objects, "filter", return_value=SimpleNamespace(exists=lambda: True)),
+        ):
+            with self.assertRaises(CommandError):
+                self.run_initialize()
+
+        self.assertEqual(generate.call_count, 5)
+        self.assertEqual(PermissionRole.objects.count(), 0)
+        self.assertEqual(SystemUser.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_mid_setup_failure_rolls_back_every_setup_record(self):
+        from core.management.commands.initialize_facility import Command as InitializeFacilityCommand
+
+        create_permissions = InitializeFacilityCommand._create_permissions
+
+        def create_then_fail(command, role_map):
+            create_permissions(command, role_map)
+            raise RuntimeError("injected setup failure")
+
+        with patch.object(InitializeFacilityCommand, "_create_permissions", create_then_fail):
+            with self.assertRaises(CommandError):
+                self.run_initialize()
+
+        self.assertEqual(PermissionRole.objects.count(), 0)
+        self.assertEqual(FunctionPermission.objects.count(), 0)
+        self.assertEqual(SystemUser.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.INFO).count(), 0)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.ERROR).count(), 1)
+
+    def test_operation_history_failure_rolls_back_and_records_only_error_log(self):
+        with patch.object(OperationHistory.objects, "bulk_create", side_effect=RuntimeError("injected history failure")):
+            with self.assertRaises(CommandError):
+                self.run_initialize()
+        self.assertEqual(PermissionRole.objects.count(), 0)
+        self.assertEqual(FunctionPermission.objects.count(), 0)
+        self.assertEqual(SystemUser.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.INFO).count(), 0)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.ERROR).count(), 1)
+
+    def test_success_log_failure_rolls_back_setup_before_independent_error_log(self):
+        create_log = SystemLog.objects.create
+
+        def fail_success_log(**kwargs):
+            if kwargs.get("log_level") == SystemLog.LogLevel.INFO:
+                raise RuntimeError("injected success log failure")
+            return create_log(**kwargs)
+
+        with patch.object(SystemLog.objects, "create", side_effect=fail_success_log):
+            with self.assertRaises(CommandError):
+                self.run_initialize()
+
+        self.assertEqual(PermissionRole.objects.count(), 0)
+        self.assertEqual(FunctionPermission.objects.count(), 0)
+        self.assertEqual(SystemUser.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.INFO).count(), 0)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.ERROR).count(), 1)
+
+    def test_error_log_failure_does_not_restore_rolled_back_setup_data(self):
+        with (
+            patch.object(OperationHistory.objects, "bulk_create", side_effect=RuntimeError("injected failure")),
+            patch.object(SystemLog.objects, "create", side_effect=RuntimeError("injected log failure")),
+        ):
+            with self.assertRaises(CommandError):
+                self.run_initialize()
+        self.assertEqual(PermissionRole.objects.count(), 0)
+        self.assertEqual(FunctionPermission.objects.count(), 0)
+        self.assertEqual(SystemUser.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        self.assertEqual(SystemLog.objects.count(), 0)
+
+
+@unittest.skipUnless(connection.vendor == "postgresql", "PostgreSQL advisory locks are required")
+class InitializeFacilityConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def test_concurrent_initialization_is_serialized_and_only_one_succeeds(self):
+        from core.management.commands.initialize_facility import Command as InitializeFacilityCommand
+
+        first_inside_transaction = threading.Event()
+        release_first = threading.Event()
+        second_started = threading.Event()
+        outcomes = []
+        original_create_roles = InitializeFacilityCommand._create_roles
+
+        def pause_first_after_lock(command):
+            if threading.current_thread().name == "setup-first":
+                first_inside_transaction.set()
+                if not release_first.wait(timeout=10):
+                    raise TimeoutError("test did not release the first setup thread")
+            return original_create_roles(command)
+
+        def run_command(name, admin_name):
+            close_old_connections()
+            if name == "setup-second":
+                second_started.set()
+            try:
+                call_command(
+                    "initialize_facility",
+                    admin_name=admin_name,
+                    stdout=StringIO(),
+                    stderr=StringIO(),
+                )
+                outcomes.append((name, "success"))
+            except CommandError:
+                outcomes.append((name, "rejected"))
+            finally:
+                close_old_connections()
+
+        with patch.object(InitializeFacilityCommand, "_create_roles", pause_first_after_lock):
+            first = threading.Thread(target=run_command, args=("setup-first", "架空管理者A"), name="setup-first")
+            second = threading.Thread(target=run_command, args=("setup-second", "架空管理者B"), name="setup-second")
+            first.start()
+            self.assertTrue(first_inside_transaction.wait(timeout=10))
+            second.start()
+            self.assertTrue(second_started.wait(timeout=10))
+
+            waiting_deadline = time.monotonic() + 10
+            lock_wait_observed = False
+            while time.monotonic() < waiting_deadline:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)"
+                    )
+                    lock_wait_observed = cursor.fetchone()[0]
+                if lock_wait_observed:
+                    break
+                time.sleep(0.02)
+            release_first.set()
+            first.join(timeout=15)
+            second.join(timeout=15)
+
+        self.assertTrue(lock_wait_observed, "second execution did not wait on the transaction advisory lock")
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(sorted(result for _, result in outcomes), ["rejected", "success"])
+        self.assertEqual(PermissionRole.objects.count(), 3)
+        self.assertEqual(FunctionPermission.objects.count(), 93)
+        self.assertEqual(SystemUser.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.count(), 97)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.INFO).count(), 1)
