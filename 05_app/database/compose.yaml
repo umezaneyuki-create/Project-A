@@ -1,0 +1,23 @@
+name: project-a-dev
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: project_a_dev
+      POSTGRES_USER: project_a_dev
+      POSTGRES_PASSWORD: ${PROJECT_A_DB_PASSWORD:?Set PROJECT_A_DB_PASSWORD in 05_app/.env}
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
