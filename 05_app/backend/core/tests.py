@@ -2358,3 +2358,266 @@ class TemporaryPasswordChangeConcurrencyTests(TransactionTestCase):
             1,
         )
         self.assertEqual(sum("パスワードの変更が完了しました" in response.decode("utf-8") for response in responses), 1)
+
+
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+class StaffLoginViewTests(TestCase):
+    regular_login_identifier = "PA-LOGINWEB0001"
+    regular_password = "Correct-Regular-Password-For-Web-9"
+    temporary_login_identifier = "PA-TEMPWEBX0001"
+    temporary_password = "Correct-Temporary-Password-For-Web-9"
+
+    def setUp(self):
+        from django.test import Client
+
+        self.client = Client()
+        self.role = PermissionRole.objects.create(
+            role_name="ログイン画面テスト職員ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.regular_user = SystemUser.objects.create_user(
+            login_identifier=self.regular_login_identifier,
+            password=self.regular_password,
+            permission_role=self.role,
+            full_name="架空のログイン画面テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        self.temporary_user = SystemUser.objects.create_user(
+            login_identifier=self.temporary_login_identifier,
+            password=self.temporary_password,
+            permission_role=self.role,
+            full_name="架空の一時認証テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.TEMPORARY,
+            temporary_expires_at=django_timezone.now() + timedelta(hours=168),
+            issuance_id=uuid4(),
+        )
+
+    @staticmethod
+    def _csrf_token(response):
+        match = re.search(rb'name="csrfmiddlewaretoken" value="([^"]+)"', response.content)
+        if match is None:
+            raise AssertionError("CSRF form token was not rendered")
+        return match.group(1).decode("ascii")
+
+    def _login_payload(self, *, identifier=None, password=None):
+        return {
+            "login_identifier": identifier or self.regular_login_identifier,
+            "password": password or self.regular_password,
+        }
+
+    def test_login_page_is_public_has_two_fields_and_links_to_password_change(self):
+        response = self.client.get("/staff/login/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "ログインID")
+        self.assertContains(response, "パスワード")
+        self.assertContains(response, "ログイン")
+        self.assertContains(response, "/staff/change-temporary-password/")
+        self.assertContains(response, "csrfmiddlewaretoken")
+        self.assertEqual(response.content.count(b"<input"), 3)
+        self.assertEqual(set(response.context["form"].fields), {"login_identifier", "password"})
+
+    def test_regular_login_issues_existing_session_and_shows_only_minimal_staff_page(self):
+        response = self.client.post("/staff/login/", self._login_payload())
+        self.assertRedirects(response, "/staff/", fetch_redirect_response=False)
+        self.assertEqual(self.client.session.get("_auth_user_id"), str(self.regular_user.pk))
+        home = self.client.get("/staff/")
+        self.assertEqual(home.status_code, 200)
+        self.assertContains(home, "職員としてログイン中です")
+        self.assertContains(home, "ログアウト")
+        self.assertNotContains(home, self.regular_user.full_name)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        self.assertEqual(SystemLog.objects.count(), 0)
+        self.assertNotIn(self.regular_password, home.content.decode("utf-8"))
+
+    def test_temporary_login_links_to_password_change_without_issuing_a_session(self):
+        response = self.client.post(
+            "/staff/login/",
+            self._login_payload(
+                identifier=self.temporary_login_identifier,
+                password=self.temporary_password,
+            ),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "一時パスワードで認証しました")
+        self.assertContains(response, "/staff/change-temporary-password/")
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+        change_response = self.client.post(
+            "/staff/change-temporary-password/",
+            {
+                "login_identifier": self.temporary_login_identifier,
+                "temporary_password": self.temporary_password,
+                "new_password": "New-Regular-Password-From-Web-9",
+                "confirm_password": "New-Regular-Password-From-Web-9",
+            },
+        )
+        self.assertContains(change_response, "パスワードの変更が完了しました")
+        self.assertContains(change_response, "/staff/login/")
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.temporary_user.refresh_from_db()
+        self.assertEqual(self.temporary_user.credential_status, SystemUser.CredentialStatus.REGULAR)
+
+        regular_login = self.client.post(
+            "/staff/login/",
+            self._login_payload(
+                identifier=self.temporary_login_identifier,
+                password="New-Regular-Password-From-Web-9",
+            ),
+        )
+        self.assertRedirects(regular_login, "/staff/", fetch_redirect_response=False)
+        self.assertEqual(self.client.session.get("_auth_user_id"), str(self.temporary_user.pk))
+
+    def test_unknown_identifier_and_wrong_password_use_the_same_generic_error(self):
+        wrong = self.client.post(
+            "/staff/login/",
+            self._login_payload(password="Wrong-Regular-Password-For-Web-9"),
+        )
+        LoginAttemptState.objects.all().delete()
+        SystemLog.objects.all().delete()
+        unknown = self.client.post(
+            "/staff/login/",
+            self._login_payload(
+                identifier="PA-UNKNOWN00001",
+                password="Wrong-Regular-Password-For-Web-9",
+            ),
+        )
+        self.assertEqual(wrong.status_code, 200)
+        self.assertEqual(unknown.status_code, 200)
+        self.assertEqual(
+            list(wrong.context["form"].non_field_errors()),
+            list(unknown.context["form"].non_field_errors()),
+        )
+        self.assertNotIn("Wrong-Regular-Password-For-Web-9", wrong.content.decode("utf-8"))
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_disabled_account_role_and_expired_temporary_credential_are_refused(self):
+        rejected_updates = (
+            (
+                "disabled account",
+                {"account_status": SystemUser.AccountStatus.DISABLED},
+                self.regular_login_identifier,
+                self.regular_password,
+            ),
+            (
+                "disabled role",
+                {},
+                self.regular_login_identifier,
+                self.regular_password,
+            ),
+        )
+        for label, updates, identifier, password in rejected_updates:
+            with self.subTest(label=label):
+                if updates:
+                    SystemUser.objects.filter(pk=self.regular_user.pk).update(**updates)
+                else:
+                    PermissionRole.objects.filter(pk=self.role.pk).update(
+                        status=PermissionRole.Status.DISABLED
+                    )
+                response = self.client.post(
+                    "/staff/login/",
+                    self._login_payload(identifier=identifier, password=password),
+                )
+                self.assertContains(response, "ログインIDまたはパスワードを確認")
+                self.assertNotIn("_auth_user_id", self.client.session)
+                LoginAttemptState.objects.all().delete()
+                SystemLog.objects.all().delete()
+                SystemUser.objects.filter(pk=self.regular_user.pk).update(
+                    account_status=SystemUser.AccountStatus.ENABLED
+                )
+                PermissionRole.objects.filter(pk=self.role.pk).update(
+                    status=PermissionRole.Status.ENABLED
+                )
+
+        SystemUser.objects.filter(pk=self.temporary_user.pk).update(
+            temporary_expires_at=django_timezone.now() - timedelta(seconds=1)
+        )
+        expired = self.client.post(
+            "/staff/login/",
+            self._login_payload(
+                identifier=self.temporary_login_identifier,
+                password=self.temporary_password,
+            ),
+        )
+        self.assertContains(expired, "ログインIDまたはパスワードを確認")
+        self.assertNotIn("_auth_user_id", self.client.session)
+
+    def test_rate_limited_login_is_refused_with_the_generic_response(self):
+        for _ in range(5):
+            self.client.post(
+                "/staff/login/",
+                self._login_payload(password="Wrong-Regular-Password-For-Web-9"),
+            )
+        blocked = self.client.post("/staff/login/", self._login_payload())
+        self.assertContains(blocked, "ログインIDまたはパスワードを確認")
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.regular_user.refresh_from_db()
+        self.assertEqual(self.regular_user.credential_status, SystemUser.CredentialStatus.REGULAR)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_protected_page_redirects_anonymous_user_to_public_login(self):
+        response = self.client.get("/staff/")
+        self.assertRedirects(response, "/staff/login/", fetch_redirect_response=False)
+
+    def test_post_logout_ends_session_and_protected_page_requires_reauthentication(self):
+        self.client.post("/staff/login/", self._login_payload())
+        session_key = self.client.session.session_key
+        self.assertTrue(session_key)
+        response = self.client.post("/staff/logout/")
+        self.assertRedirects(response, "/staff/login/", fetch_redirect_response=False)
+        self.assertNotIn("_auth_user_id", self.client.session)
+        home = self.client.get("/staff/")
+        self.assertRedirects(home, "/staff/login/", fetch_redirect_response=False)
+
+    def test_logout_rejects_get_and_preserves_active_session(self):
+        self.client.post("/staff/login/", self._login_payload())
+        response = self.client.get("/staff/logout/")
+        self.assertEqual(response.status_code, 405)
+        self.assertEqual(self.client.session.get("_auth_user_id"), str(self.regular_user.pk))
+
+    def test_login_and_logout_require_csrf_tokens(self):
+        from django.test import Client
+
+        client = Client(enforce_csrf_checks=True)
+        denied = client.post("/staff/login/", self._login_payload())
+        self.assertEqual(denied.status_code, 403)
+
+        login_page = client.get("/staff/login/")
+        login_token = self._csrf_token(login_page)
+        logged_in = client.post(
+            "/staff/login/",
+            self._login_payload(),
+            HTTP_X_CSRFTOKEN=login_token,
+        )
+        self.assertRedirects(logged_in, "/staff/", fetch_redirect_response=False)
+
+        home = client.get("/staff/")
+        logout_token = self._csrf_token(home)
+        denied_logout = client.post("/staff/logout/")
+        self.assertEqual(denied_logout.status_code, 403)
+        self.assertEqual(client.session.get("_auth_user_id"), str(self.regular_user.pk))
+
+        logged_out = client.post(
+            "/staff/logout/",
+            HTTP_X_CSRFTOKEN=logout_token,
+        )
+        self.assertRedirects(logged_out, "/staff/login/", fetch_redirect_response=False)
+        self.assertNotIn("_auth_user_id", client.session)
+
+    def test_expired_database_session_cannot_access_staff_page(self):
+        from django.contrib.sessions.models import Session
+
+        self.client.post("/staff/login/", self._login_payload())
+        session_key = self.client.session.session_key
+        Session.objects.filter(session_key=session_key).update(
+            expire_date=django_timezone.now() - timedelta(seconds=1)
+        )
+        response = self.client.get("/staff/")
+        self.assertRedirects(response, "/staff/login/", fetch_redirect_response=False)
+        self.assertNotIn("_auth_user_id", self.client.session)

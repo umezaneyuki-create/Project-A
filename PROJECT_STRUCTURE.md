@@ -82,6 +82,8 @@ C:\Project A\
 │               └── temporary_password_change.py
 │           └── templates/
 │               └── core/
+│                   ├── staff_home.html
+│                   ├── staff_login.html
 │                   └── temporary_password_change.html
 │
 ├── 99_chat-archive/                  # 過去チャット・検討記録（複数のMarkdown）

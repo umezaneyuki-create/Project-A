@@ -3,6 +3,20 @@
 from django import forms
 
 
+class StaffLoginForm(forms.Form):
+    login_identifier = forms.CharField(
+        label="ログインID",
+        max_length=15,
+        strip=True,
+        widget=forms.TextInput(attrs={"autocomplete": "username"}),
+    )
+    password = forms.CharField(
+        label="パスワード",
+        strip=False,
+        widget=forms.PasswordInput(attrs={"autocomplete": "current-password"}),
+    )
+
+
 class TemporaryPasswordChangeForm(forms.Form):
     login_identifier = forms.CharField(
         label="ログインID",

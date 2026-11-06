@@ -1,5 +1,12 @@
 ## 2026-11-06
 
+### 第8作業単位の正式完了承認／第9作業単位：職員ログイン・ログアウト画面
+
+- 第8作業単位（一時パスワード変更）は2026-11-06にユーザーが正式完了承認。
+- `/staff/login/`、認証済み職員向け`/staff/`、CSRF保護付きPOSTログアウト`/staff/logout/`を追加し、既存の職員認証・DBセッション・一時パスワード変更処理を再利用。第9作業単位の正式完了判定は設計レビュー待ち。
+- 新規11件を含む118件のPostgreSQL隔離テストが成功。`manage.py check`正常、`makemigrations --check --dry-run`変更なし。開発DBの6業務テーブルはすべて0件で、適用済みは`core.0001_initial`・`core.0002_systemlog_functionpermission_operationhistory`のみ。
+- 第9作業単位によりDEC-118、README、PROJECT_STRUCTUREを更新。DBモデル・マイグレーション・要件設計は変更せず、Gitコミット／プッシュは未実施。
+
 ### 第8作業単位：初回・再発行後のパスワード変更
 
 - `/staff/change-temporary-password/`に専用画面とフォームを追加し、既存の試行制限付き認証を通じて一時パスワードを確認。通常セッションは発行せず、Django標準パスワード検証・ハッシュ更新を実施。
