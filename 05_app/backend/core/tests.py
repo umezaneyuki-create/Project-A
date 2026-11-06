@@ -2049,3 +2049,312 @@ class CredentialIssuanceConcurrencyTests(TransactionTestCase):
         self.target.refresh_from_db()
         self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.TEMPORARY)
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.1", target_record_id=str(self.target.pk)).count(), 2)
+
+
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+class TemporaryPasswordChangeTests(TestCase):
+    login_identifier = "PA-TMPCHANGE001"
+    temporary_password = "Temporary-Password-For-Unit-8"
+    new_password = "New-Regular-Password-For-Unit-8"
+
+    def setUp(self):
+        from django.test import Client
+
+        self.client = Client()
+        self.role = PermissionRole.objects.create(
+            role_name="一時パスワード変更テストロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.user = SystemUser.objects.create_user(
+            login_identifier=self.login_identifier,
+            password=self.temporary_password,
+            permission_role=self.role,
+            full_name="架空の一時パスワード変更テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.TEMPORARY,
+            temporary_expires_at=django_timezone.now() + timedelta(hours=168),
+            issuance_id=uuid4(),
+        )
+
+    def payload(self, **overrides):
+        values = {
+            "login_identifier": self.login_identifier,
+            "temporary_password": self.temporary_password,
+            "new_password": self.new_password,
+            "confirm_password": self.new_password,
+        }
+        values.update(overrides)
+        return values
+
+    def test_get_renders_four_inputs_with_csrf_and_no_login_form(self):
+        response = self.client.get("/staff/change-temporary-password/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "ログインID")
+        self.assertContains(response, "一時パスワード")
+        self.assertContains(response, "新しいパスワード（確認）")
+        self.assertContains(response, "csrfmiddlewaretoken")
+        self.assertEqual(response.content.count(b'type="password"'), 3)
+
+    def test_correct_temporary_password_changes_state_and_writes_user_history_without_session(self):
+        response = self.client.post(
+            "/staff/change-temporary-password/",
+            self.payload(),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "パスワードの変更が完了しました")
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credential_status, SystemUser.CredentialStatus.REGULAR)
+        self.assertIsNone(self.user.temporary_expires_at)
+        self.assertNotEqual(self.user.password, self.temporary_password)
+        self.assertTrue(self.user.check_password(self.new_password))
+        history = OperationHistory.objects.get(
+            target_entity="No.1",
+            target_record_id=str(self.user.pk),
+        )
+        self.assertEqual(history.operation_type, OperationHistory.OperationType.STATUS_CHANGE)
+        self.assertEqual(history.actor_type, OperationHistory.ActorType.SYSTEM_USER)
+        self.assertEqual(history.actor_id, self.user.pk)
+        self.assertEqual(
+            history.change_details["before"]["credential_status"],
+            SystemUser.CredentialStatus.TEMPORARY,
+        )
+        self.assertEqual(
+            history.change_details["after"]["credential_status"],
+            SystemUser.CredentialStatus.REGULAR,
+        )
+        self.assertIsNone(history.change_details["after"]["temporary_expires_at"])
+        self.assertEqual(history.change_details["action"], "temporary_password_changed")
+        persisted_details = json.dumps(
+            {
+                "history": list(OperationHistory.objects.values_list("change_details", flat=True)),
+                "logs": list(SystemLog.objects.values_list("event_details", "related_info", "error_info")),
+            },
+            ensure_ascii=False,
+        )
+        rendered = response.content.decode("utf-8")
+        for secret in (self.temporary_password, self.new_password):
+            self.assertNotIn(secret, persisted_details)
+            self.assertNotIn(secret, rendered)
+
+    def test_old_temporary_password_cannot_repeat_change_after_success(self):
+        first = self.client.post("/staff/change-temporary-password/", self.payload())
+        self.assertContains(first, "パスワードの変更が完了しました")
+        second = self.client.post("/staff/change-temporary-password/", self.payload())
+        self.assertContains(second, "ログインIDまたは一時パスワードを確認")
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credential_status, SystemUser.CredentialStatus.REGULAR)
+        self.assertTrue(self.user.check_password(self.new_password))
+        self.assertEqual(
+            OperationHistory.objects.filter(
+                target_entity="No.1",
+                target_record_id=str(self.user.pk),
+            ).count(),
+            1,
+        )
+
+    def test_confirmation_mismatch_is_rejected_before_authentication(self):
+        response = self.client.post(
+            "/staff/change-temporary-password/",
+            self.payload(confirm_password="Different-Confirmation-Password"),
+        )
+        self.assertContains(response, "新しいパスワードと確認入力が一致しません")
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        self.assertEqual(LoginAttemptState.objects.count(), 0)
+
+    def test_unknown_identifier_and_wrong_password_have_the_same_generic_response(self):
+        wrong = self.client.post(
+            "/staff/change-temporary-password/",
+            self.payload(temporary_password="Incorrect-Temporary-Password"),
+        )
+        self.assertContains(wrong, "ログインIDまたは一時パスワードを確認")
+        LoginAttemptState.objects.all().delete()
+        SystemLog.objects.all().delete()
+        unknown = self.client.post(
+            "/staff/change-temporary-password/",
+            self.payload(login_identifier="PA-UNKNOWN0001"),
+        )
+        self.assertContains(unknown, "ログインIDまたは一時パスワードを確認")
+        self.assertEqual(
+            list(wrong.context["form"].non_field_errors()),
+            list(unknown.context["form"].non_field_errors()),
+        )
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_non_staff_disabled_staff_and_invalid_role_are_rejected(self):
+        cases = (
+            ("family", {"account_type": SystemUser.AccountType.FAMILY}),
+            ("disabled_staff", {"account_status": SystemUser.AccountStatus.DISABLED}),
+        )
+        for label, updates in cases:
+            with self.subTest(label=label):
+                SystemUser.objects.filter(pk=self.user.pk).update(**updates)
+                response = self.client.post("/staff/change-temporary-password/", self.payload())
+                self.assertContains(response, "ログインIDまたは一時パスワードを確認")
+                self.assertEqual(OperationHistory.objects.count(), 0)
+                LoginAttemptState.objects.all().delete()
+                SystemLog.objects.all().delete()
+                SystemUser.objects.filter(pk=self.user.pk).update(
+                    account_type=SystemUser.AccountType.STAFF,
+                    account_status=SystemUser.AccountStatus.ENABLED,
+                )
+
+        PermissionRole.objects.filter(pk=self.role.pk).update(status=PermissionRole.Status.DISABLED)
+        response = self.client.post("/staff/change-temporary-password/", self.payload())
+        self.assertContains(response, "ログインIDまたは一時パスワードを確認")
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_non_temporary_credential_states_are_rejected(self):
+        for state in (
+            SystemUser.CredentialStatus.NOT_ISSUED,
+            SystemUser.CredentialStatus.PREPARING,
+            SystemUser.CredentialStatus.REGULAR,
+            SystemUser.CredentialStatus.REVOKED,
+        ):
+            with self.subTest(state=state):
+                SystemUser.objects.filter(pk=self.user.pk).update(credential_status=state)
+                response = self.client.post("/staff/change-temporary-password/", self.payload())
+                self.assertContains(response, "ログインIDまたは一時パスワードを確認")
+                self.assertEqual(OperationHistory.objects.count(), 0)
+                LoginAttemptState.objects.all().delete()
+                SystemLog.objects.all().delete()
+                SystemUser.objects.filter(pk=self.user.pk).update(
+                    credential_status=SystemUser.CredentialStatus.TEMPORARY,
+                )
+
+    def test_temporary_credential_expiring_at_the_current_time_is_rejected(self):
+        fixed_now = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
+        SystemUser.objects.filter(pk=self.user.pk).update(temporary_expires_at=fixed_now)
+        with patch("django.utils.timezone.now", return_value=fixed_now):
+            response = self.client.post("/staff/change-temporary-password/", self.payload())
+        self.assertContains(response, "ログインIDまたは一時パスワードを確認")
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertEqual(self.user.temporary_expires_at, fixed_now)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    @override_settings(
+        AUTH_PASSWORD_VALIDATORS=[
+            {
+                "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
+                "OPTIONS": {"min_length": 30},
+            }
+        ]
+    )
+    def test_configured_django_password_validation_is_applied(self):
+        response = self.client.post(
+            "/staff/change-temporary-password/",
+            self.payload(new_password="too-short", confirm_password="too-short"),
+        )
+        self.assertTrue(response.context["form"].errors["new_password"])
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertTrue(self.user.check_password(self.temporary_password))
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_history_failure_rolls_back_user_change_and_logs_no_secret(self):
+        with patch.object(OperationHistory.objects, "create", side_effect=RuntimeError("history unavailable")):
+            response = self.client.post("/staff/change-temporary-password/", self.payload())
+        self.assertContains(response, "ログインIDまたは一時パスワードを確認")
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertIsNotNone(self.user.temporary_expires_at)
+        self.assertTrue(self.user.check_password(self.temporary_password))
+        self.assertFalse(self.user.check_password(self.new_password))
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        self.assertEqual(SystemLog.objects.filter(source="core.temporary_password_change").count(), 1)
+        serialized = json.dumps(
+            {
+                "history": list(OperationHistory.objects.values_list("change_details", flat=True)),
+                "logs": list(SystemLog.objects.values_list("event_details", "related_info", "error_info")),
+            },
+            ensure_ascii=False,
+        )
+        self.assertNotIn(self.temporary_password, serialized)
+        self.assertNotIn(self.new_password, serialized)
+
+    def test_login_attempt_log_failure_denies_password_change(self):
+        with patch.object(SystemLog.objects, "create", side_effect=RuntimeError("log unavailable")):
+            response = self.client.post(
+                "/staff/change-temporary-password/",
+                self.payload(temporary_password="Incorrect-Temporary-Password"),
+            )
+        self.assertContains(response, "ログインIDまたは一時パスワードを確認")
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertEqual(LoginAttemptState.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_csrf_is_required(self):
+        from django.test import Client
+
+        client = Client(enforce_csrf_checks=True)
+        response = client.post("/staff/change-temporary-password/", self.payload())
+        self.assertEqual(response.status_code, 403)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+class TemporaryPasswordChangeConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.role = PermissionRole.objects.create(
+            role_name="並行パスワード変更テストロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.user = SystemUser.objects.create_user(
+            login_identifier="PA-TMPCONCUR001",
+            password="Temporary-Concurrent-Password",
+            permission_role=self.role,
+            full_name="架空の並行変更テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.TEMPORARY,
+            temporary_expires_at=django_timezone.now() + timedelta(hours=168),
+            issuance_id=uuid4(),
+        )
+
+    def test_simultaneous_submissions_create_at_most_one_change_and_history(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from django.test import Client
+
+        barrier = threading.Barrier(2)
+        payload = {
+            "login_identifier": self.user.login_identifier,
+            "temporary_password": "Temporary-Concurrent-Password",
+            "new_password": "New-Concurrent-Password-For-Unit-8",
+            "confirm_password": "New-Concurrent-Password-For-Unit-8",
+        }
+
+        def submit():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                return Client().post("/staff/change-temporary-password/", payload).content
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            responses = list(executor.map(lambda _index: submit(), range(2)))
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.credential_status, SystemUser.CredentialStatus.REGULAR)
+        self.assertTrue(self.user.check_password(payload["new_password"]))
+        self.assertEqual(
+            OperationHistory.objects.filter(
+                target_entity="No.1",
+                target_record_id=str(self.user.pk),
+                operation_type=OperationHistory.OperationType.STATUS_CHANGE,
+            ).count(),
+            1,
+        )
+        self.assertEqual(sum("パスワードの変更が完了しました" in response.decode("utf-8") for response in responses), 1)

@@ -1,3 +1,12 @@
+## 2026-11-06
+
+### 第8作業単位：初回・再発行後のパスワード変更
+
+- `/staff/change-temporary-password/`に専用画面とフォームを追加し、既存の試行制限付き認証を通じて一時パスワードを確認。通常セッションは発行せず、Django標準パスワード検証・ハッシュ更新を実施。
+- No.1状態変更と本人を操作者とするNo.29履歴を一体確定し、履歴保存失敗時はロールバック。期限切れ・不一致・無効状態・重複操作を拒否し、秘密情報を履歴・技術ログ・画面応答に保存しない。
+- 新規13件を含む107件のPostgreSQL隔離テストが成功。`manage.py check`正常、`makemigrations --check --dry-run`変更なし。開発DBの6業務テーブルは0件、適用済みは`core.0001_initial`・`core.0002_systemlog_functionpermission_operationhistory`のまま。
+- DEC-117、README、PROJECT_STRUCTUREへ実装範囲と確認結果を反映。第9作業単位以降、業務モデル・要件設計・DB・Gitコミット／プッシュは対象外。
+
 ## 2026-11-05
 
 ### 第48チャット：Python 3.14.8の正式採用と第1作業単位完了

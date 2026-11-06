@@ -11,6 +11,7 @@ C:\Project A\
 ├── PROJECT_STRUCTURE.md              # この構成図
 ├── DECISIONS.md                      # 設計判断の正本（DEC-001以降）
 ├── CHANGELOG.md                      # 変更履歴
+├── IMPLEMENTATION_ROADMAP.md         # 実装順序・完了条件・脱線防止ルールの正本
 ├── .gitignore                        # Git除外設定
 │
 ├── 00_master/                        # 要件情報のマスター正本
@@ -54,9 +55,11 @@ C:\Project A\
 │       └── core/                     # 業務ドメイン基盤
 │           ├── __init__.py
 │           ├── apps.py
+│           ├── forms.py
 │           ├── managers.py
 │           ├── models.py
 │           ├── tests.py
+│           ├── views.py
 │           ├── migrations/
 │           │   ├── __init__.py
 │           │   ├── 0001_initial.py
@@ -69,13 +72,17 @@ C:\Project A\
 │           │       ├── initialize_facility.py
 │           │       ├── issue_initial_admin_credentials.py
 │           │       └── recover_initial_admin_credentials.py
-│           └── services/
+│           ├── services/
 │               ├── __init__.py
 │               ├── credential_issuance.py
 │               ├── login_attempts.py
 │               ├── session_authentication.py
 │               ├── staff_authentication.py
-│               └── staff_permissions.py
+│               ├── staff_permissions.py
+│               └── temporary_password_change.py
+│           └── templates/
+│               └── core/
+│                   └── temporary_password_change.html
 │
 ├── 99_chat-archive/                  # 過去チャット・検討記録（複数のMarkdown）
 │   ├── 23〜51_*                      # 要件・データモデル・権限・認証等の作業記録
@@ -98,6 +105,7 @@ C:\Project A\
 - **実装**：Django設定は`05_app/backend/config/`、モデル・管理コマンド・サービス・テストは`05_app/backend/core/`にあります。
 - **DB**：PostgreSQLのローカル構成は`05_app/database/compose.yaml`、Djangoマイグレーション履歴は`core/migrations/`にあります。
 - **履歴と検証支援**：過去の会話記録は`99_chat-archive/`、トレーサビリティの生成・検証スクリプトはルートの`*.mjs`です。
+- **実装計画**：作業単位の順序・完了条件・脱線防止ルールはルートの`IMPLEMENTATION_ROADMAP.md`を参照します。要件・設計詳細の正本は従来どおり各対応成果物です。
 
 ## 表示対象外
 
