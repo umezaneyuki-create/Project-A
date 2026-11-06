@@ -2446,8 +2446,673 @@ class StaffLoginViewTests(TestCase):
         self.assertContains(response, "一時パスワードで認証しました")
         self.assertContains(response, "/staff/change-temporary-password/")
         self.assertNotIn("_auth_user_id", self.client.session)
-        self.assertEqual(OperationHistory.objects.count(), 0)
+        change_response = self.client.post(
+            "/staff/change-temporary-password/",
+            {
+                "login_identifier": self.temporary_login_identifier,
+                "temporary_password": self.temporary_password,
+                "new_password": "New-Regular-Password-From-Web-9",
+                "confirm_password": "New-Regular-Password-From-Web-9",
+            },
+        )
+        self.assertContains(change_response, "パスワードの変更が完了しました")
+        self.assertContains(change_response, "/staff/login/")
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.temporary_user.refresh_from_db()
+        self.assertEqual(self.temporary_user.credential_status, SystemUser.CredentialStatus.REGULAR)
 
+        regular_login = self.client.post(
+            "/staff/login/",
+            self._login_payload(
+                identifier=self.temporary_login_identifier,
+                password="New-Regular-Password-From-Web-9",
+            ),
+        )
+        self.assertRedirects(regular_login, "/staff/", fetch_redirect_response=False)
+        self.assertEqual(self.client.session.get("_auth_user_id"), str(self.temporary_user.pk))
+
+
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+class StaffAccountManagementTests(TestCase):
+    def setUp(self):
+        from django.test import Client, RequestFactory
+
+        from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
+
+        self.client = Client()
+        self.request = RequestFactory().post("/")
+        self.manager_role = PermissionRole.objects.create(
+            role_name="架空のA4管理者ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self._populate_role(self.manager_role, allow_management=True)
+        self.manager = SystemUser.objects.create_user(
+            login_identifier="PA-A4MANAGER001",
+            password="A4-Manager-Password-For-Tests",
+            permission_role=self.manager_role,
+            full_name="架空のA4管理担当",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        self.client.force_login(self.manager)
+        self.request.user = self.manager
+        self.target_role = PermissionRole.objects.create(
+            role_name="架空のA4対象ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self._populate_role(self.target_role)
+        self.FUNCTION_CODES = FUNCTION_CODES
+        self.OPERATION_FIELDS = OPERATION_FIELDS
+
+    def _populate_role(self, role, *, allow_management=False):
+        from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS
+
+        for code in FunctionPermission.BusinessFunction.values:
+            applicable = APPLICABLE_OPERATIONS[code]
+            values = {
+                field: (
+                    FunctionPermission.PermissionValue.ALLOW
+                    if allow_management and code in {"STAFF_ACCOUNT", "ROLE_MANAGE"} and field == "manage_permission"
+                    else FunctionPermission.PermissionValue.ALLOW
+                    if allow_management and code in {"STAFF_ACCOUNT", "ROLE_MANAGE"} and field in {"view_permission", "create_permission", "edit_permission"}
+                    else FunctionPermission.PermissionValue.DENY
+                    if field in applicable
+                    else FunctionPermission.PermissionValue.NOT_APPLICABLE
+                )
+                for field in (
+                    "view_permission", "create_permission", "edit_permission", "delete_permission",
+                    "confirm_permission", "publish_permission", "manage_permission",
+                )
+            }
+            FunctionPermission.objects.create(
+                permission_role=role, business_function=code, **values
+            )
+
+    def _make_staff(self, *, name="架空の対象職員", identifier="PA-A4TARGET0001", role=None, status="無効"):
+        role = role or self.target_role
+        user = SystemUser.objects.create_user(
+            login_identifier=identifier,
+            password="A4-Target-Password-For-Tests" if status == "有効" else None,
+            permission_role=role,
+            full_name=name,
+            name_kana="カクウノタイショウシャ",
+            position="介護職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=status,
+            credential_status=(SystemUser.CredentialStatus.REGULAR if status == "有効" else SystemUser.CredentialStatus.NOT_ISSUED),
+        )
+        OperationHistory.objects.create(
+            target_entity="No.1",
+            target_record_id=str(user.pk),
+            operation_type=OperationHistory.OperationType.CREATE,
+            actor_type=OperationHistory.ActorType.SYSTEM_USER,
+            actor=self.manager,
+            operated_at=django_timezone.now(),
+            change_details={"before": None, "after": {"account_status": status, "permission_role_id": role.pk}},
+        )
+        return user
+
+    def _make_unissued_no_email_staff(self, *, identifier="PA-A4NOMAIL0001"):
+        user = SystemUser.objects.create_user(
+            login_identifier=identifier,
+            permission_role=self.target_role,
+            full_name="架空のメール未登録職員",
+            email="",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.NOT_ISSUED,
+        )
+        OperationHistory.objects.create(
+            target_entity="No.1",
+            target_record_id=str(user.pk),
+            operation_type=OperationHistory.OperationType.CREATE,
+            actor_type=OperationHistory.ActorType.SYSTEM_USER,
+            actor=self.manager,
+            operated_at=django_timezone.now(),
+            change_details={"before": None, "after": {"account_status": user.account_status}},
+        )
+        return user
+
+    def test_account_and_role_lists_default_to_enabled_staff_scope(self):
+        from django.test import Client
+
+        active = self._make_staff(status="有効")
+        disabled = self._make_staff(identifier="PA-A4DISABLED01", name="架空の停止職員")
+        response = self.client.get("/staff/accounts/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, active.full_name)
+        self.assertNotContains(response, disabled.full_name)
+
+        family_role = PermissionRole.objects.create(
+            role_name="固定家族本人ロール表示確認",
+            target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON,
+            status=PermissionRole.Status.ENABLED,
+        )
+        response = self.client.get("/staff/roles/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.manager_role.role_name)
+        self.assertNotContains(response, family_role.role_name)
+
+    def test_direct_account_management_url_without_view_permission_is_denied(self):
+        from django.test import Client
+
+        viewer_role = PermissionRole.objects.create(
+            role_name="架空の作成専用ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self._populate_role(viewer_role)
+        FunctionPermission.objects.filter(
+            permission_role=viewer_role, business_function="STAFF_ACCOUNT"
+        ).update(create_permission=FunctionPermission.PermissionValue.ALLOW)
+        user = SystemUser.objects.create_user(
+            login_identifier="PA-A4CREATEONLY", password="A4-Create-Only-Password",
+            permission_role=viewer_role, full_name="架空の作成専用担当",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        client = Client()
+        client.force_login(user)
+        self.assertEqual(client.get("/staff/accounts/").status_code, 403)
+        self.assertEqual(client.post("/staff/accounts/new/", {"full_name": "無権限登録"}).status_code, 200)
+        self.assertFalse(SystemUser.objects.filter(full_name="無権限登録").exists())
+
+        hidden_candidate = self._make_staff(
+            name="閲覧権限なしには見せない候補",
+            identifier="PA-A4HIDDEN0001",
+        )
+        hidden_candidate.email = "candidate@example.test"
+        hidden_candidate.save(update_fields=("email",))
+        response = client.post("/staff/accounts/new/", {
+            "full_name": "新規入力の架空職員", "name_kana": "シンキニュウリョク",
+            "permission_role": str(self.target_role.pk), "email": "candidate@example.test",
+            "phone": "", "confirm_registration": "on",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "重複候補")
+        self.assertNotContains(response, hidden_candidate.full_name)
+
+    def test_staff_registration_generates_unique_identifier_disabled_unusable_user_and_audit(self):
+        from core.services.staff_account_management import create_staff_account
+
+        user = create_staff_account(self.request, {
+            "full_name": "新規の架空職員", "name_kana": "シンキノカクウショクイン",
+            "position": "介護職員", "email": "new-staff@example.test", "phone": "03-1234-5678",
+            "permission_role": self.target_role.pk,
+        })
+        self.assertRegex(user.login_identifier, r"^PA-[A-HJ-KM-NP-Z2-9]{12}$")
+        self.assertEqual(user.account_type, SystemUser.AccountType.STAFF)
+        self.assertEqual(user.account_status, SystemUser.AccountStatus.DISABLED)
+        self.assertEqual(user.credential_status, SystemUser.CredentialStatus.NOT_ISSUED)
+        self.assertFalse(user.has_usable_password())
+        history = OperationHistory.objects.get(target_entity="No.1", target_record_id=str(user.pk))
+        self.assertEqual(history.operation_type, OperationHistory.OperationType.CREATE)
+        self.assertEqual(history.actor_id, self.manager.pk)
+        self.assertNotIn("password", history.change_details["after"])
+
+    def test_duplicate_staff_registration_requires_explicit_separate_person_decision(self):
+        existing = self._make_staff(name="佐藤 架空", identifier="PA-A4DUPLICATE1")
+        payload = {
+            "full_name": "佐藤 架空", "name_kana": "サトウカクウ", "position": "介護職員",
+            "email": "", "phone": "", "permission_role": str(self.target_role.pk), "confirm_registration": "on",
+        }
+        response = self.client.post("/staff/accounts/new/", payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "重複候補")
+        self.assertEqual(SystemUser.objects.filter(account_type=SystemUser.AccountType.STAFF).count(), 2)
+
+        response = self.client.post("/staff/accounts/new/", {**payload, "duplicate_resolution": "same_person"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(SystemUser.objects.filter(account_type=SystemUser.AccountType.STAFF).count(), 2)
+
+        response = self.client.post("/staff/accounts/new/", {**payload, "duplicate_resolution": "different_person"})
+        self.assertEqual(response.status_code, 302)
+        created_id = int(response["Location"].rstrip("/").split("/")[-1])
+        created = SystemUser.objects.get(pk=created_id)
+        histories = OperationHistory.objects.filter(target_entity="No.1", target_record_id=str(created.pk))
+        self.assertTrue(histories.filter(operation_type=OperationHistory.OperationType.CONFIRM).exists())
+        self.assertTrue(existing.pk)
+
+    def test_staff_basic_edit_does_not_change_identity_role_or_status(self):
+        from core.services.staff_account_management import update_staff_basic
+
+        target = self._make_staff()
+        update_staff_basic(self.request, target.pk, {
+            "full_name": "更新後の架空職員", "name_kana": "コウシンゴ", "position": "看護職員",
+            "email": "updated@example.test", "phone": "080-1111-2222",
+        })
+        target.refresh_from_db()
+        self.assertEqual(target.full_name, "更新後の架空職員")
+        self.assertEqual(target.permission_role_id, self.target_role.pk)
+        self.assertEqual(target.account_status, SystemUser.AccountStatus.DISABLED)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.1", target_record_id=str(target.pk)).count(), 2)
+
+    def test_staff_role_assignment_rejects_self_and_preserves_admin_counts(self):
+        from core.services.staff_account_management import ManagementOperationError, change_staff_role
+
+        with self.assertRaises(ManagementOperationError):
+            change_staff_role(self.request, self.manager.pk, self.target_role.pk)
+        target = self._make_staff()
+        changed = change_staff_role(self.request, target.pk, self.manager_role.pk)
+        self.assertEqual(changed.permission_role_id, self.manager_role.pk)
+        self.assertGreaterEqual(
+            OperationHistory.objects.filter(target_entity="No.1", target_record_id=str(target.pk)).count(), 2
+        )
+
+    def test_staff_status_transitions_use_history_and_required_reason(self):
+        from core.services.staff_account_management import ManagementOperationError, set_staff_status
+
+        target = self._make_staff()
+        enabled = set_staff_status(self.request, target.pk, enabled=True)
+        self.assertEqual(enabled.account_status, SystemUser.AccountStatus.ENABLED)
+        first = OperationHistory.objects.filter(target_entity="No.1", target_record_id=str(target.pk)).latest("pk")
+        self.assertEqual(first.change_details["reason"], "初回有効化")
+        set_staff_status(self.request, target.pk, enabled=False, reason="停止理由")
+        with self.assertRaises(ManagementOperationError):
+            set_staff_status(self.request, target.pk, enabled=True)
+        resumed = set_staff_status(self.request, target.pk, enabled=True, reason="再開理由")
+        self.assertEqual(resumed.account_status, SystemUser.AccountStatus.ENABLED)
+        self.assertEqual(
+            OperationHistory.objects.filter(target_entity="No.1", target_record_id=str(target.pk)).count(), 4
+        )
+
+    def test_staff_status_cannot_suspend_self_or_leave_no_management_right_holder(self):
+        from core.services.staff_account_management import ManagementOperationError, set_staff_status
+
+        with self.assertRaises(ManagementOperationError):
+            set_staff_status(self.request, self.manager.pk, enabled=False, reason="test")
+        target = self._make_staff(status="有効")
+        with patch("core.services.staff_account_management._manager_count", return_value=0):
+            with self.assertRaises(ManagementOperationError):
+                set_staff_status(self.request, target.pk, enabled=False, reason="test")
+        target.refresh_from_db()
+        self.assertEqual(target.account_status, SystemUser.AccountStatus.ENABLED)
+
+    def test_new_staff_role_is_disabled_with_31_complete_safe_default_rows_and_audit(self):
+        from core.services.staff_account_management import create_staff_role
+
+        role = create_staff_role(self.request, {
+            "role_name": "新規の架空ロール", "description": "テスト用",
+        })
+        self.assertEqual(role.target_account_group, PermissionRole.AccountGroup.STAFF)
+        self.assertEqual(role.status, PermissionRole.Status.DISABLED)
+        rows = list(FunctionPermission.objects.filter(permission_role=role))
+        self.assertEqual(len(rows), 31)
+        for row in rows:
+            for field in self.OPERATION_FIELDS:
+                value = getattr(row, field)
+                if field in __import__("core.management.commands.initialize_facility", fromlist=["APPLICABLE_OPERATIONS"]).APPLICABLE_OPERATIONS[row.business_function]:
+                    self.assertEqual(value, FunctionPermission.PermissionValue.DENY)
+                else:
+                    self.assertEqual(value, FunctionPermission.PermissionValue.NOT_APPLICABLE)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.3", target_record_id__isnull=False).count(), 31)
+
+    def test_role_creation_rejects_reserved_and_duplicate_names(self):
+        from core.services.staff_account_management import ManagementOperationError, create_staff_role
+
+        for value in ("家族・本人", "   ", "架空のA4管理者ロール"):
+            with self.subTest(value=value), self.assertRaises(ManagementOperationError):
+                create_staff_role(self.request, {"role_name": value, "description": ""})
+
+    def test_role_management_views_require_confirmation_and_use_current_permission_version(self):
+        create_url = "/staff/roles/new/"
+        base_payload = {"role_name": "架空の画面登録ロール", "description": "画面経由テスト"}
+        response = self.client.post(create_url, base_payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(PermissionRole.objects.filter(role_name=base_payload["role_name"]).exists())
+
+        response = self.client.post(create_url, {**base_payload, "confirm_change": "on"})
+        self.assertEqual(response.status_code, 302)
+        role = PermissionRole.objects.get(role_name=base_payload["role_name"])
+        detail_url = f"/staff/roles/{role.pk}/"
+        response = self.client.get(detail_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "機能別権限設定")
+        self.assertContains(response, "permission_version")
+
+        response = self.client.post(detail_url, {
+            "action": "role_enable", "expected_updated_at": role.updated_at.isoformat(), "confirm_change": "on",
+        })
+        self.assertEqual(response.status_code, 200)
+        role.refresh_from_db()
+        self.assertEqual(role.status, PermissionRole.Status.ENABLED)
+
+        from core.services.staff_account_management import role_permission_version
+
+        payload = {
+            "action": "save_permissions", "permission_version": role_permission_version(role),
+            "reason": "画面経由の架空テスト", "confirm_change": "on",
+        }
+        rows = {row.business_function: row for row in FunctionPermission.objects.filter(permission_role=role)}
+        for code, row in rows.items():
+            for field in self.OPERATION_FIELDS:
+                payload[f"{code}__{field}"] = getattr(row, field)
+        payload["STAFF_ACCOUNT__view_permission"] = FunctionPermission.PermissionValue.ALLOW
+        response = self.client.post(detail_url, payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "機能別権限定義を保存しました")
+        self.assertEqual(
+            FunctionPermission.objects.get(permission_role=role, business_function="STAFF_ACCOUNT").view_permission,
+            FunctionPermission.PermissionValue.ALLOW,
+        )
+
+    def test_role_status_initial_enable_and_disable_conditions_are_enforced(self):
+        from core.services.staff_account_management import ManagementOperationError, create_staff_role, set_staff_role_status
+
+        role = create_staff_role(self.request, {"role_name": "状態確認用ロール", "description": ""})
+        set_staff_role_status(self.request, role.pk, enabled=True)
+        role.refresh_from_db()
+        self.assertEqual(role.status, PermissionRole.Status.ENABLED)
+        with self.assertRaises(ManagementOperationError):
+            set_staff_role_status(self.request, role.pk, enabled=False)
+        set_staff_role_status(self.request, role.pk, enabled=False, reason="利用終了")
+        with self.assertRaises(ManagementOperationError):
+            set_staff_role_status(self.request, role.pk, enabled=True)
+        set_staff_role_status(self.request, role.pk, enabled=True, reason="再利用")
+
+    def test_role_permission_update_is_atomic_and_records_each_changed_no3_row(self):
+        from core.services.staff_account_management import update_role_permissions
+
+        values = {}
+        for row in FunctionPermission.objects.filter(permission_role=self.target_role):
+            values[row.business_function] = {field: getattr(row, field) for field in self.OPERATION_FIELDS}
+        values["WATER_RECORD"]["view_permission"] = FunctionPermission.PermissionValue.ALLOW
+        before_histories = OperationHistory.objects.filter(target_entity="No.3").count()
+        changed_count = update_role_permissions(
+            self.request, self.target_role.pk, values, reason="権限定義テスト",
+        )
+        self.assertEqual(changed_count, 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.3").count(), before_histories + 1)
+        self.assertEqual(
+            FunctionPermission.objects.get(permission_role=self.target_role, business_function="WATER_RECORD").view_permission,
+            FunctionPermission.PermissionValue.ALLOW,
+        )
+
+    def test_role_permission_update_cannot_change_not_applicable_values(self):
+        from core.services.staff_account_management import ManagementOperationError, update_role_permissions
+
+        values = {}
+        for row in FunctionPermission.objects.filter(permission_role=self.target_role):
+            values[row.business_function] = {field: getattr(row, field) for field in self.OPERATION_FIELDS}
+        values["STAFF_ACCOUNT"]["delete_permission"] = FunctionPermission.PermissionValue.DENY
+        before = FunctionPermission.objects.get(permission_role=self.target_role, business_function="STAFF_ACCOUNT").delete_permission
+        with self.assertRaises(ManagementOperationError):
+            update_role_permissions(self.request, self.target_role.pk, values, reason="不正値")
+        self.assertEqual(
+            FunctionPermission.objects.get(permission_role=self.target_role, business_function="STAFF_ACCOUNT").delete_permission,
+            before,
+        )
+
+    def test_fixed_family_role_is_read_only_and_post_is_denied(self):
+        family = PermissionRole.objects.create(
+            role_name="既存家族本人固定ロール", target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.assertEqual(self.client.get(f"/staff/roles/{family.pk}/").status_code, 200)
+        response = self.client.post(f"/staff/roles/{family.pk}/", {"action": "role_disable", "reason": "変更"})
+        self.assertEqual(response.status_code, 200)
+        family.refresh_from_db()
+        self.assertEqual(family.status, PermissionRole.Status.ENABLED)
+
+    def test_credential_screen_delegates_to_existing_issue_revoke_services(self):
+        target = self._make_staff(status="有効")
+        payload = {
+            "action": "credential", "credential_action": "revoke", "verification_method": "架空の本人確認",
+            "verification_result": "一致", "recipient_category": "本人",
+            "recipient_authority_result": "確認済み", "identity_confirmation_reference": "TEST-ID",
+            "maintenance_record_reference": "TEST-MAINT", "facility_approval_reference": "TEST-APPROVAL",
+            "operator_reference": "TEST-OPERATOR", "reason": "TEST-REASON", "confirm_change": "on",
+        }
+        with patch("core.views.revoke_credentials", return_value={"credential_status": "失効"}) as revoke:
+            response = self.client.post(f"/staff/accounts/{target.pk}/", payload)
+        self.assertEqual(response.status_code, 200)
+        revoke.assert_called_once()
+
+    def test_in_person_credential_is_displayed_once_and_activated_only_after_handoff_confirmation(self):
+        from django.test import Client
+
+        target = self._make_unissued_no_email_staff()
+        detail_url = f"/staff/accounts/{target.pk}/"
+        evidence_payload = {
+            "action": "credential", "credential_action": "issue", "verification_method": "対面で職員情報と照合",
+            "verification_result": "一致", "recipient_category": "本人",
+            "recipient_authority_result": "確認済み", "identity_confirmation_reference": "TEST-ID-PERSON",
+            "maintenance_record_reference": "TEST-MAINT-PERSON", "facility_approval_reference": "TEST-APPROVAL-PERSON",
+            "operator_reference": "TEST-OPERATOR-PERSON", "reason": "メール未登録職員の対面交付テスト",
+            "confirm_change": "on",
+        }
+        with patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager):
+            response = self.client.post(detail_url, evidence_payload)
+        self.assertEqual(response.status_code, 200)
+        credentials = response.context["one_time_credentials"]
+        password = credentials["temporary_password"]
+        issuance_id = str(credentials["issuance_id"])
+        self.assertEqual(response.content.decode().count(password), 1)
+        self.assertIn("no-store", response["Cache-Control"])
+        self.assertEqual(response["Referrer-Policy"], "no-referrer")
+        self.assertNotIn("sessionid", response.cookies)
+        self.assertFalse(response.has_header("Location"))
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.PREPARING)
+        self.assertTrue(target.check_password(password))
+
+        serialized = json.dumps(
+            list(OperationHistory.objects.filter(target_entity="No.1", target_record_id=str(target.pk)).values_list("change_details", flat=True))
+            + list(SystemLog.objects.values_list("related_info", flat=True)),
+            ensure_ascii=False,
+        )
+        self.assertNotIn(password, serialized)
+        self.assertNotIn(password, repr(dict(self.client.session.items())))
+
+        with patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager):
+            repeated_prepare = self.client.post(detail_url, evidence_payload)
+        self.assertEqual(repeated_prepare.status_code, 200)
+        self.assertNotIn(password, repeated_prepare.content.decode())
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.PREPARING)
+        self.assertEqual(str(target.issuance_id), issuance_id)
+
+        anonymous_client = Client()
+        login_response = anonymous_client.post("/staff/login/", {
+            "login_identifier": target.login_identifier, "password": password,
+        })
+        self.assertEqual(login_response.status_code, 200)
+        self.assertNotIn("_auth_user_id", anonymous_client.session)
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.PREPARING)
+
+        confirmation = {
+            "action": "confirm_in_person_delivery", "issuance_id": issuance_id, "confirm_delivery": "on",
+        }
+        with patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager):
+            response = self.client.post(detail_url, confirmation)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(password, response.content.decode())
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertTrue(target.check_password(password))
+        histories = list(OperationHistory.objects.filter(
+            target_entity="No.1", target_record_id=str(target.pk), change_details__issuance_id=issuance_id,
+        ).order_by("operated_at", "pk"))
+        self.assertEqual(len(histories), 2)
+        self.assertEqual(histories[-1].actor_id, self.manager.pk)
+        self.assertEqual(histories[-1].change_details["action"], "staff_in_person_delivery_completed")
+        logs = list(SystemLog.objects.filter(related_info__issuance_id=issuance_id))
+        self.assertEqual(len(logs), 2)
+        self.assertNotIn(password, json.dumps([row.change_details for row in histories] + [row.related_info for row in logs]))
+
+        with patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager):
+            replay = self.client.post(detail_url, confirmation)
+        self.assertEqual(replay.status_code, 200)
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertNotIn(password, replay.content.decode())
+        get_response = self.client.get(detail_url)
+        self.assertNotIn(password, get_response.content.decode())
+
+    def test_in_person_prepare_failure_rolls_back_and_leaves_no_login_credential(self):
+        from core.services.credential_issuance import CredentialOperationError, prepare_staff_credentials_for_in_person
+
+        target = self._make_unissued_no_email_staff()
+        from core.services.credential_issuance import VerificationEvidence
+
+        evidence = VerificationEvidence(
+            verification_method="対面照合", verification_result="一致", recipient_category="本人",
+            recipient_authority_result="確認済み", identity_confirmation_reference="ID-REF",
+            maintenance_record_reference="MAINT-REF", facility_approval_reference="APPROVAL-REF",
+            operator_reference="OPERATOR-REF", reason="テスト",
+        )
+        history_count = OperationHistory.objects.count()
+        with (
+            patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager),
+            patch("core.services.credential_issuance._write_log", side_effect=RuntimeError("No30 failure")),
+            self.assertRaises(CredentialOperationError),
+        ):
+            prepare_staff_credentials_for_in_person(self.request, target.pk, evidence)
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.NOT_ISSUED)
+        self.assertFalse(target.has_usable_password())
+        self.assertIsNone(target.issuance_id)
+        self.assertEqual(OperationHistory.objects.count(), history_count)
+
+    def test_in_person_route_requires_face_to_face_evidence_and_an_unregistered_email(self):
+        from core.services.credential_issuance import (
+            CredentialOperationError, VerificationEvidence, prepare_staff_credentials_for_in_person,
+        )
+
+        target = self._make_unissued_no_email_staff()
+        evidence = VerificationEvidence(
+            verification_method="電話で確認", verification_result="一致", recipient_category="本人",
+            recipient_authority_result="確認済み", identity_confirmation_reference="ID-REF-3",
+            maintenance_record_reference="MAINT-REF-3", facility_approval_reference="APPROVAL-REF-3",
+            operator_reference="OPERATOR-REF-3", reason="テスト",
+        )
+        with patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager):
+            with self.assertRaises(CredentialOperationError):
+                prepare_staff_credentials_for_in_person(self.request, target.pk, evidence)
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.NOT_ISSUED)
+        evidence = VerificationEvidence(
+            verification_method="対面で職員情報と照合", verification_result="一致", recipient_category="本人",
+            recipient_authority_result="確認済み", identity_confirmation_reference="ID-REF-4",
+            maintenance_record_reference="MAINT-REF-4", facility_approval_reference="APPROVAL-REF-4",
+            operator_reference="OPERATOR-REF-4", reason="テスト",
+        )
+        with patch("core.services.credential_issuance.find_initial_admin", return_value=target):
+            with self.assertRaises(CredentialOperationError):
+                prepare_staff_credentials_for_in_person(self.request, target.pk, evidence)
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.NOT_ISSUED)
+        target.email = "registered@example.test"
+        target.save(update_fields=("email",))
+        with patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager):
+            with self.assertRaises(CredentialOperationError):
+                prepare_staff_credentials_for_in_person(self.request, target.pk, evidence)
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.NOT_ISSUED)
+
+    def test_in_person_confirmation_audit_failure_keeps_preparing_state_and_rejects_stale_id(self):
+        from uuid import uuid4
+
+        from core.services.credential_issuance import (
+            CredentialOperationError, VerificationEvidence,
+            confirm_staff_in_person_delivery, prepare_staff_credentials_for_in_person,
+        )
+
+        target = self._make_unissued_no_email_staff()
+        evidence = VerificationEvidence(
+            verification_method="対面照合", verification_result="一致", recipient_category="本人",
+            recipient_authority_result="確認済み", identity_confirmation_reference="ID-REF-2",
+            maintenance_record_reference="MAINT-REF-2", facility_approval_reference="APPROVAL-REF-2",
+            operator_reference="OPERATOR-REF-2", reason="テスト",
+        )
+        with patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager):
+            result = prepare_staff_credentials_for_in_person(self.request, target.pk, evidence)
+        with patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager):
+            with self.assertRaises(CredentialOperationError):
+                confirm_staff_in_person_delivery(self.request, target.pk, uuid4())
+        with (
+            patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager),
+            patch("core.services.credential_issuance._write_history", side_effect=RuntimeError("No29 failure")),
+            self.assertRaises(CredentialOperationError),
+        ):
+            confirm_staff_in_person_delivery(self.request, target.pk, result["issuance_id"])
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.PREPARING)
+        self.assertTrue(target.has_usable_password())
+        self.assertTrue(SystemLog.objects.filter(
+            related_info__issuance_id=str(result["issuance_id"]), log_level=SystemLog.LogLevel.ERROR,
+        ).exists())
+        target.refresh_from_db()
+        target.temporary_expires_at = django_timezone.now() - timedelta(seconds=1)
+        target.save(update_fields=("temporary_expires_at",))
+        history_count = OperationHistory.objects.filter(
+            target_entity="No.1", target_record_id=str(target.pk),
+        ).count()
+        with patch("core.services.credential_issuance.find_initial_admin", return_value=self.manager):
+            with self.assertRaises(CredentialOperationError):
+                confirm_staff_in_person_delivery(self.request, target.pk, result["issuance_id"])
+        target.refresh_from_db()
+        self.assertEqual(target.credential_status, SystemUser.CredentialStatus.PREPARING)
+        self.assertEqual(
+            OperationHistory.objects.filter(target_entity="No.1", target_record_id=str(target.pk)).count(),
+            history_count,
+        )
+
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+class StaffLoginAdditionalTests(TestCase):
+    regular_login_identifier = "PA-LOGINWEB0001"
+    regular_password = "Correct-Regular-Password-For-Web-9"
+    temporary_login_identifier = "PA-TEMPWEBX0001"
+    temporary_password = "Correct-Temporary-Password-For-Web-9"
+
+    def setUp(self):
+        from django.test import Client
+
+        self.client = Client()
+        self.role = PermissionRole.objects.create(
+            role_name="ログイン画面追加テスト職員ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.regular_user = SystemUser.objects.create_user(
+            login_identifier=self.regular_login_identifier,
+            password=self.regular_password,
+            permission_role=self.role,
+            full_name="架空のログイン画面追加テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        self.temporary_user = SystemUser.objects.create_user(
+            login_identifier=self.temporary_login_identifier,
+            password=self.temporary_password,
+            permission_role=self.role,
+            full_name="架空の一時認証追加テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.TEMPORARY,
+            temporary_expires_at=django_timezone.now() + timedelta(hours=168),
+            issuance_id=uuid4(),
+        )
+
+    @staticmethod
+    def _csrf_token(response):
+        match = re.search(rb'name="csrfmiddlewaretoken" value="([^"]+)"', response.content)
+        if match is None:
+            raise AssertionError("CSRF form token was not rendered")
+        return match.group(1).decode("ascii")
+
+    def _login_payload(self, *, identifier=None, password=None):
+        return {
+            "login_identifier": identifier or self.regular_login_identifier,
+            "password": password or self.regular_password,
+        }
+
+    def test_temporary_password_change_and_regular_login_remain_connected(self):
         change_response = self.client.post(
             "/staff/change-temporary-password/",
             {

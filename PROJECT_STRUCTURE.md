@@ -73,17 +73,22 @@ C:\Project A\
 │           │       ├── issue_initial_admin_credentials.py
 │           │       └── recover_initial_admin_credentials.py
 │           ├── services/
-│               ├── __init__.py
-│               ├── credential_issuance.py
-│               ├── login_attempts.py
-│               ├── session_authentication.py
-│               ├── staff_authentication.py
-│               ├── staff_permissions.py
-│               └── temporary_password_change.py
+│           │   ├── __init__.py
+│           │   ├── credential_issuance.py
+│           │   ├── login_attempts.py
+│           │   ├── session_authentication.py
+│           │   ├── staff_account_management.py
+│           │   ├── staff_authentication.py
+│           │   ├── staff_permissions.py
+│           │   └── temporary_password_change.py
 │           └── templates/
 │               └── core/
 │                   ├── staff_home.html
+│                   ├── staff_account_detail.html
+│                   ├── staff_account_list.html
 │                   ├── staff_login.html
+│                   ├── staff_role_detail.html
+│                   ├── staff_role_list.html
 │                   └── temporary_password_change.html
 │
 ├── 99_chat-archive/                  # 過去チャット・検討記録（複数のMarkdown）
@@ -115,4 +120,4 @@ C:\Project A\
 
 ## 現行実装の範囲
 
-現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・29・30の物理モデル、および初回セットアップ、職員向け共通権限判定、職員認証・セッション、認証情報の発行・失効を扱う基盤が`05_app/backend/`にあります。業務画面・業務機能は別工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。
+現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・29・30の物理モデル、初回セットアップ、職員向け共通権限判定・認証・セッション、認証情報の発行・失効、およびA-4職員アカウント・ロール管理の画面・処理が`05_app/backend/`にあります。その他の業務画面・業務機能は別工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。

@@ -141,7 +141,7 @@ def _snapshot(user):
     }
 
 
-def _eligible_staff(user):
+def _eligible_staff(user, *, require_email=True):
     return (
         user.account_type == SystemUser.AccountType.STAFF
         and user.account_status == SystemUser.AccountStatus.ENABLED
@@ -150,7 +150,7 @@ def _eligible_staff(user):
             target_account_group=PermissionRole.AccountGroup.STAFF,
             status=PermissionRole.Status.ENABLED,
         ).exists()
-        and bool(user.email.strip())
+        and (not require_email or bool(user.email.strip()))
     )
 
 
@@ -166,17 +166,30 @@ def _authorized_actor(request):
     return actor
 
 
-def _prepare(user_id, *, actor, evidence, action, initial=False, allow_reissue=False):
+def _prepare(user_id, *, actor, evidence, action, initial=False, allow_reissue=False, channel="email", request=None):
     evidence_data = _clean_evidence(evidence)
-    _email_configuration()
+    if channel == "email":
+        _email_configuration()
+    elif channel != "in_person":
+        raise CredentialOperationError("認証情報の交付経路を確認できません。")
+    elif "対面" not in evidence_data["verification_method"]:
+        raise CredentialOperationError("メール未登録職員は対面で本人確認してください。")
     temporary_password = _new_temporary_password()
     issuance_id = uuid4()
     expires_at = timezone.now() + timedelta(hours=168)
     try:
         with transaction.atomic():
             user = SystemUser.objects.select_for_update().get(pk=user_id)
-            if not _eligible_staff(user):
-                raise CredentialOperationError("有効な職員アカウントと確認済みメールアドレスが必要です。")
+            if request is not None:
+                actor = _authorized_actor(request)
+            if channel == "in_person":
+                _reject_initial_admin_for_manual_delivery(user)
+            if not _eligible_staff(user, require_email=channel == "email"):
+                if channel == "email":
+                    raise CredentialOperationError("有効な職員アカウントと確認済みメールアドレスが必要です。")
+                raise CredentialOperationError("有効な職員アカウントと対象の交付条件を確認できません。")
+            if channel == "in_person" and user.email.strip():
+                raise CredentialOperationError("メール登録済み職員には既存のメール発行経路を使用してください。")
             if initial:
                 initial_admin = find_initial_admin()
                 if initial_admin.pk != user.pk or _has_regular_credential_history(user):
@@ -220,6 +233,18 @@ def _prepare(user_id, *, actor, evidence, action, initial=False, allow_reissue=F
     except CredentialOperationError:
         raise
     except Exception as exc:
+        if channel == "in_person":
+            try:
+                _write_log(
+                    level=SystemLog.LogLevel.ERROR,
+                    event="In-person credential preparation failed; authentication was not enabled.",
+                    issuance_id=issuance_id,
+                    action=action,
+                    user_id=user_id,
+                    error_type=type(exc).__name__,
+                )
+            except Exception:
+                pass
         raise CredentialOperationError("発行準備を確定できませんでした。メールは送信していません。") from exc
     return temporary_password, issuance_id, expires_at, recipient, login_identifier, evidence_data
 
@@ -340,6 +365,103 @@ def issue_staff_credentials(request, target_user_id, evidence, *, reissue=False)
         raise CredentialOperationError("再発行には既存認証情報の失効確認が必要です。")
     prepared = _prepare(target_user_id, actor=actor, evidence=evidence, action=action, allow_reissue=reissue)
     return _send_and_activate(target_user_id, prepared, action=action, initial=False)
+
+
+def _reject_initial_admin_for_manual_delivery(user):
+    initial_admin = find_initial_admin()
+    if initial_admin.pk == user.pk:
+        raise CredentialOperationError("初回管理者は承認済みの専用発行・復旧手順を使用してください。")
+
+
+def prepare_staff_credentials_for_in_person(request, target_user_id, evidence, *, reissue=False):
+    """Prepare credentials for one-time display; do not enable authentication."""
+    actor = _authorized_actor(request)
+    user = SystemUser.objects.filter(pk=target_user_id).first()
+    if user is None or user.account_type != SystemUser.AccountType.STAFF:
+        raise CredentialOperationError("対象職員を確認できません。")
+    _reject_initial_admin_for_manual_delivery(user)
+    if not reissue and user.credential_status != SystemUser.CredentialStatus.NOT_ISSUED:
+        raise CredentialOperationError("初回発行対象の認証状態ではありません。")
+    if reissue and user.credential_status != SystemUser.CredentialStatus.REVOKED:
+        raise CredentialOperationError("対面再発行には既存認証情報の失効確認が必要です。")
+    prepared = _prepare(
+        target_user_id,
+        actor=actor,
+        evidence=evidence,
+        action="staff_in_person_reissue" if reissue else "staff_in_person_initial_issue",
+        allow_reissue=reissue,
+        channel="in_person",
+        request=request,
+    )
+    password, issuance_id, expires_at, _recipient, login_identifier, _evidence_data = prepared
+    return {
+        "issuance_id": issuance_id,
+        "credential_status": SystemUser.CredentialStatus.PREPARING,
+        "temporary_expires_at": expires_at,
+        "login_identifier": login_identifier,
+        "temporary_password": password,
+    }
+
+
+def confirm_staff_in_person_delivery(request, target_user_id, issuance_id):
+    """Activate a prepared no-email staff credential after explicit handoff confirmation."""
+    actor = _authorized_actor(request)
+    try:
+        with transaction.atomic():
+            user = SystemUser.objects.select_for_update().get(pk=target_user_id)
+            actor = _authorized_actor(request)
+            _reject_initial_admin_for_manual_delivery(user)
+            if user.account_type != SystemUser.AccountType.STAFF:
+                raise CredentialOperationError("職員アカウント以外は対象にできません。")
+            if user.email.strip() or not _eligible_staff(user, require_email=False):
+                raise CredentialOperationError("対象職員または割当ロールの状態を確認できません。")
+            if not PermissionRole.objects.select_for_update().filter(
+                pk=user.permission_role_id,
+                target_account_group=PermissionRole.AccountGroup.STAFF,
+                status=PermissionRole.Status.ENABLED,
+            ).exists():
+                raise CredentialOperationError("対象職員または割当ロールの状態を確認できません。")
+            if user.issuance_id != issuance_id or user.credential_status != SystemUser.CredentialStatus.PREPARING:
+                raise CredentialOperationError("発行処理が一致しないか、既に状態が変更されています。")
+            if user.temporary_expires_at is None or user.temporary_expires_at <= timezone.now():
+                raise CredentialOperationError("一時パスワードの有効期限が切れています。失効後に再発行してください。")
+            if not user.has_usable_password():
+                raise CredentialOperationError("発行準備状態を確認できません。")
+            before = _snapshot(user)
+            user.credential_status = SystemUser.CredentialStatus.TEMPORARY
+            user.save(update_fields=("credential_status", "updated_at"))
+            _write_history(
+                user,
+                before,
+                _snapshot(user),
+                actor=actor,
+                action="staff_in_person_delivery_completed",
+                evidence={"delivery_method": "対面", "delivery_confirmation": "管理者確認済み"},
+                issuance_id=issuance_id,
+            )
+            _write_log(
+                level=SystemLog.LogLevel.INFO,
+                event="In-person credential delivery confirmed; temporary authentication enabled.",
+                issuance_id=issuance_id,
+                action="staff_in_person_delivery_completed",
+                user_id=user.pk,
+            )
+    except CredentialOperationError:
+        raise
+    except Exception as exc:
+        try:
+            _write_log(
+                level=SystemLog.LogLevel.ERROR,
+                event="In-person credential delivery confirmation failed; authentication was not enabled.",
+                issuance_id=issuance_id,
+                action="staff_in_person_delivery_completed",
+                user_id=target_user_id,
+                error_type=type(exc).__name__,
+            )
+        except Exception:
+            pass
+        raise CredentialOperationError("交付完了を確定できませんでした。状態を確認してください。") from exc
+    return {"issuance_id": issuance_id, "credential_status": user.credential_status}
 
 
 def revoke_staff_credentials(request, target_user_id, evidence):

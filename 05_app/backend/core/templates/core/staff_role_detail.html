@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if is_new %}職員ロール登録{% else %}権限ロール詳細{% endif %} | Project A</title>
+  <style>
+    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; font-family: system-ui, sans-serif; }
+    main { max-width: 90rem; margin: auto; padding: 1.25rem; background: white; border: 1px solid #d7dde3; border-radius: .5rem; }
+    section { margin: 1.25rem 0; padding: 1rem; border: 1px solid #d7dde3; border-radius: .4rem; }
+    form.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: .75rem; align-items: end; }
+    label { display: grid; gap: .25rem; } input, select, textarea, button { min-height: 2.5rem; padding: .4rem; font: inherit; }
+    table { width: 100%; border-collapse: collapse; min-width: 64rem; } th, td { border: 1px solid #d7dde3; padding: .35rem; text-align: left; }
+    .scroll { overflow-x: auto; } .muted { color: #59636e; } .error { color: #a32020; }
+  </style>
+</head>
+<body><main>
+  <p><a href="{% url 'staff-home' %}">職員ページ</a> · <a href="{% url 'staff-role-list' %}">権限ロール一覧</a></p>
+  <h1>{% if is_new %}職員系ロール登録{% else %}権限ロール詳細{% endif %}</h1>
+  {% if message %}<p class="{% if message_level == 'error' %}error{% endif %}" role="status">{{ message }}</p>{% endif %}
+  {% if is_new %}
+    <p>新規ロールは職員系・無効・割当なしで登録し、適用操作は不許可、対象外操作は対象外で初期化します。</p>
+    <form class="fields" method="post">{% csrf_token %}<input type="hidden" name="action" value="create_role">
+      {% for field in form %}<label>{{ field.label }}{{ field }}{% if field.errors %}<span class="error">{{ field.errors }}</span>{% endif %}</label>{% endfor %}
+      {% if form.non_field_errors %}<div class="error">{{ form.non_field_errors }}</div>{% endif %}<button type="submit">ロールを登録</button>
+    </form>
+  {% else %}
+    <section><h2>権限ロール基本情報</h2><dl><dt>名称</dt><dd>{{ role.role_name }}</dd><dt>説明</dt><dd>{{ role.description|default:"－" }}</dd><dt>対象グループ</dt><dd>{{ role.target_account_group }}</dd><dt>状態</dt><dd>{{ role.status }}</dd></dl>
+      {% if can_edit %}<form class="fields" method="post">{% csrf_token %}<input type="hidden" name="action" value="save_role">
+        {% for field in form %}<label>{{ field.label }}{{ field }}{% if field.errors %}<span class="error">{{ field.errors }}</span>{% endif %}</label>{% endfor %}<button type="submit">基本情報を保存</button>
+      </form>{% endif %}
+    </section>
+    <section><h2>割当状況・影響範囲</h2><p>割当職員：{{ assignment_count }}名／有効職員：{{ enabled_staff_count }}名</p>
+      {% if can_view_staff and assignment_count %}<p><a href="{% url 'staff-account-list' %}?permission_role={{ role.pk }}">割当職員を一覧で確認</a></p>{% endif %}
+    </section>
+    <section><h2>ロール状態</h2>
+      {% if status_form.is_bound and status_form.errors %}<p class="error">{{ status_form.errors }}</p>{% endif %}
+      {% if can_manage %}
+        {% if role.status == '有効' %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="role_disable">{{ status_form.expected_updated_at }}<label>無効化理由<input name="reason" maxlength="300" required></label><label><input type="checkbox" name="confirm_change" required>割当なし・変更内容を確認しました</label><button type="submit">ロールを無効化</button></form>
+        {% elif was_enabled %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="role_reactivate">{{ status_form.expected_updated_at }}<label>再有効化理由<input name="reason" maxlength="300" required></label><label><input type="checkbox" name="confirm_change" required>権限定義・変更内容を確認しました</label><button type="submit">ロールを再有効化</button></form>
+        {% elif was_enabled == False %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="role_enable">{{ status_form.expected_updated_at }}<label><input type="checkbox" name="confirm_change" required>権限定義・適用範囲を確認しました</label><button type="submit">初回有効化</button></form>
+        {% else %}<p class="error">状態履歴を確認できないため操作を保留します。</p>{% endif %}
+      {% endif %}
+    </section>
+    <section><h2>機能別権限設定</h2><p>31機能×7操作。対象外は固定です。保存理由を入力し、変更後の内容を確認してから保存してください。</p>
+      {% if can_manage and role.target_account_group == '職員系' and all_permissions_exist %}<div class="scroll"><form method="post">{% csrf_token %}<input type="hidden" name="action" value="save_permissions">
+        {{ permission_form.permission_version }}
+        <table><thead><tr><th>業務機能</th><th>閲覧</th><th>作成</th><th>編集</th><th>削除</th><th>確認・確定</th><th>公開</th><th>管理</th></tr></thead><tbody>
+        {% for item in matrix %}<tr><th>{{ item.code }}</th>{% for label, field in item.fields %}<td><label>{{ label }}{{ field }}</label></td>{% endfor %}</tr>{% endfor %}
+        </tbody></table><p><label>変更理由{{ permission_form.reason }}{% if permission_form.reason.errors %}<span class="error">{{ permission_form.reason.errors }}</span>{% endif %}</label></p>
+        <label>{{ permission_form.confirm_change }}{{ permission_form.confirm_change.label }}{% if permission_form.confirm_change.errors %}<span class="error">{{ permission_form.confirm_change.errors }}</span>{% endif %}</label>
+        {% if permission_form.non_field_errors %}<p class="error">{{ permission_form.non_field_errors }}</p>{% endif %}<button type="submit">権限定義を確認して保存</button>
+      </form></div>{% elif not all_permissions_exist %}<p class="error">権限定義に不足があるため変更を保留しています。</p>{% else %}<p class="muted">このロールの権限定義は表示のみです。</p>{% endif %}
+    </section>
+  {% endif %}
+</main></body></html>
