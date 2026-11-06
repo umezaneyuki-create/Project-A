@@ -1527,3 +1527,525 @@ class LoginAttemptConcurrencyTests(TransactionTestCase):
         self.assertIsNotNone(state.blocked_until)
         self.assertEqual(outcomes.count(LoginResult.INVALID_CREDENTIALS), 4)
         self.assertEqual(outcomes.count(LoginResult.RATE_LIMITED), 4)
+
+
+@override_settings(
+    PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"],
+    EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+    EMAIL_HOST="smtp.test.invalid",
+    EMAIL_PORT=587,
+    EMAIL_USE_TLS=True,
+    DEFAULT_FROM_EMAIL="no-reply@example.test",
+    PROJECT_A_LOGIN_URL="https://example.test/login",
+    PROJECT_A_SUPPORT_CONTACT="support@example.test",
+)
+class CredentialIssuanceTests(TestCase):
+    def setUp(self):
+        from django.core import mail
+
+        self.mail = mail
+        self.manager_role = PermissionRole.objects.create(
+            role_name="認証テスト管理者ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.manager = SystemUser.objects.create_user(
+            login_identifier="PA-CREDMGR00001",
+            password="Manager-Password-For-Test",
+            permission_role=self.manager_role,
+            full_name="架空の管理担当",
+            email="manager@example.test",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.manager_role,
+            business_function="STAFF_ACCOUNT",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.ALLOW,
+            edit_permission=FunctionPermission.PermissionValue.ALLOW,
+            delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.ALLOW,
+        )
+        self.target_role = PermissionRole.objects.create(
+            role_name="認証対象職員ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.target = SystemUser.objects.create_user(
+            login_identifier="PA-CREDTARG0001",
+            permission_role=self.target_role,
+            full_name="架空の対象職員",
+            email="staff@example.test",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.NOT_ISSUED,
+        )
+        self.request = SimpleNamespace(user=self.manager)
+        from .services.credential_issuance import VerificationEvidence
+
+        self.evidence = VerificationEvidence(
+            verification_method="施設職員情報との照合",
+            verification_result="一致",
+            recipient_category="本人",
+            recipient_authority_result="確認済み",
+            identity_confirmation_reference="ID-CHECK-001",
+            maintenance_record_reference="MAINT-001",
+            facility_approval_reference="APPROVAL-001",
+            operator_reference="TEST-OPERATOR",
+            reason="隔離テスト用",
+        )
+
+    def test_password_generator_uses_sixteen_cryptographically_selected_safe_characters(self):
+        from .services.credential_issuance import PASSWORD_ALPHABET, _new_temporary_password
+
+        value = _new_temporary_password()
+        self.assertEqual(len(value), 16)
+        self.assertTrue(set(value) <= set(PASSWORD_ALPHABET))
+        self.assertFalse(set(value) & set("0O1Il"))
+
+    def test_staff_initial_issue_sends_once_then_activates_and_correlates_audit(self):
+        from .services.credential_issuance import issue_staff_credentials
+
+        result = issue_staff_credentials(self.request, self.target.pk, self.evidence)
+        self.target.refresh_from_db()
+        self.assertEqual(result["credential_status"], SystemUser.CredentialStatus.TEMPORARY)
+        self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertAlmostEqual(
+            (self.target.temporary_expires_at - self.target.updated_at).total_seconds(),
+            timedelta(hours=168).total_seconds(),
+            delta=5,
+        )
+        self.assertEqual(len(self.mail.outbox), 1)
+        message = self.mail.outbox[0].body
+        self.assertIn("https://example.test/login", message)
+        self.assertIn(self.target.login_identifier, message)
+        password = re.search(r"一時パスワード: ([A-Za-z0-9]+)", message).group(1)
+        self.assertEqual(len(password), 16)
+        self.assertTrue(self.target.check_password(password))
+        histories = OperationHistory.objects.filter(target_entity="No.1", target_record_id=str(self.target.pk)).order_by("id")
+        self.assertEqual(histories.count(), 2)
+        self.assertEqual(histories[0].actor_type, OperationHistory.ActorType.SYSTEM_USER)
+        self.assertEqual(histories[0].actor_id, self.manager.pk)
+        self.assertEqual(histories[1].actor_type, OperationHistory.ActorType.SYSTEM)
+        self.assertIsNone(histories[1].actor_id)
+        for row in histories:
+            self.assertEqual(row.change_details["issuance_id"], str(result["issuance_id"]))
+        logs = list(SystemLog.objects.all())
+        self.assertEqual(len(logs), 2)
+        self.assertTrue(all(log.related_info["issuance_id"] == str(result["issuance_id"]) for log in logs))
+        serialized = json.dumps([row.change_details for row in histories] + [log.related_info for log in logs], ensure_ascii=False)
+        self.assertNotIn(password, serialized)
+        self.assertNotIn("example.test/login", serialized)
+
+    def test_smtp_timeout_revokes_prepared_password_and_does_not_resend(self):
+        from .services.credential_issuance import CredentialOperationError, issue_staff_credentials
+
+        with patch("core.services.credential_issuance.send_mail", side_effect=TimeoutError):
+            with self.assertRaises(CredentialOperationError):
+                issue_staff_credentials(self.request, self.target.pk, self.evidence)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.REVOKED)
+        self.assertFalse(self.target.has_usable_password())
+        self.assertIsNone(self.target.temporary_expires_at)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.ERROR).count(), 1)
+        self.assertEqual(self.mail.outbox, [])
+
+    def test_prepare_log_failure_rolls_back_before_any_smtp_send(self):
+        from .services.credential_issuance import CredentialOperationError, issue_staff_credentials
+
+        with patch("core.services.credential_issuance._write_log", side_effect=RuntimeError("log failure")):
+            with self.assertRaises(CredentialOperationError):
+                issue_staff_credentials(self.request, self.target.pk, self.evidence)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.NOT_ISSUED)
+        self.assertFalse(self.target.has_usable_password())
+        self.assertIsNone(self.target.issuance_id)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        self.assertEqual(self.mail.outbox, [])
+
+    def test_reissue_replaces_password_and_existing_session_hash(self):
+        from .services.credential_issuance import issue_staff_credentials
+
+        self.target.set_password("Old-Temporary-Password")
+        self.target.credential_status = SystemUser.CredentialStatus.REGULAR
+        self.target.save(update_fields=("password", "credential_status"))
+        result = issue_staff_credentials(self.request, self.target.pk, self.evidence, reissue=True)
+        self.target.refresh_from_db()
+        self.assertFalse(self.target.check_password("Old-Temporary-Password"))
+        self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertEqual(result["issuance_id"], self.target.issuance_id)
+        self.assertEqual(len(self.mail.outbox), 1)
+
+    def test_emergency_revoke_is_atomic_and_does_not_disable_business_account(self):
+        from .services.credential_issuance import revoke_staff_credentials
+
+        self.target.set_password("Existing-Password")
+        self.target.credential_status = SystemUser.CredentialStatus.REGULAR
+        self.target.save(update_fields=("password", "credential_status"))
+        result = revoke_staff_credentials(self.request, self.target.pk, self.evidence)
+        self.target.refresh_from_db()
+        self.assertEqual(result["credential_status"], SystemUser.CredentialStatus.REVOKED)
+        self.assertEqual(self.target.account_status, SystemUser.AccountStatus.ENABLED)
+        self.assertFalse(self.target.has_usable_password())
+        history = OperationHistory.objects.get()
+        self.assertEqual(history.actor_id, self.manager.pk)
+        self.assertEqual(history.actor_type, OperationHistory.ActorType.SYSTEM_USER)
+
+    def _create_initial_setup(self):
+        # Initial setup requires a genuinely pristine isolated database.
+        SystemUser.objects.all().delete()
+        FunctionPermission.objects.all().delete()
+        PermissionRole.objects.all().delete()
+        call_command(
+            "initialize_facility",
+            admin_name="架空の初回管理者",
+            admin_name_kana="",
+            admin_email="initial@example.test",
+            stdout=StringIO(),
+            stderr=StringIO(),
+        )
+
+    def test_initial_admin_issue_uses_system_audit_exception_and_tracks_operator_refs(self):
+        from .services.credential_issuance import issue_initial_admin_credentials
+
+        self._create_initial_setup()
+        result = issue_initial_admin_credentials(self.evidence)
+        admin = SystemUser.objects.get(full_name="架空の初回管理者")
+        self.assertEqual(admin.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        histories = OperationHistory.objects.filter(
+            target_entity="No.1",
+            target_record_id=str(admin.pk),
+            change_details__action__startswith="initial_admin_issue",
+        ).order_by("id")
+        self.assertGreaterEqual(histories.count(), 2)
+        for row in histories:
+            self.assertEqual(row.actor_type, OperationHistory.ActorType.SYSTEM)
+            self.assertIsNone(row.actor_id)
+            self.assertEqual(row.change_details["issuance_id"], str(result["issuance_id"]))
+            self.assertEqual(row.change_details["operator_reference"], "TEST-OPERATOR")
+            self.assertEqual(row.change_details["facility_approval_reference"], "APPROVAL-001")
+            self.assertEqual(row.change_details["identity_confirmation_reference"], "ID-CHECK-001")
+
+    def test_initial_admin_management_command_uses_os_identity_and_requires_confirmations(self):
+        self._create_initial_setup()
+        with patch(
+            "core.management.commands.issue_initial_admin_credentials._windows_process_identity",
+            return_value="PROJECT-A\\maintenance-test",
+        ):
+            call_command(
+                "issue_initial_admin_credentials",
+                verification_method="施設の職員情報との照合",
+                verification_result="一致",
+                recipient_authority_result="確認済み",
+                maintenance_record_reference="MAINT-CMD-001",
+                facility_approval_reference="APPROVAL-CMD-001",
+                identity_confirmation_reference="ID-CHECK-CMD-001",
+                reason="管理コマンド隔離テスト",
+                stdout=StringIO(),
+                stderr=StringIO(),
+            )
+        admin = SystemUser.objects.get(full_name="架空の初回管理者")
+        self.assertEqual(admin.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        rows = OperationHistory.objects.filter(
+            target_entity="No.1",
+            target_record_id=str(admin.pk),
+            change_details__action__startswith="initial_admin_issue",
+        )
+        self.assertEqual(rows.count(), 2)
+        self.assertTrue(all(row.change_details["operator_reference"] == "PROJECT-A\\maintenance-test" for row in rows))
+        self.assertTrue(all(row.change_details["identity_confirmation_reference"] == "ID-CHECK-CMD-001" for row in rows))
+
+    def test_initial_recovery_requires_confirmed_references_and_revoke_then_reissue(self):
+        from .services.credential_issuance import (
+            CredentialOperationError,
+            VerificationEvidence,
+            issue_initial_admin_credentials,
+            revoke_initial_admin_credentials,
+        )
+
+        self._create_initial_setup()
+        issue_initial_admin_credentials(self.evidence)
+        with self.assertRaises(CredentialOperationError):
+            revoke_initial_admin_credentials(VerificationEvidence("", "一致", "本人", "確認済み", "", "", "", "", ""))
+        revoke_initial_admin_credentials(self.evidence)
+        admin = SystemUser.objects.get(full_name="架空の初回管理者")
+        self.assertEqual(admin.credential_status, SystemUser.CredentialStatus.REVOKED)
+        self.assertFalse(admin.has_usable_password())
+        result = issue_initial_admin_credentials(self.evidence, reissue=True)
+        admin.refresh_from_db()
+        self.assertEqual(admin.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertNotEqual(admin.issuance_id, None)
+        self.assertEqual(result["issuance_id"], admin.issuance_id)
+        initial_recovery_rows = OperationHistory.objects.filter(
+            target_entity="No.1",
+            target_record_id=str(admin.pk),
+            change_details__action__in=("initial_admin_manual_revoke", "initial_admin_reissue_prepare", "initial_admin_reissue_smtp_accepted"),
+        )
+        self.assertTrue(all(row.actor_type == OperationHistory.ActorType.SYSTEM and row.actor_id is None for row in initial_recovery_rows))
+
+    def test_initial_recovery_is_rejected_after_regular_credential_history_even_if_now_revoked(self):
+        from .services.credential_issuance import CredentialOperationError, initial_admin_status
+
+        self._create_initial_setup()
+        admin = SystemUser.objects.get(full_name="架空の初回管理者")
+        admin.credential_status = SystemUser.CredentialStatus.REVOKED
+        admin.save(update_fields=("credential_status",))
+        OperationHistory.objects.create(
+            target_entity="No.1",
+            target_record_id=str(admin.pk),
+            operation_type=OperationHistory.OperationType.STATUS_CHANGE,
+            actor_type=OperationHistory.ActorType.SYSTEM,
+            actor=None,
+            operated_at=django_timezone.now(),
+            change_details={"action": "password_changed", "before": {"credential_status": "一時認証可能"}, "after": {"credential_status": "通常認証可能"}},
+        )
+        with self.assertRaises(CredentialOperationError):
+            initial_admin_status()
+
+    def test_initial_recovery_is_rejected_when_credential_history_is_incomplete(self):
+        from .services.credential_issuance import CredentialOperationError, initial_admin_status
+
+        self._create_initial_setup()
+        admin = SystemUser.objects.get(full_name="架空の初回管理者")
+        OperationHistory.objects.create(
+            target_entity="No.1",
+            target_record_id=str(admin.pk),
+            operation_type=OperationHistory.OperationType.STATUS_CHANGE,
+            actor_type=OperationHistory.ActorType.SYSTEM,
+            actor=None,
+            operated_at=django_timezone.now(),
+            change_details={"action": "unknown_credential_change"},
+        )
+        with self.assertRaises(CredentialOperationError):
+            initial_admin_status()
+
+    def test_initial_recovery_is_not_available_when_other_staff_accounts_exist(self):
+        from .services.credential_issuance import CredentialOperationError, initial_admin_status
+
+        self._create_initial_setup()
+        extra_role = PermissionRole.objects.create(
+            role_name="追加された架空ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        SystemUser.objects.create_user(
+            login_identifier="PA-CREDTARG0001",
+            permission_role=extra_role,
+            full_name="架空の追加職員",
+            email="extra@example.test",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.NOT_ISSUED,
+        )
+        with self.assertRaises(CredentialOperationError):
+            initial_admin_status()
+
+    def test_history_failure_prevents_credential_state_change(self):
+        from .services.credential_issuance import CredentialOperationError, revoke_staff_credentials
+
+        self.target.set_password("Existing-Password")
+        self.target.credential_status = SystemUser.CredentialStatus.REGULAR
+        self.target.save(update_fields=("password", "credential_status"))
+        with patch("core.services.credential_issuance._write_history", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                revoke_staff_credentials(self.request, self.target.pk, self.evidence)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.REGULAR)
+        self.assertTrue(self.target.check_password("Existing-Password"))
+
+    def test_missing_management_permission_fails_closed_without_sending(self):
+        from .services.credential_issuance import CredentialOperationError, issue_staff_credentials
+
+        FunctionPermission.objects.all().delete()
+        with self.assertRaises(CredentialOperationError):
+            issue_staff_credentials(self.request, self.target.pk, self.evidence)
+        self.assertEqual(self.mail.outbox, [])
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.NOT_ISSUED)
+
+    def test_unconfirmed_identity_or_recipient_authority_is_rejected(self):
+        from .services.credential_issuance import CredentialOperationError, VerificationEvidence, issue_staff_credentials
+
+        rejected = VerificationEvidence(
+            verification_method="施設職員情報との照合",
+            verification_result="未確認",
+            recipient_category="本人",
+            recipient_authority_result="未確認",
+            identity_confirmation_reference="ID-CHECK-UNCONFIRMED",
+            maintenance_record_reference="MAINT-UNCONFIRMED",
+            facility_approval_reference="APPROVAL-UNCONFIRMED",
+            operator_reference="TEST-OPERATOR",
+            reason="未確認状態の拒否テスト",
+        )
+        with self.assertRaises(CredentialOperationError):
+            issue_staff_credentials(self.request, self.target.pk, rejected)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.NOT_ISSUED)
+        self.assertEqual(self.mail.outbox, [])
+
+    def test_missing_recipient_email_is_rejected_before_database_or_smtp_changes(self):
+        from .services.credential_issuance import CredentialOperationError, issue_staff_credentials
+
+        SystemUser.objects.filter(pk=self.target.pk).update(email="")
+        with self.assertRaises(CredentialOperationError):
+            issue_staff_credentials(self.request, self.target.pk, self.evidence)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.NOT_ISSUED)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        self.assertEqual(self.mail.outbox, [])
+
+    def test_db_second_phase_audit_failure_never_leaves_temporary_authentication_active(self):
+        from .services import credential_issuance
+        from .services.credential_issuance import CredentialOperationError, issue_staff_credentials
+
+        original = credential_issuance._write_history
+
+        def fail_activation(*args, **kwargs):
+            if kwargs.get("action", "").endswith("_smtp_accepted"):
+                raise RuntimeError("audit failure")
+            return original(*args, **kwargs)
+
+        with patch("core.services.credential_issuance._write_history", side_effect=fail_activation):
+            with self.assertRaises(CredentialOperationError):
+                issue_staff_credentials(self.request, self.target.pk, self.evidence)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.REVOKED)
+        self.assertFalse(self.target.has_usable_password())
+        self.assertEqual(len(self.mail.outbox), 1)
+
+    def test_temporary_authentication_expires_at_exact_168_hour_boundary(self):
+        from .services.staff_authentication import StaffAuthenticationBackend
+
+        now = django_timezone.now()
+        self.target.credential_status = SystemUser.CredentialStatus.TEMPORARY
+        self.target.temporary_expires_at = now + timedelta(hours=168)
+        self.target.set_password("Temporary-Password")
+        self.target.save(update_fields=("credential_status", "temporary_expires_at", "password"))
+        self.assertTrue(StaffAuthenticationBackend._eligible_user(self.target, allow_temporary=True, now=now))
+        self.assertFalse(
+            StaffAuthenticationBackend._eligible_user(
+                self.target,
+                allow_temporary=True,
+                now=self.target.temporary_expires_at,
+            )
+        )
+
+
+@override_settings(
+    PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"],
+    EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+    EMAIL_HOST="smtp.test.invalid",
+    EMAIL_USE_TLS=True,
+    DEFAULT_FROM_EMAIL="no-reply@example.test",
+    PROJECT_A_LOGIN_URL="https://example.test/login",
+    PROJECT_A_SUPPORT_CONTACT="support@example.test",
+)
+class CredentialIssuanceConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.role = PermissionRole.objects.create(
+            role_name="並行発行テスト管理者ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.actor = SystemUser.objects.create_user(
+            login_identifier="PA-CREDMGR00001",
+            password="Manager-Password-For-Test",
+            permission_role=self.role,
+            full_name="架空の並行テスト管理担当",
+            email="manager@example.test",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.role,
+            business_function="STAFF_ACCOUNT",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.ALLOW,
+            edit_permission=FunctionPermission.PermissionValue.ALLOW,
+            delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.ALLOW,
+        )
+        target_role = PermissionRole.objects.create(
+            role_name="並行発行テスト職員ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.target = SystemUser.objects.create_user(
+            login_identifier="PA-CREDTARG0001",
+            permission_role=target_role,
+            full_name="架空の並行対象職員",
+            email="staff@example.test",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.NOT_ISSUED,
+        )
+        from .services.credential_issuance import VerificationEvidence
+
+        self.evidence = VerificationEvidence(
+            verification_method="職員情報との照合",
+            verification_result="一致",
+            recipient_category="本人",
+            recipient_authority_result="確認済み",
+            identity_confirmation_reference="ID-CHECK-CONCURRENT",
+            maintenance_record_reference="MAINT-CONCURRENT",
+            facility_approval_reference="APPROVAL-CONCURRENT",
+            operator_reference="TEST-OPERATOR",
+            reason="並行隔離テスト",
+        )
+
+    def test_two_simultaneous_first_issues_send_exactly_once(self):
+        from .services.credential_issuance import CredentialOperationError, issue_staff_credentials
+
+        entered_smtp = threading.Event()
+        release_smtp = threading.Event()
+        send_count = []
+        outcomes = []
+
+        def held_smtp(*args, **kwargs):
+            send_count.append(1)
+            entered_smtp.set()
+            if not release_smtp.wait(timeout=15):
+                raise TimeoutError("test synchronization timeout")
+            return 1
+
+        def issue_one():
+            from django.db import close_old_connections
+
+            close_old_connections()
+            try:
+                actor = SystemUser.objects.get(pk=self.actor.pk)
+                request = SimpleNamespace(user=actor)
+                outcomes.append(issue_staff_credentials(request, self.target.pk, self.evidence))
+            except Exception as exc:
+                outcomes.append(exc)
+            finally:
+                close_old_connections()
+
+        with patch("core.services.credential_issuance.send_mail", side_effect=held_smtp):
+            first = threading.Thread(target=issue_one)
+            first.start()
+            self.assertTrue(entered_smtp.wait(timeout=10))
+            second = threading.Thread(target=issue_one)
+            second.start()
+            second.join(timeout=15)
+            release_smtp.set()
+            first.join(timeout=15)
+
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(len(send_count), 1)
+        self.assertEqual(len(outcomes), 2)
+        self.assertEqual(sum(not isinstance(value, Exception) for value in outcomes), 1)
+        self.assertEqual(sum(isinstance(value, CredentialOperationError) for value in outcomes), 1)
+        self.target.refresh_from_db()
+        self.assertEqual(self.target.credential_status, SystemUser.CredentialStatus.TEMPORARY)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.1", target_record_id=str(self.target.pk)).count(), 2)

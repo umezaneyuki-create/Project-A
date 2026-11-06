@@ -1,0 +1,108 @@
+# Project A｜現在のフォルダ・ファイル構成
+
+更新日：2026-11-06  
+対象：`C:\Project A\` のローカル正本
+
+この図は、設計チームが現行の成果物と実装位置を把握しやすいように、主要ファイルを用途別に示したものです。`99_chat-archive/`内の個別ファイルは履歴資料のため、一覧を圧縮して表示しています。
+
+```text
+C:\Project A\
+├── README.md                         # プロジェクト概要・確定状態・工程進捗・次工程
+├── PROJECT_STRUCTURE.md              # この構成図
+├── DECISIONS.md                      # 設計判断の正本（DEC-001以降）
+├── CHANGELOG.md                      # 変更履歴
+├── .gitignore                        # Git除外設定
+│
+├── 00_master/                        # 要件情報のマスター正本
+│   ├── Project-A_master.xlsm         # BR・FR・NFR・DR等のマスターExcel
+│   └── Project-A/
+│       └── PROJECT_INSTRUCTIONS.md   # ChatGPT・Codex共通作業ルールの正本
+│
+├── 01_requirements/                  # 要件定義とトレーサビリティ
+│   ├── 01_scope.md                   # プロジェクト範囲
+│   ├── 02_as-is_to-be.md             # 現状・あるべき業務
+│   ├── 03_BR.md                      # 業務要件
+│   ├── 04_FR.md                      # 機能要件
+│   ├── 05_NFR.md                     # 非機能要件
+│   ├── 06_DR.md                      # データ要件
+│   └── traceability.xlsx             # 要件間のトレーサビリティ
+│
+├── 02_data-model/                    # データモデル設計
+│   ├── 01_entities.md                # エンティティ一覧
+│   ├── 02_ER.md                      # ER設計
+│   ├── 03_attributes.md              # 属性・設計ルール
+│   └── data-dictionary.xlsx          # データ辞書
+│
+├── 03_ui/                            # 論理UI設計
+│   ├── README.md                     # UI設計の案内
+│   └── screen-list.md                # 画面一覧
+│
+├── 05_app/                           # アプリケーション・ローカル実行基盤
+│   ├── .gitignore
+│   ├── README.md                     # 開発環境の起動・停止・確認手順
+│   ├── database/
+│   │   └── compose.yaml              # PostgreSQL 17のDocker Compose定義
+│   └── backend/                      # Djangoバックエンド（Python仮想環境は除外）
+│       ├── manage.py
+│       ├── requirements.txt
+│       ├── config/                   # Djangoプロジェクト設定
+│       │   ├── __init__.py
+│       │   ├── asgi.py
+│       │   ├── settings.py
+│       │   ├── urls.py
+│       │   └── wsgi.py
+│       └── core/                     # 業務ドメイン基盤
+│           ├── __init__.py
+│           ├── apps.py
+│           ├── managers.py
+│           ├── models.py
+│           ├── tests.py
+│           ├── migrations/
+│           │   ├── __init__.py
+│           │   ├── 0001_initial.py
+│           │   ├── 0002_systemlog_functionpermission_operationhistory.py
+│           │   └── 0003_login_attempt_state.py
+│           ├── management/
+│           │   ├── __init__.py
+│           │   └── commands/
+│           │       ├── __init__.py
+│           │       ├── initialize_facility.py
+│           │       ├── issue_initial_admin_credentials.py
+│           │       └── recover_initial_admin_credentials.py
+│           └── services/
+│               ├── __init__.py
+│               ├── credential_issuance.py
+│               ├── login_attempts.py
+│               ├── session_authentication.py
+│               ├── staff_authentication.py
+│               └── staff_permissions.py
+│
+├── 99_chat-archive/                  # 過去チャット・検討記録（複数のMarkdown）
+│   ├── 23〜51_*                      # 要件・データモデル・権限・認証等の作業記録
+│   ├── UI設計_*                      # A2〜A4等のUI検討・決定記録
+│   └── 属性設計レビューからUI設計引継ぎへ.md
+│
+├── build_traceability.mjs            # トレーサビリティ関連スクリプト
+├── traceability_builder.mjs
+├── traceability_verify.mjs
+├── README_preview.png                # Excel等から出力されたプレビュー画像
+├── Requirements_preview.png
+├── Links_preview.png
+├── Coverage_preview.png
+└── Checks_preview.png
+```
+
+## 構成の読み方
+
+- **設計・要件の正本**：要件は`00_master/Project-A_master.xlsm`、設計判断は`DECISIONS.md`、各工程の詳細は`01_requirements/`・`02_data-model/`・`03_ui/`の成果物を参照します。
+- **実装**：Django設定は`05_app/backend/config/`、モデル・管理コマンド・サービス・テストは`05_app/backend/core/`にあります。
+- **DB**：PostgreSQLのローカル構成は`05_app/database/compose.yaml`、Djangoマイグレーション履歴は`core/migrations/`にあります。
+- **履歴と検証支援**：過去の会話記録は`99_chat-archive/`、トレーサビリティの生成・検証スクリプトはルートの`*.mjs`です。
+
+## 表示対象外
+
+`.git/`、`05_app/backend/.venv/`、`node_modules/`、`.artifact-work/`、`__pycache__/`などのGit管理・依存パッケージ・作業生成物は、構成図を簡潔に保つため詳細表示していません。ローカル環境に存在する場合があります。
+
+## 現行実装の範囲
+
+現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・29・30の物理モデル、および初回セットアップ、職員向け共通権限判定、職員認証・セッション、認証情報の発行・失効を扱う基盤が`05_app/backend/`にあります。業務画面・業務機能は別工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。

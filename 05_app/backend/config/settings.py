@@ -82,3 +82,15 @@ SESSION_COOKIE_AGE = 1800
 SESSION_SAVE_EVERY_REQUEST = False
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
+
+# Credential email settings are intentionally empty until a deployment supplies
+# encrypted SMTP details and facility-specific message content through env vars.
+EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"
+EMAIL_HOST = os.environ.get("PROJECT_A_SMTP_HOST", "")
+EMAIL_PORT = int(os.environ.get("PROJECT_A_SMTP_PORT", "587"))
+EMAIL_HOST_USER = os.environ.get("PROJECT_A_SMTP_USER", "")
+EMAIL_HOST_PASSWORD = os.environ.get("PROJECT_A_SMTP_PASSWORD", "")
+EMAIL_USE_TLS = True
+DEFAULT_FROM_EMAIL = os.environ.get("PROJECT_A_SMTP_FROM_EMAIL", "")
+PROJECT_A_LOGIN_URL = os.environ.get("PROJECT_A_LOGIN_URL", "")
+PROJECT_A_SUPPORT_CONTACT = os.environ.get("PROJECT_A_SUPPORT_CONTACT", "")
