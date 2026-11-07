@@ -28,6 +28,10 @@ from .models import (
     HealthMeasurementRecord,
     HealthRecord,
     LoginAttemptState,
+    MealMenu,
+    MealMenuSource,
+    MealRecord,
+    OtherRecord,
     OperationHistory,
     PermissionRole,
     SystemLog,
@@ -687,6 +691,10 @@ class DatabaseConstraintTests(TestCase):
             WaterRecord.objects.count(),
             HealthRecord.objects.count(),
             HealthMeasurementRecord.objects.count(),
+            MealMenuSource.objects.count(),
+            MealMenu.objects.count(),
+            MealRecord.objects.count(),
+            OtherRecord.objects.count(),
         )
         cls.role = PermissionRole.objects.create(
             role_name="テスト職員",
@@ -726,6 +734,10 @@ class DatabaseConstraintTests(TestCase):
             "core_weeklyplanversion",
             "core_healthrecord",
             "core_healthmeasurementrecord",
+            "core_mealmenusource",
+            "core_mealmenu",
+            "core_mealrecord",
+            "core_otherrecord",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -737,7 +749,7 @@ class DatabaseConstraintTests(TestCase):
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
-        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")
@@ -5061,3 +5073,841 @@ class HealthMeasurementConcurrencyTests(TransactionTestCase):
         self.assertTrue((record.confirmed_temperature is None) ^ (record.confirmed_pulse is None))
         self.assertTrue(measurement.adopted_history)
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.16", operation_type="確認").count(), 1)
+
+
+class MealMenuTests(TestCase):
+    def setUp(self):
+        from django.test import RequestFactory
+
+        self.role = PermissionRole.objects.create(
+            role_name="食事メニューテスト職員",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-MENUTEST0001",
+            full_name="架空の食事メニューテスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+            permission_role=self.role,
+        )
+        self.permission = FunctionPermission.objects.create(
+            permission_role=self.role,
+            business_function="MEAL_MENU",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.ALLOW,
+            edit_permission=FunctionPermission.PermissionValue.ALLOW,
+            delete_permission=FunctionPermission.PermissionValue.ALLOW,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+        self.request = RequestFactory().post("/staff/meal-menus/")
+        self.request.user = self.staff
+
+    def _create(self, *, token=None, content="焼き魚・ごはん"):
+        from .services.meal_menus import create_meal_menu, issue_meal_menu_create_token
+
+        token = token or issue_meal_menu_create_token(actor_id=self.staff.pk, target_date=date(2026, 11, 7))
+        return create_meal_menu(
+            self.request, token=token, meal_type=MealMenu.MealType.LUNCH,
+            menu_content=content, notes="架空テスト",
+        )
+
+    def test_create_stores_no7_reference_as_null_and_writes_no29_history(self):
+        result = self._create()
+        self.assertTrue(result.created)
+        self.assertIsNone(result.meal_menu.source_document_id)
+        history = OperationHistory.objects.get(target_entity="No.8", target_record_id=str(result.meal_menu.pk))
+        self.assertEqual(history.operation_type, OperationHistory.OperationType.CREATE)
+        self.assertEqual(history.actor, self.staff)
+        self.assertEqual(history.change_details["after"]["menu_content"], "焼き魚・ごはん")
+        self.assertEqual(history.change_details["before"], None)
+
+    def test_create_permission_is_independent_of_view_permission(self):
+        from .services.meal_menus import create_meal_menu
+
+        self.permission.view_permission = FunctionPermission.PermissionValue.DENY
+        self.permission.save(update_fields=("view_permission",))
+        result = self._create()
+        self.assertTrue(result.created)
+        self.assertEqual(MealMenu.objects.count(), 1)
+
+    def test_missing_content_is_rejected_without_partial_rows(self):
+        from .services.meal_menus import MealMenuOperationError
+
+        with self.assertRaises(MealMenuOperationError):
+            self._create(content="  ")
+        self.assertEqual(MealMenu.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.8").count(), 0)
+
+    def test_duplicate_target_date_and_meal_type_is_rejected_without_overwrite(self):
+        from .services.meal_menus import DuplicateMealMenuError
+
+        first = self._create()
+        with self.assertRaises(DuplicateMealMenuError):
+            self._create(content="別の内容")
+        first.meal_menu.refresh_from_db()
+        self.assertEqual(first.meal_menu.menu_content, "焼き魚・ごはん")
+        self.assertEqual(MealMenu.objects.count(), 1)
+
+    def test_same_create_token_replay_is_idempotent(self):
+        from .services.meal_menus import issue_meal_menu_create_token
+
+        token = issue_meal_menu_create_token(actor_id=self.staff.pk, target_date=date(2026, 11, 7))
+        first = self._create(token=token)
+        replay = self._create(token=token, content="再送内容")
+        self.assertTrue(replay.replay)
+        self.assertEqual(replay.meal_menu.pk, first.meal_menu.pk)
+        self.assertEqual(MealMenu.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.8").count(), 1)
+
+    def test_create_and_audit_are_rolled_back_together_when_audit_fails(self):
+        from unittest.mock import patch
+        from .services.meal_menus import MealMenuOperationError
+
+        with patch.object(OperationHistory.objects, "create", side_effect=IntegrityError("audit unavailable")):
+            with self.assertRaises(MealMenuOperationError):
+                self._create()
+        self.assertEqual(MealMenu.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.8").count(), 0)
+
+    def test_edit_and_delete_write_no29_history(self):
+        from .services.meal_menus import (
+            delete_meal_menu, edit_meal_menu, issue_meal_menu_record_token,
+        )
+
+        item = self._create().meal_menu
+        edit_token = issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=item, operation="edit")
+        edit_meal_menu(self.request, meal_menu_id=item.pk, token=edit_token,
+                       menu_content="変更後の内容", notes="変更後")
+        item.refresh_from_db()
+        self.assertEqual(item.menu_content, "変更後の内容")
+        delete_token = issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=item, operation="delete")
+        delete_meal_menu(self.request, meal_menu_id=item.pk, token=delete_token, confirmed=True)
+        self.assertFalse(MealMenu.objects.filter(pk=item.pk).exists())
+        operations = list(OperationHistory.objects.filter(target_entity="No.8").order_by("id"))
+        self.assertEqual([row.operation_type for row in operations], ["登録", "変更", "削除"])
+
+    def test_unique_constraint_is_date_and_meal_type(self):
+        from django.db import IntegrityError, transaction
+
+        self._create()
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                MealMenu.objects.create(
+                    target_date=date(2026, 11, 7), meal_type=MealMenu.MealType.LUNCH,
+                    menu_content="制約確認",
+                )
+
+    def test_no7_source_metadata_requires_original_file_reference(self):
+        source = MealMenuSource(
+            target_month="2026-11", document_name="11月献立表",
+            original_file_reference="storage://test/meal-menu.pdf",
+            registration_method=MealMenuSource.RegistrationMethod.PDF,
+        )
+        source.full_clean()
+        source.save()
+        item = MealMenu.objects.create(
+            source_document=source, target_date=date(2026, 11, 7),
+            meal_type=MealMenu.MealType.BREAKFAST, menu_content="おかゆ",
+        )
+        self.assertEqual(item.source_document_id, source.pk)
+
+
+class MealRecordTests(TestCase):
+    def setUp(self):
+        from django.test import RequestFactory
+
+        self.target_date = date(2026, 11, 7)
+        self.role = PermissionRole.objects.create(
+            role_name="食事記録テスト職員", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-MEALTEST0001", full_name="架空の食事記録テスト職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR, permission_role=self.role,
+        )
+        self.permission = FunctionPermission.objects.create(
+            permission_role=self.role, business_function="MEAL_RECORD",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+            delete_permission="ALLOW", confirm_permission="ALLOW", publish_permission="ALLOW",
+            manage_permission="NOT_APPLICABLE",
+        )
+        self.menu_permission = FunctionPermission.objects.create(
+            permission_role=self.role, business_function="MEAL_MENU",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+            delete_permission="ALLOW", confirm_permission="NOT_APPLICABLE",
+            publish_permission="NOT_APPLICABLE", manage_permission="NOT_APPLICABLE",
+        )
+        self.facility_user = FacilityUser.objects.create(
+            full_name="架空の食事利用者", name_kana="カクウノショクジリヨウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.target_date,
+        )
+        self.menu = MealMenu.objects.create(
+            target_date=self.target_date, meal_type=MealMenu.MealType.LUNCH, menu_content="架空の昼食",
+        )
+        self.request = RequestFactory().post("/staff/meal-records/")
+        self.request.user = self.staff
+        from core.services.meal_records import MEAL_RECORD_NOTE_PUBLISH_CODE
+        self.setting_code = MEAL_RECORD_NOTE_PUBLISH_CODE
+        self.setting = SystemSetting.objects.create(
+            setting_code=self.setting_code, setting_name="食事記録特記事項公開初期値",
+            setting_category="日中記録の公開初期値", setting_value="非公開", value_type="区分",
+        )
+
+    def _create(self, *, meal_menu=None, main="完食", side="8割", note=""):
+        from core.services.meal_records import create_meal_record, issue_meal_record_token
+
+        meal_menu = meal_menu or self.menu
+        token = issue_meal_record_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk, meal_menu_id=meal_menu.pk,
+        )
+        return create_meal_record(
+            self.request, token=token, main_portion=main, side_portion=side, special_note=note,
+        )
+
+    def _token(self, record, operation):
+        from core.services.meal_records import issue_meal_record_token
+        return issue_meal_record_token(
+            actor_id=self.staff.pk, facility_user_id=record.facility_user_id,
+            meal_menu_id=record.meal_menu_id, operation=operation, record=record,
+        )
+
+    def test_create_defaults_snack_and_audit_with_create_independent_of_view(self):
+        self.permission.view_permission = "DENY"
+        self.permission.save(update_fields=("view_permission",))
+        record = self._create(note="食欲あり")
+        self.assertEqual(record.confirmation_status, "未確認")
+        self.assertEqual(record.note_publish_status, "非公開")
+        self.assertEqual(record.comment_publish_status, "非公開")
+        self.assertTrue(record.requires_review)
+        audit = OperationHistory.objects.get(target_entity="No.19", target_record_id=str(record.pk))
+        self.assertEqual(audit.operation_type, "登録")
+        self.assertEqual(audit.actor, self.staff)
+
+    def test_snack_forces_side_to_not_served(self):
+        snack = MealMenu.objects.create(
+            target_date=self.target_date, meal_type=MealMenu.MealType.SNACK, menu_content="架空のおやつ",
+        )
+        record = self._create(meal_menu=snack, side="完食")
+        self.assertEqual(record.side_portion, "提供なし")
+
+    def test_outside_facility_user_usage_period_is_rejected(self):
+        from core.services.meal_records import MealRecordOperationError
+        self.facility_user.start_date = date(2026, 11, 8)
+        self.facility_user.save(update_fields=("start_date",))
+        with self.assertRaises(MealRecordOperationError):
+            self._create()
+        self.assertEqual(MealRecord.objects.count(), 0)
+
+    def test_missing_or_invalid_no32_value_fails_closed(self):
+        from core.services.meal_records import MealRecordOperationError
+        self.setting.delete()
+        with self.assertRaises(MealRecordOperationError):
+            self._create()
+        self.setting = SystemSetting.objects.create(
+            setting_code=self.setting_code, setting_name="設定", setting_category="日中",
+            setting_value="推測値", value_type="区分",
+        )
+        with self.assertRaises(MealRecordOperationError):
+            self._create()
+        self.assertEqual(MealRecord.objects.count(), 0)
+
+    def test_duplicate_user_menu_is_rejected_and_database_constraint_is_unique(self):
+        from core.services.meal_records import MealRecordOperationError
+        self._create()
+        with self.assertRaises(MealRecordOperationError):
+            self._create()
+        self.assertEqual(MealRecord.objects.count(), 1)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                MealRecord.objects.create(
+                    facility_user=self.facility_user, meal_menu=self.menu, recorder=self.staff,
+                    main_portion="完食", side_portion="完食", note_publish_status="非公開",
+                )
+
+    def test_create_and_no29_roll_back_together_when_audit_fails(self):
+        from core.services.meal_records import MealRecordOperationError
+        with patch.object(OperationHistory.objects, "create", side_effect=IntegrityError("audit unavailable")):
+            with self.assertRaises(MealRecordOperationError):
+                self._create()
+        self.assertEqual(MealRecord.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.19").count(), 0)
+
+    def test_note_edit_resets_confirmation_and_publication_but_preserves_comment(self):
+        from core.services.meal_records import update_meal_record
+        record = self._create()
+        record.confirmation_status = "確認済み"
+        record.confirmer = self.staff
+        record.confirmed_at = django_timezone.now()
+        record.special_note = "旧特記事項"
+        record.note_publish_status = "公開"
+        record.confirmation_comment = "確認済みコメント"
+        record.comment_publish_status = "公開"
+        record.save()
+        record.refresh_from_db()
+        changed = update_meal_record(
+            self.request, record_id=record.pk, token=self._token(record, "edit"),
+            main_portion=record.main_portion, side_portion=record.side_portion,
+            special_note="新特記事項", confirmation_comment="確認済みコメント",
+        )
+        self.assertEqual(changed.confirmation_status, "未確認")
+        self.assertIsNone(changed.confirmer_id)
+        self.assertIsNone(changed.confirmed_at)
+        self.assertEqual(changed.note_publish_status, "非公開")
+        self.assertEqual(changed.comment_publish_status, "非公開")
+        self.assertEqual(changed.confirmation_comment, "確認済みコメント")
+
+    def test_portion_only_edit_preserves_state_and_no_change_writes_no_audit(self):
+        from core.services.meal_records import update_meal_record
+        record = self._create()
+        record.confirmation_status = "確認済み"
+        record.confirmer = self.staff
+        record.confirmed_at = django_timezone.now()
+        record.note_publish_status = "公開"
+        record.save()
+        record.refresh_from_db()
+        before_count = OperationHistory.objects.filter(target_entity="No.19").count()
+        update_meal_record(
+            self.request, record_id=record.pk, token=self._token(record, "edit"),
+            main_portion="9割", side_portion=record.side_portion,
+            special_note=record.special_note, confirmation_comment=record.confirmation_comment,
+        )
+        record.refresh_from_db()
+        self.assertEqual(record.confirmation_status, "確認済み")
+        self.assertEqual(record.note_publish_status, "公開")
+        token = self._token(record, "edit")
+        update_meal_record(
+            self.request, record_id=record.pk, token=token, main_portion=record.main_portion,
+            side_portion=record.side_portion, special_note=record.special_note,
+            confirmation_comment=record.confirmation_comment,
+        )
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.19").count(), before_count + 1)
+
+    def test_confirmation_comment_only_edit_retains_confirmation_and_private_status(self):
+        from core.services.meal_records import update_meal_record
+        record = self._create()
+        record.confirmation_status = "確認済み"
+        record.confirmer = self.staff
+        record.confirmed_at = django_timezone.now()
+        record.comment_publish_status = "公開"
+        record.save()
+        record.refresh_from_db()
+        changed = update_meal_record(
+            self.request, record_id=record.pk, token=self._token(record, "edit"),
+            main_portion=record.main_portion, side_portion=record.side_portion,
+            special_note=record.special_note, confirmation_comment="コメント変更",
+        )
+        self.assertEqual(changed.confirmation_status, "確認済み")
+        self.assertEqual(changed.confirmer, self.staff)
+        self.assertIsNotNone(changed.confirmed_at)
+        self.assertEqual(changed.comment_publish_status, "非公開")
+
+    def test_individual_confirmation_allows_note_and_bulk_rejects_note(self):
+        from core.services.meal_records import MealRecordOperationError, bulk_confirm_meal_records, confirm_meal_record
+        record = self._create(note="要確認")
+        with self.assertRaises(MealRecordOperationError):
+            bulk_confirm_meal_records(self.request, operations=[(record.pk, self._token(record, "confirm"))])
+        record.refresh_from_db()
+        confirmed = confirm_meal_record(
+            self.request, record_id=record.pk, token=self._token(record, "confirm"), confirmation_comment="確認済み",
+        )
+        self.assertEqual(confirmed.confirmation_status, "確認済み")
+        self.assertEqual(confirmed.confirmer, self.staff)
+        self.assertIsNotNone(confirmed.confirmed_at)
+
+    def test_bulk_confirmation_succeeds_for_unconfirmed_no_note_records(self):
+        from core.services.meal_records import bulk_confirm_meal_records
+        first = self._create()
+        other_menu = MealMenu.objects.create(
+            target_date=self.target_date, meal_type=MealMenu.MealType.DINNER, menu_content="架空の夕食",
+        )
+        second = self._create(meal_menu=other_menu)
+        result = bulk_confirm_meal_records(self.request, operations=[
+            (first.pk, self._token(first, "confirm")), (second.pk, self._token(second, "confirm")),
+        ])
+        self.assertEqual(len(result), 2)
+        self.assertEqual(MealRecord.objects.filter(confirmation_status="確認済み").count(), 2)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.19", operation_type="確認").count(), 2)
+
+    def test_publication_only_preserves_confirmation(self):
+        from core.services.meal_records import change_meal_record_publication
+        record = self._create()
+        record.confirmation_status = "確認済み"
+        record.confirmer = self.staff
+        record.confirmed_at = django_timezone.now()
+        record.save()
+        record.refresh_from_db()
+        change_meal_record_publication(
+            self.request, record_id=record.pk, token=self._token(record, "publish"),
+            note_publish_status="公開", comment_publish_status="非公開",
+        )
+        record.refresh_from_db()
+        self.assertEqual(record.confirmation_status, "確認済み")
+        self.assertEqual(record.note_publish_status, "公開")
+
+    def test_delete_requires_reason_and_audit_is_atomic(self):
+        from core.services.meal_records import MealRecordOperationError, delete_meal_record
+        record = self._create()
+        with self.assertRaises(MealRecordOperationError):
+            delete_meal_record(self.request, record_id=record.pk, token=self._token(record, "delete"), reason="  ", confirmed=True)
+        with patch.object(OperationHistory.objects, "create", side_effect=IntegrityError("audit unavailable")):
+            with self.assertRaises(MealRecordOperationError):
+                delete_meal_record(self.request, record_id=record.pk, token=self._token(record, "delete"), reason="重複", confirmed=True)
+        self.assertTrue(MealRecord.objects.filter(pk=record.pk).exists())
+        delete_meal_record(self.request, record_id=record.pk, token=self._token(record, "delete"), reason="誤登録", confirmed=True)
+        self.assertFalse(MealRecord.objects.filter(pk=record.pk).exists())
+        audit = OperationHistory.objects.get(target_entity="No.19", operation_type="削除")
+        self.assertEqual(audit.change_details["reason"], "誤登録")
+
+    def test_no8_edit_and_delete_are_blocked_while_meal_record_references_it(self):
+        from core.services.meal_menus import MealMenuOperationError, delete_meal_menu, edit_meal_menu, issue_meal_menu_record_token
+        self._create()
+        token = issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=self.menu, operation="edit")
+        with self.assertRaises(MealMenuOperationError):
+            edit_meal_menu(self.request, meal_menu_id=self.menu.pk, token=token, menu_content="変更", notes="")
+        token = issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=self.menu, operation="delete")
+        with self.assertRaises(MealMenuOperationError):
+            delete_meal_menu(self.request, meal_menu_id=self.menu.pk, token=token, confirmed=True)
+        self.menu.refresh_from_db()
+        self.assertEqual(self.menu.menu_content, "架空の昼食")
+
+    def test_create_without_view_does_not_render_existing_record_values_or_status(self):
+        from django.test import RequestFactory
+        from core.views import meal_record_list
+        self._create(main="完食", side="8割", note="閲覧してはいけない特記事項")
+        self.permission.view_permission = "DENY"
+        self.permission.save(update_fields=("view_permission",))
+        request = RequestFactory().get("/staff/meal-records/")
+        request.user = self.staff
+        response = meal_record_list(request)
+        body = response.content.decode()
+        self.assertNotIn("閲覧してはいけない特記事項", body)
+        self.assertNotIn("確認済み", body)
+        self.assertNotIn("完食</td>", body)
+
+
+class InsightRecordTests(TestCase):
+    def setUp(self):
+        from django.test import RequestFactory
+        from django.utils import timezone as tz
+
+        self.target_date = tz.localdate()
+        self.role = PermissionRole.objects.create(
+            role_name="気づき記録テスト職員", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-INSIGHT00001", full_name="架空の気づき記録職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR, permission_role=self.role,
+        )
+        self.permissions = {}
+        for code in ("OTHER_RECORD", "HEALTH_RECORD", "MEAL_RECORD", "MEAL_MENU"):
+            self.permissions[code] = FunctionPermission.objects.create(
+                permission_role=self.role, business_function=code,
+                view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+                delete_permission="ALLOW", confirm_permission="ALLOW", publish_permission="ALLOW",
+                manage_permission="NOT_APPLICABLE",
+            )
+        self.facility_user = FacilityUser.objects.create(
+            full_name="架空の気づき利用者", name_kana="カクウノキヅキリヨウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.target_date,
+        )
+        self.menu = MealMenu.objects.create(
+            target_date=self.target_date, meal_type=MealMenu.MealType.LUNCH, menu_content="架空の昼食",
+        )
+        self.request = RequestFactory().post("/staff/insights/")
+        self.request.user = self.staff
+
+    def _setting(self, category, value="非公開", *, active=True):
+        from core.services.insight_records import INSIGHT_PUBLISH_CODES
+        setting, _created = SystemSetting.objects.get_or_create(
+            setting_code=INSIGHT_PUBLISH_CODES[category],
+            defaults={"setting_name": f"{category}公開初期値", "setting_category": "公開初期値",
+                      "setting_value": value, "value_type": "区分", "is_active": active},
+        )
+        return setting
+
+    def _create(self, category="その他", *, menu=None, content="架空の気づき", token=None):
+        from core.services.insight_records import create_insight, issue_insight_create_token
+        self._setting(category)
+        token = token or issue_insight_create_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk,
+            categories=("健康", "食事", "その他"),
+        )
+        return create_insight(
+            self.request, token=token, record_category=category,
+            meal_menu_id=menu.pk if menu else None, content=content,
+        )
+
+    def _record_token(self, record, operation):
+        from core.services.insight_records import issue_insight_record_token
+        return issue_insight_record_token(actor_id=self.staff.pk, record=record, operation=operation)
+
+    def test_model_contains_exactly_the_approved_eleven_fields(self):
+        fields = {field.name for field in OtherRecord._meta.local_fields}
+        self.assertEqual(fields, {
+            "id", "record_category", "meal_menu", "facility_user", "recorder", "content",
+            "publish_status", "confirmation_status", "confirmer", "confirmed_at", "created_at",
+        })
+        self.assertEqual(OtherRecord._meta.pk.get_internal_type(), "BigAutoField")
+        self.assertTrue(OtherRecord._meta.get_field("meal_menu").null)
+        self.assertEqual(OtherRecord._meta.get_field("meal_menu").remote_field.on_delete, models.PROTECT)
+
+    def test_three_approved_setting_codes_are_used_without_creating_settings(self):
+        from core.services.insight_records import INSIGHT_PUBLISH_CODES
+        self.assertEqual(INSIGHT_PUBLISH_CODES, {
+            "健康": "HEALTH_RECORD_SPECIAL_NOTE_PUBLISH_STATUS",
+            "食事": "MEAL_RECORD_SPECIAL_NOTE_PUBLISH_STATUS",
+            "その他": "OTHER_RECORD_PUBLISH_STATUS",
+        })
+        self._setting("その他")
+        before = SystemSetting.objects.count()
+        record = self._create("その他")
+        self.assertEqual(record.publish_status, "非公開")
+        self.assertEqual(SystemSetting.objects.count(), before)
+
+    def test_each_classification_uses_its_setting_and_accepts_public_or_private(self):
+        from core.services.insight_records import create_insight, issue_insight_create_token
+        for category, value in (("健康", "公開"), ("食事", "非公開"), ("その他", "公開")):
+            self._setting(category, value)
+            token = issue_insight_create_token(actor_id=self.staff.pk,
+                facility_user_id=self.facility_user.pk, categories=(category,))
+            record = create_insight(self.request, token=token, record_category=category,
+                meal_menu_id=self.menu.pk if category == "食事" else None, content=f"{category}内容")
+            self.assertEqual(record.publish_status, value)
+            self.assertEqual(record.confirmation_status, "未確認")
+
+    def test_missing_inactive_and_invalid_initial_settings_fail_closed(self):
+        from core.services.insight_records import InsightOperationError, create_insight, issue_insight_create_token
+        token = issue_insight_create_token(actor_id=self.staff.pk,
+            facility_user_id=self.facility_user.pk, categories=("その他",))
+        with self.assertRaises(InsightOperationError):
+            create_insight(self.request, token=token, record_category="その他", meal_menu_id=None, content="内容")
+        self.assertEqual(OtherRecord.objects.count(), 0)
+        self._setting("その他", active=False)
+        with self.assertRaises(InsightOperationError):
+            create_insight(self.request, token=token, record_category="その他", meal_menu_id=None, content="内容")
+        SystemSetting.objects.all().delete()
+        self._setting("その他", "公開予定")
+        with self.assertRaises(InsightOperationError):
+            create_insight(self.request, token=token, record_category="その他", meal_menu_id=None, content="内容")
+        self.assertEqual(OtherRecord.objects.count(), 0)
+
+    def test_meal_classification_requires_a_same_day_menu_and_other_classes_forbid_it(self):
+        from core.services.insight_records import InsightOperationError, create_insight, issue_insight_create_token
+        token = issue_insight_create_token(actor_id=self.staff.pk,
+            facility_user_id=self.facility_user.pk, categories=("食事", "健康"))
+        self._setting("食事")
+        with self.assertRaises(InsightOperationError):
+            create_insight(self.request, token=token, record_category="食事", meal_menu_id=None, content="内容")
+        self._setting("健康")
+        with self.assertRaises(InsightOperationError):
+            create_insight(self.request, token=token, record_category="健康", meal_menu_id=self.menu.pk, content="内容")
+        old_menu = MealMenu.objects.create(target_date=self.target_date - timedelta(days=1),
+            meal_type=MealMenu.MealType.BREAKFAST, menu_content="前日の食事")
+        with self.assertRaises(InsightOperationError):
+            create_insight(self.request, token=token, record_category="食事", meal_menu_id=old_menu.pk, content="内容")
+        self.assertEqual(OtherRecord.objects.count(), 0)
+
+    def test_no4_outside_use_period_rejects_creation(self):
+        from core.services.insight_records import InsightOperationError, create_insight, issue_insight_create_token
+        self._setting("その他")
+        self.facility_user.start_date = self.target_date + timedelta(days=1)
+        self.facility_user.save(update_fields=("start_date",))
+        token = issue_insight_create_token(actor_id=self.staff.pk,
+            facility_user_id=self.facility_user.pk, categories=("その他",))
+        with self.assertRaises(InsightOperationError):
+            create_insight(self.request, token=token, record_category="その他", meal_menu_id=None, content="内容")
+        self.assertFalse(OtherRecord.objects.exists())
+
+    def test_separate_insights_for_same_user_day_category_and_recorder_are_allowed(self):
+        first = self._create(content="一件目")
+        second = self._create(content="二件目")
+        self.assertNotEqual(first.pk, second.pk)
+        self.assertEqual(OtherRecord.objects.count(), 2)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.23", operation_type="登録").count(), 2)
+
+    def test_creation_writes_no29_snapshot_for_the_saved_record(self):
+        record = self._create()
+        history = OperationHistory.objects.get(target_entity="No.23", target_record_id=str(record.pk))
+        self.assertEqual(history.operation_type, "登録")
+        self.assertEqual(history.actor_type, "システム利用者")
+        self.assertEqual(history.actor, self.staff)
+        self.assertIsNone(history.change_details["before"])
+        self.assertEqual(history.change_details["after"]["content"], record.content)
+        self.assertEqual(history.change_details["after"]["record_category"], "その他")
+        self.assertTrue(history.change_details["request_nonce"])
+
+    def test_create_and_no29_audit_roll_back_together(self):
+        from unittest.mock import patch
+        from core.services.insight_records import InsightOperationError, create_insight, issue_insight_create_token
+        self._setting("その他")
+        token = issue_insight_create_token(actor_id=self.staff.pk,
+            facility_user_id=self.facility_user.pk, categories=("その他",))
+        with patch.object(OperationHistory.objects, "create", side_effect=IntegrityError("audit failure")):
+            with self.assertRaises(InsightOperationError):
+                create_insight(self.request, token=token, record_category="その他", meal_menu_id=None, content="内容")
+        self.assertFalse(OtherRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.23").exists())
+
+    def test_create_replay_with_same_nonce_does_not_duplicate_record_or_history(self):
+        from core.services.insight_records import create_insight, issue_insight_create_token
+        self._setting("その他")
+        token = issue_insight_create_token(actor_id=self.staff.pk,
+            facility_user_id=self.facility_user.pk, categories=("その他",))
+        first = create_insight(self.request, token=token, record_category="その他", meal_menu_id=None, content="一度だけ")
+        from core.services.insight_records import InsightOperationError
+        with self.assertRaises(InsightOperationError):
+            create_insight(self.request, token=token, record_category="その他", meal_menu_id=None, content="再送")
+        self.assertEqual(OtherRecord.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.23").count(), 1)
+        self.assertEqual(OtherRecord.objects.get().pk, first.pk)
+
+    def test_classification_permission_requires_both_functions_for_health_and_meal(self):
+        from core.services.insight_records import has_insight_permission
+        for category, paired_code in (("健康", "HEALTH_RECORD"), ("食事", "MEAL_RECORD")):
+            self.permissions[paired_code].create_permission = "DENY"
+            self.permissions[paired_code].save(update_fields=("create_permission",))
+            self.assertFalse(has_insight_permission(self.request, category, "create"))
+            self.permissions[paired_code].create_permission = "ALLOW"
+            self.permissions[paired_code].save(update_fields=("create_permission",))
+        self.permissions["OTHER_RECORD"].create_permission = "DENY"
+        self.permissions["OTHER_RECORD"].save(update_fields=("create_permission",))
+        self.assertFalse(has_insight_permission(self.request, "その他", "create"))
+
+    def test_creation_does_not_require_view_permission(self):
+        self.permissions["OTHER_RECORD"].view_permission = "DENY"
+        self.permissions["OTHER_RECORD"].save(update_fields=("view_permission",))
+        record = self._create()
+        self.assertEqual(record.content, "架空の気づき")
+
+    def test_create_only_view_does_not_disclose_existing_record_content_or_status(self):
+        from django.test import RequestFactory
+        from core.views import insight_record_list
+        self._create(content="秘密の既存気づき本文")
+        self.permissions["OTHER_RECORD"].view_permission = "DENY"
+        self.permissions["OTHER_RECORD"].save(update_fields=("view_permission",))
+        req = RequestFactory().get("/staff/insights/")
+        req.user = self.staff
+        response = insight_record_list(req)
+        body = response.content.decode()
+        self.assertNotIn("秘密の既存気づき本文", body)
+        self.assertNotIn("未確認あり", body)
+        self.assertContains(response, "過去の記録を参照する権限はありません。")
+
+    def test_list_discloses_only_categories_with_both_view_permissions(self):
+        from django.test import RequestFactory
+        from core.views import insight_record_list
+        self._create("健康", content="非表示の健康気づき")
+        self._create("その他", content="表示対象のその他気づき")
+        self.permissions["HEALTH_RECORD"].view_permission = "DENY"
+        self.permissions["HEALTH_RECORD"].save(update_fields=("view_permission",))
+        req = RequestFactory().get("/staff/insights/")
+        req.user = self.staff
+        response = insight_record_list(req)
+        body = response.content.decode()
+        self.assertNotIn("非表示の健康気づき", body)
+        self.assertIn("表示対象のその他気づき", body)
+
+    def test_content_correction_resets_confirmation_and_hides_publication(self):
+        from core.services.insight_records import confirm_insight, correct_insight, change_insight_publication
+        record = self._create()
+        confirm_insight(self.request, record_id=record.pk, token=self._record_token(record, "confirm"))
+        record.refresh_from_db()
+        change_insight_publication(self.request, record_id=record.pk,
+            token=self._record_token(record, "publish"), publish_status="公開")
+        record.refresh_from_db()
+        correct_insight(self.request, record_id=record.pk, token=self._record_token(record, "edit"), content="訂正後")
+        record.refresh_from_db()
+        self.assertEqual(record.content, "訂正後")
+        self.assertEqual(record.publish_status, "非公開")
+        self.assertEqual(record.confirmation_status, "未確認")
+        self.assertIsNone(record.confirmer_id)
+        self.assertIsNone(record.confirmed_at)
+
+    def test_no_change_correction_preserves_state_and_does_not_write_history(self):
+        from core.services.insight_records import correct_insight
+        record = self._create(content="同じ内容")
+        before = OperationHistory.objects.filter(target_entity="No.23").count()
+        result = correct_insight(self.request, record_id=record.pk,
+            token=self._record_token(record, "edit"), content=" 同じ内容 ")
+        self.assertEqual(result.publish_status, "非公開")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.23").count(), before)
+
+    def test_confirm_is_single_record_and_writes_actor_and_time(self):
+        from core.services.insight_records import confirm_insight
+        record = self._create()
+        confirm_insight(self.request, record_id=record.pk, token=self._record_token(record, "confirm"))
+        record.refresh_from_db()
+        self.assertEqual(record.confirmation_status, "確認済み")
+        self.assertEqual(record.confirmer, self.staff)
+        self.assertIsNotNone(record.confirmed_at)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.23", operation_type="確認").count(), 1)
+
+    def test_confirmation_and_audit_are_rolled_back_together(self):
+        from unittest.mock import patch
+        from core.services.insight_records import InsightOperationError, confirm_insight
+        record = self._create()
+        with patch.object(OperationHistory.objects, "create", side_effect=IntegrityError("audit failure")):
+            with self.assertRaises(InsightOperationError):
+                confirm_insight(self.request, record_id=record.pk, token=self._record_token(record, "confirm"))
+        record.refresh_from_db()
+        self.assertEqual(record.confirmation_status, "未確認")
+        self.assertIsNone(record.confirmer_id)
+        self.assertIsNone(record.confirmed_at)
+
+    def test_content_correction_preserves_fixed_identity_fields(self):
+        from core.services.insight_records import correct_insight
+        record = self._create("食事", menu=self.menu)
+        before = {name: getattr(record, name) for name in
+                  ("record_category", "meal_menu_id", "facility_user_id", "recorder_id", "created_at")}
+        correct_insight(self.request, record_id=record.pk,
+            token=self._record_token(record, "edit"), content="訂正内容")
+        record.refresh_from_db()
+        self.assertEqual({name: getattr(record, name) for name in before}, before)
+
+    def test_publication_change_keeps_confirmation_status(self):
+        from core.services.insight_records import change_insight_publication
+        record = self._create()
+        record.confirmation_status = "確認済み"
+        record.confirmer = self.staff
+        record.confirmed_at = django_timezone.now()
+        record.save(update_fields=("confirmation_status", "confirmer", "confirmed_at"))
+        change_insight_publication(self.request, record_id=record.pk,
+            token=self._record_token(record, "publish"), publish_status="公開")
+        record.refresh_from_db()
+        self.assertEqual(record.publish_status, "公開")
+        self.assertEqual(record.confirmation_status, "確認済み")
+        self.assertEqual(record.confirmer, self.staff)
+
+    def test_delete_requires_reason_and_audit_failure_rolls_back(self):
+        from unittest.mock import patch
+        from core.services.insight_records import InsightOperationError, delete_insight
+        record = self._create()
+        with self.assertRaises(InsightOperationError):
+            delete_insight(self.request, record_id=record.pk,
+                token=self._record_token(record, "delete"), reason="   ")
+        with patch.object(OperationHistory.objects, "create", side_effect=IntegrityError("audit failure")):
+            with self.assertRaises(InsightOperationError):
+                delete_insight(self.request, record_id=record.pk,
+                    token=self._record_token(record, "delete"), reason="重複誤登録")
+        self.assertTrue(OtherRecord.objects.filter(pk=record.pk).exists())
+        delete_insight(self.request, record_id=record.pk,
+            token=self._record_token(record, "delete"), reason="重複誤登録")
+        self.assertFalse(OtherRecord.objects.filter(pk=record.pk).exists())
+        history = OperationHistory.objects.get(target_entity="No.23", operation_type="削除")
+        self.assertEqual(history.change_details["reason"], "重複誤登録")
+        self.assertEqual(history.change_details["before"]["content"], "架空の気づき")
+
+    def test_stale_record_action_is_rejected_after_new_audit_history(self):
+        from core.services.insight_records import confirm_insight, InsightOperationError
+        record = self._create()
+        old_token = self._record_token(record, "edit")
+        confirm_insight(self.request, record_id=record.pk, token=self._record_token(record, "confirm"))
+        with self.assertRaises(InsightOperationError):
+            from core.services.insight_records import correct_insight
+            correct_insight(self.request, record_id=record.pk, token=old_token, content="古い画面からの変更")
+        record.refresh_from_db()
+        self.assertEqual(record.content, "架空の気づき")
+
+    def test_no23_reference_alone_blocks_no8_edit_and_delete(self):
+        from core.services.meal_menus import MealMenuOperationError, delete_meal_menu, edit_meal_menu, issue_meal_menu_record_token
+        self._create("食事", menu=self.menu)
+        with self.assertRaises(MealMenuOperationError):
+            edit_meal_menu(self.request, meal_menu_id=self.menu.pk,
+                token=issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=self.menu, operation="edit"),
+                menu_content="変更", notes="")
+        with self.assertRaises(MealMenuOperationError):
+            delete_meal_menu(self.request, meal_menu_id=self.menu.pk,
+                token=issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=self.menu, operation="delete"),
+                confirmed=True)
+
+    def test_no23_reference_still_blocks_no8_after_no19_reference_is_removed(self):
+        from core.services.meal_menus import MealMenuOperationError, delete_meal_menu, edit_meal_menu, issue_meal_menu_record_token
+        self._create("食事", menu=self.menu)
+        meal = MealRecord.objects.create(
+            facility_user=self.facility_user, meal_menu=self.menu, recorder=self.staff,
+            main_portion="完食", side_portion="8割", note_publish_status="非公開",
+            confirmation_status="未確認", comment_publish_status="非公開",
+        )
+        meal.delete()
+        with self.assertRaises(MealMenuOperationError):
+            edit_meal_menu(self.request, meal_menu_id=self.menu.pk,
+                token=issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=self.menu, operation="edit"),
+                menu_content="変更", notes="")
+
+    def test_database_constraints_reject_invalid_class_menu_status_and_blank_content(self):
+        from django.db import transaction
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                OtherRecord.objects.create(record_category="健康", meal_menu=self.menu,
+                    facility_user=self.facility_user, recorder=self.staff, content="不整合",
+                    publish_status="非公開")
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                OtherRecord.objects.create(record_category="その他", meal_menu=None,
+                    facility_user=self.facility_user, recorder=self.staff, content="   ",
+                    publish_status="非公開")
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                OtherRecord.objects.create(record_category="その他", meal_menu=None,
+                    facility_user=self.facility_user, recorder=self.staff, content="不正状態",
+                    publish_status="表示")
+
+    def test_no19_and_no23_references_both_protect_no8_until_both_are_released(self):
+        from core.services.meal_menus import MealMenuOperationError, delete_meal_menu, edit_meal_menu, issue_meal_menu_record_token
+        self._create("食事", menu=self.menu)
+        meal = MealRecord.objects.create(
+            facility_user=self.facility_user, meal_menu=self.menu, recorder=self.staff,
+            main_portion="完食", side_portion="8割", note_publish_status="非公開",
+            confirmation_status="未確認", comment_publish_status="非公開",
+        )
+        with self.assertRaises(MealMenuOperationError):
+            edit_meal_menu(self.request, meal_menu_id=self.menu.pk,
+                token=issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=self.menu, operation="edit"),
+                menu_content="変更", notes="")
+        OtherRecord.objects.filter(record_category="食事").delete()
+        with self.assertRaises(MealMenuOperationError):
+            edit_meal_menu(self.request, meal_menu_id=self.menu.pk,
+                token=issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=self.menu, operation="edit"),
+                menu_content="変更", notes="")
+        meal.delete()
+        edit_meal_menu(self.request, meal_menu_id=self.menu.pk,
+            token=issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=self.menu, operation="edit"),
+            menu_content="参照解除後", notes="")
+        self.menu.refresh_from_db()
+        self.assertEqual(self.menu.menu_content, "参照解除後")
+        delete_meal_menu(self.request, meal_menu_id=self.menu.pk,
+            token=issue_meal_menu_record_token(actor_id=self.staff.pk, meal_menu=self.menu, operation="delete"),
+            confirmed=True)
+        self.assertFalse(MealMenu.objects.filter(pk=self.menu.pk).exists())
+
+    def test_future_no26_reference_fails_closed_for_insight_deletion(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.services.insight_records import InsightOperationError, delete_insight
+
+        record = self._create()
+        fields = [SimpleNamespace(name="facility_user", concrete=True),
+                  SimpleNamespace(name="target_date", concrete=True)]
+        class FakeQuery:
+            def exists(self):
+                return True
+        class FakeManager:
+            def filter(self, **kwargs):
+                return FakeQuery()
+        fake_notebook = SimpleNamespace(
+            _meta=SimpleNamespace(verbose_name="連絡帳", get_fields=lambda: fields),
+            _base_manager=FakeManager(),
+        )
+        with patch("core.services.insight_records.apps.get_models", return_value=[fake_notebook]):
+            with self.assertRaises(InsightOperationError):
+                delete_insight(self.request, record_id=record.pk,
+                    token=self._record_token(record, "delete"), reason="誤登録")
+        self.assertTrue(OtherRecord.objects.filter(pk=record.pk).exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.23", operation_type="削除").exists())

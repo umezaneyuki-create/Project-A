@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>食事記録 | Project A</title>
+</head>
+<body>
+  <main>
+    <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
+    <h1>食事記録</h1>
+    <form method="get">
+      <label for="record-date">対象日</label>
+      <input id="record-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
+      <button type="submit">この日の食事を見る</button>
+    </form>
+    <p>{{ target_date|date:"Y年n月j日" }}</p>
+    {% if message %}<p role="status">{{ message }}</p>{% endif %}
+    {% if can_add_meal_menu %}<p><a href="{% url 'meal-menu-list' %}?date={{ target_date|date:'Y-m-d' }}">食事を追加（食事メニュー登録）</a></p>{% endif %}
+    {% if not rows %}
+      <p>この日の食事メニューはありません。食事メニューが登録されると記録できます。</p>
+    {% else %}
+      {% regroup rows by menu as menu_groups %}
+      {% for group in menu_groups %}
+        <section>
+          <h2>今日の{{ group.grouper.get_meal_type_display }}記録</h2>
+          <p>{{ group.grouper.menu_content }}</p>
+          <table>
+            <thead><tr><th>利用者名</th><th>主食量</th><th>副食量</th><th>要確認</th><th>確認状態</th><th>操作</th></tr></thead>
+            <tbody>
+            {% for row in group.list %}
+              <tr>
+                <td>{{ row.user.full_name }}{% if can_create_meal_insight %}<br><a href="{% url 'insight-record-list' %}?date={{ target_date|date:'Y-m-d' }}&facility_user_id={{ row.user.pk }}&category=食事&meal_menu_id={{ group.grouper.pk }}">気づき入力</a>{% endif %}</td>
+                {% if permissions.view %}
+                  {% if row.record %}
+                    <td>{{ row.record.main_portion }}</td><td>{% if group.grouper.meal_type == "おやつ" %}－{% else %}{{ row.record.side_portion }}{% endif %}</td>
+                    <td>{% if row.record.requires_review %}<strong>要確認</strong>{% else %}－{% endif %}</td>
+                    <td>{{ row.record.confirmation_status }}</td>
+                    <td>
+                      <details><summary>記録内容</summary><p>特記事項：{{ row.record.special_note|default:"－" }}</p><p>特記事項公開状態：{{ row.record.note_publish_status }}</p><p>確認コメント：{{ row.record.confirmation_comment|default:"－" }}</p><p>確認コメント公開状態：{{ row.record.comment_publish_status }}</p></details>
+                      {% if permissions.edit %}
+                        <details><summary>編集</summary><form method="post">{% csrf_token %}
+                          <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_action" value="edit"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.edit_token }}">
+                          <label>主食摂取量<select name="main_portion">{% for value,label in input_form.fields.main_portion.choices %}<option value="{{ value }}"{% if row.record.main_portion == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+                          {% if group.grouper.meal_type == "おやつ" %}<input type="hidden" name="side_portion" value="提供なし">{% else %}<label>副食摂取量<select name="side_portion">{% for value,label in input_form.fields.side_portion.choices %}<option value="{{ value }}"{% if row.record.side_portion == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>{% endif %}
+                          <label>特記事項<textarea name="special_note">{{ row.record.special_note }}</textarea></label><label>確認コメント<textarea name="confirmation_comment">{{ row.record.confirmation_comment }}</textarea></label><button type="submit">変更を保存</button>
+                        </form></details>
+                      {% endif %}
+                      {% if permissions.confirm and row.record.confirmation_status == "未確認" %}
+                        <form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_action" value="confirm"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.confirm_token }}"><label>確認コメント<input name="confirmation_comment"></label><button type="submit">個別確認</button></form>
+                        {% if not row.record.requires_review %}<label><input form="bulk-confirm" type="checkbox" name="bulk_record_ids" value="{{ row.record.pk }}"> 一括確認対象</label><input form="bulk-confirm" type="hidden" name="confirm_token_{{ row.record.pk }}" value="{{ row.confirm_token }}">{% endif %}
+                      {% endif %}
+                      {% if permissions.publish %}<details><summary>公開状態</summary><form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_action" value="publish"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.publish_token }}"><label>特記事項<select name="note_publish_status">{% for value,label in publication_form.fields.note_publish_status.choices %}<option value="{{ value }}"{% if row.record.note_publish_status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label><label>確認コメント<select name="comment_publish_status">{% for value,label in publication_form.fields.comment_publish_status.choices %}<option value="{{ value }}"{% if row.record.comment_publish_status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label><button type="submit">公開状態を保存</button></form></details>{% endif %}
+                      {% if permissions.delete %}<details><summary>誤登録を削除</summary><form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_action" value="delete"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.delete_token }}"><label>誤登録理由<textarea name="reason" required></textarea></label><label><input type="checkbox" name="confirm_delete" value="yes" required> この1件の誤登録を削除する</label><button type="submit">削除</button></form></details>{% endif %}
+                    </td>
+                  {% else %}<td>－</td><td>－</td><td>－</td><td>－</td><td>{% if permissions.create %}{% include "core/meal_record_create_form.html" with row=row target_date=target_date input_form=input_form %}{% endif %}</td>{% endif %}
+                {% else %}
+                  <td colspan="4">{% if permissions.create %}{% include "core/meal_record_create_form.html" with row=row target_date=target_date input_form=input_form %}{% else %}記録内容を表示する権限がありません。{% endif %}</td><td>－</td>
+                {% endif %}
+              </tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </section>
+      {% endfor %}
+      {% if permissions.view and permissions.confirm %}<form id="bulk-confirm" method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_action" value="bulk_confirm"><button type="submit">選択した記録を一括確認</button></form>{% endif %}
+    {% endif %}
+  </main>
+</body>
+</html>

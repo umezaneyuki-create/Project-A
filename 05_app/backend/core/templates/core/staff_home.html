@@ -23,6 +23,9 @@
       {% if can_manage_bath_settings %}<p><a href="{% url 'water-cup-setting' %}">入浴・記録設定（水分・健康基準値）</a></p>{% endif %}
       {% if can_view_facility_users %}<p><a href="{% url 'facility-user-list' %}">施設利用者管理</a></p>{% elif can_create_facility_users %}<p><a href="{% url 'facility-user-new' %}">施設利用者登録</a></p>{% endif %}
       {% if can_access_a1 %}<p><a href="{% url 'today-facility-users' %}">本日の利用者一覧</a></p>{% endif %}
+      {% if can_access_meal_menus %}<p><a href="{% url 'meal-menu-list' %}">食事メニュー管理</a></p>{% endif %}
+      {% if can_access_meal_records %}<p><a href="{% url 'meal-record-list' %}">食事記録</a></p>{% endif %}
+      {% if can_access_insights %}<p><a href="{% url 'insight-record-list' %}">気づき記録</a></p>{% endif %}
     </nav>
     <form method="post" action="{% url 'staff-logout' %}">
       {% csrf_token %}

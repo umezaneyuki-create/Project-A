@@ -25,6 +25,11 @@ from core.views import (
     water_record_add,
     water_record_cancel,
     health_measurements,
+    meal_menu_list,
+    meal_menu_edit,
+    meal_menu_delete,
+    meal_record_list,
+    insight_record_list,
 )
 
 
@@ -36,6 +41,11 @@ urlpatterns = [
     path("staff/water-records/<int:facility_user_id>/add/", water_record_add, name="water-record-add"),
     path("staff/water-records/<int:facility_user_id>/<int:record_id>/cancel/", water_record_cancel, name="water-record-cancel"),
     path("staff/facility-users/<int:facility_user_id>/health/", health_measurements, name="health-measurements"),
+    path("staff/meal-menus/", meal_menu_list, name="meal-menu-list"),
+    path("staff/meal-menus/<int:meal_menu_id>/edit/", meal_menu_edit, name="meal-menu-edit"),
+    path("staff/meal-menus/<int:meal_menu_id>/delete/", meal_menu_delete, name="meal-menu-delete"),
+    path("staff/meal-records/", meal_record_list, name="meal-record-list"),
+    path("staff/insights/", insight_record_list, name="insight-record-list"),
     path("staff/logout/", staff_logout, name="staff-logout"),
     path("staff/accounts/", staff_account_list, name="staff-account-list"),
     path("staff/accounts/new/", staff_account_new, name="staff-account-new"),

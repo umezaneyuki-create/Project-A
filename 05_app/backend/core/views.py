@@ -13,6 +13,18 @@ from core.forms import (
     FacilityOperationInitialForm,
     HealthMeasurementForm,
     HealthMeasurementCorrectionForm,
+    MealMenuCreateForm,
+    MealMenuDeleteForm,
+    MealMenuEditForm,
+    MealRecordInputForm,
+    MealRecordEditForm,
+    MealRecordConfirmForm,
+    MealRecordPublicationForm,
+    MealRecordDeleteForm,
+    InsightCreateForm,
+    InsightContentForm,
+    InsightPublicationForm,
+    InsightDeleteForm,
     HealthThresholdForm,
     FacilityUserCreateForm,
     FacilityUserListForm,
@@ -34,6 +46,7 @@ from core.forms import (
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
 from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, WaterRecord, WeeklyPlanVersion
+from core.models import MealMenu, MealRecord, OtherRecord
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
     DuplicateStaffCandidates,
@@ -107,6 +120,39 @@ from core.services.health_records import (
     delete_health_measurement,
     delete_empty_health_record,
 )
+from core.services.meal_menus import (
+    DuplicateMealMenuError,
+    MealMenuOperationError,
+    create_meal_menu,
+    delete_meal_menu,
+    edit_meal_menu,
+    issue_meal_menu_create_token,
+    issue_meal_menu_record_token,
+    list_meal_menus,
+)
+from core.services.meal_records import (
+    MealRecordOperationError,
+    bulk_confirm_meal_records,
+    change_meal_record_publication,
+    confirm_meal_record,
+    create_meal_record,
+    delete_meal_record,
+    issue_meal_record_token,
+    list_meal_record_rows,
+    update_meal_record,
+)
+from core.services.insight_records import (
+    InsightOperationError,
+    allowed_categories as allowed_insight_categories,
+    change_insight_publication,
+    confirm_insight,
+    correct_insight,
+    create_insight,
+    delete_insight,
+    issue_insight_create_token,
+    issue_insight_record_token,
+    visible_insights,
+)
 
 
 WEEKLY_PLAN_REVIEW_SALT = "project-a.weekly-plan-initial-review"
@@ -149,6 +195,16 @@ def _staff_home_links(request):
         "can_view_facility_users": _can(request, "CLIENT_MANAGE", "view"),
         "can_create_facility_users": _can(request, "CLIENT_MANAGE", "create"),
         "can_access_a1": _has_a1_access(request),
+        "can_access_meal_menus": (
+            _can(request, "MEAL_MENU", "view") or _can(request, "MEAL_MENU", "create")
+        ),
+        "can_access_meal_records": any(
+            _can(request, "MEAL_RECORD", operation)
+            for operation in ("view", "create", "edit", "delete", "confirm", "publish")
+        ),
+        "can_access_insights": bool(
+            allowed_insight_categories(request, "view") or allowed_insight_categories(request, "create")
+        ),
     }
 
 
@@ -565,6 +621,8 @@ def today_facility_users(request):
         "can_view_water": can_view_water,
         "can_view_health": _can(request, "HEALTH_RECORD", "view"),
         "can_create_health": _can(request, "HEALTH_RECORD", "create"),
+        "can_access_insights": bool(allowed_insight_categories(request, "view") or
+                                     allowed_insight_categories(request, "create")),
         "result_message": result_messages.get(request.GET.get("result")),
         "setting_message": "水分1杯の換算量が未設定または無効です。初回登録または設定確認を行ってください。" if cup_ml is None else None,
     })
@@ -1275,4 +1333,409 @@ def staff_role_detail(request, role_id):
         "all_permissions_exist": len(rows) == len(FUNCTION_CODES),
         "version_token": role.updated_at.isoformat(),
         "permission_version": role_permission_version(role),
+    })
+
+
+def _meal_menu_page_context(request, *, target_date, can_view, can_create, can_edit, can_delete,
+                            form=None, message=None, existing_menu_id=None):
+    rows = []
+    if can_view:
+        type_order = {value: index for index, (value, _label) in enumerate(MealMenu.MealType.choices)}
+        menus = sorted(list(list_meal_menus(target_date)), key=lambda item: (type_order[item.meal_type], item.pk))
+        rows = [{
+            "item": item,
+            "edit_token": issue_meal_menu_record_token(actor_id=request.user.pk, meal_menu=item, operation="edit")
+                if can_edit else None,
+            "delete_token": issue_meal_menu_record_token(actor_id=request.user.pk, meal_menu=item, operation="delete")
+                if can_delete else None,
+        } for item in menus]
+    if form is None and can_create:
+        form = MealMenuCreateForm()
+    return {
+        "target_date": target_date,
+        "can_view_meal_menus": can_view,
+        "can_create_meal_menus": can_create,
+        "can_edit_meal_menus": can_edit,
+        "can_delete_meal_menus": can_delete,
+        "menus": rows,
+        "form": form,
+        "create_token": issue_meal_menu_create_token(actor_id=request.user.pk, target_date=target_date)
+            if can_create else None,
+        "message": message,
+        "existing_menu_id": existing_menu_id,
+        "meal_types": MealMenu.MealType.choices,
+    }
+
+
+@require_http_methods(["GET", "POST"])
+def meal_menu_list(request):
+    can_view = _can(request, "MEAL_MENU", "view")
+    can_create = _can(request, "MEAL_MENU", "create")
+    can_edit = _can(request, "MEAL_MENU", "edit")
+    can_delete = _can(request, "MEAL_MENU", "delete")
+    if not (can_view or can_create):
+        raise PermissionDenied("食事メニューの参照・登録権限がありません。")
+    raw_date = request.GET.get("date") or timezone.localdate().isoformat()
+    try:
+        target_date = date.fromisoformat(raw_date)
+    except (TypeError, ValueError):
+        raise PermissionDenied("対象日を確認できません。")
+
+    message = {
+        "created": "食事メニューを登録しました。",
+        "replayed": "この登録操作はすでに処理されています。重複登録はしていません。",
+        "updated": "食事メニューを変更しました。",
+        "deleted": "食事メニューを削除しました。",
+        "delete_error": "削除できませんでした。権限・参照状態・最新状態を確認してください。",
+    }.get(request.GET.get("result"))
+    existing_menu_id = None
+
+    if request.method == "POST":
+        if not can_create:
+            raise PermissionDenied("食事メニューを登録する権限がありません。")
+        form = MealMenuCreateForm(request.POST)
+        if form.is_valid():
+            try:
+                result = create_meal_menu(
+                    request, token=request.POST.get("menu_token", ""),
+                    meal_type=form.cleaned_data["meal_type"],
+                    menu_content=form.cleaned_data["menu_content"],
+                    notes=form.cleaned_data["notes"],
+                )
+                status = "replayed" if result.replay else "created"
+                return redirect(f"{request.path}?date={result.meal_menu.target_date.isoformat()}&result={status}")
+            except DuplicateMealMenuError as exc:
+                form.add_error(None, str(exc))
+                if can_view:
+                    existing_menu_id = exc.existing.pk
+            except MealMenuOperationError as exc:
+                form.add_error(None, str(exc))
+        else:
+            # Check create permission before validating POST so an invalid payload never bypasses authorization.
+            pass
+        context = _meal_menu_page_context(
+            request, target_date=target_date, can_view=can_view, can_create=can_create,
+            can_edit=can_edit, can_delete=can_delete, form=form,
+            existing_menu_id=existing_menu_id,
+        )
+        return render(request, "core/meal_menu_list.html", context)
+
+    context = _meal_menu_page_context(
+        request, target_date=target_date, can_view=can_view, can_create=can_create,
+        can_edit=can_edit, can_delete=can_delete, message=message,
+    )
+    return render(request, "core/meal_menu_list.html", context)
+
+
+@require_http_methods(["GET", "POST"])
+def meal_menu_edit(request, meal_menu_id):
+    if not _can(request, "MEAL_MENU", "edit"):
+        raise PermissionDenied("食事メニューを編集する権限がありません。")
+    meal_menu = get_object_or_404(MealMenu, pk=meal_menu_id)
+    message = "食事メニューを変更しました。" if request.GET.get("result") == "updated" else None
+    if request.method == "POST":
+        form = MealMenuEditForm(request.POST)
+        if form.is_valid():
+            try:
+                edit_meal_menu(
+                    request, meal_menu_id=meal_menu.pk,
+                    token=request.POST.get("menu_token", ""),
+                    menu_content=form.cleaned_data["menu_content"],
+                    notes=form.cleaned_data["notes"],
+                )
+                return redirect(f"{request.path}?result=updated")
+            except MealMenuOperationError as exc:
+                form.add_error(None, str(exc))
+        else:
+            # Edit permission is checked before validation for every attempted update.
+            pass
+        meal_menu.refresh_from_db()
+    else:
+        form = MealMenuEditForm(initial={"menu_content": meal_menu.menu_content, "notes": meal_menu.notes})
+    return render(request, "core/meal_menu_edit.html", {
+        "meal_menu": meal_menu,
+        "form": form,
+        "menu_token": issue_meal_menu_record_token(actor_id=request.user.pk, meal_menu=meal_menu, operation="edit"),
+        "message": message,
+    })
+
+
+@require_POST
+def meal_menu_delete(request, meal_menu_id):
+    if not _can(request, "MEAL_MENU", "delete"):
+        raise PermissionDenied("食事メニューを削除する権限がありません。")
+    meal_menu = get_object_or_404(MealMenu, pk=meal_menu_id)
+    form = MealMenuDeleteForm(request.POST)
+    try:
+        delete_meal_menu(
+            request, meal_menu_id=meal_menu.pk,
+            token=request.POST.get("menu_token", ""),
+            confirmed=form.is_valid() and form.cleaned_data["confirm_delete"],
+        )
+        destination = f"/staff/meal-menus/?date={meal_menu.target_date.isoformat()}&result=deleted"
+    except MealMenuOperationError:
+        destination = f"/staff/meal-menus/?date={meal_menu.target_date.isoformat()}&result=delete_error"
+    return redirect(destination)
+
+
+@require_http_methods(["GET", "POST"])
+def meal_record_list(request):
+    operations = ("view", "create", "edit", "delete", "confirm", "publish")
+    permissions = {operation: _can(request, "MEAL_RECORD", operation) for operation in operations}
+    if not any(permissions.values()):
+        raise PermissionDenied("食事記録を利用する権限がありません。")
+    raw_date = request.POST.get("target_date") if request.method == "POST" else request.GET.get("date")
+    try:
+        target_date = date.fromisoformat(raw_date) if raw_date else timezone.localdate()
+    except (TypeError, ValueError):
+        raise PermissionDenied("対象日を確認できません。")
+
+    message = None
+    if request.method == "POST":
+        action = request.POST.get("meal_action", "create")
+        try:
+            if action == "create":
+                if not permissions["create"]:
+                    raise PermissionDenied("食事記録を作成する権限がありません。")
+                form = MealRecordInputForm(request.POST)
+                if form.is_valid():
+                    create_meal_record(
+                        request, token=request.POST.get("operation_token", ""),
+                        main_portion=form.cleaned_data["main_portion"],
+                        side_portion=form.cleaned_data["side_portion"],
+                        special_note=form.cleaned_data["special_note"],
+                    )
+                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=saved")
+                message = "主食・副食の摂取量を両方選択してください。"
+            elif action == "edit":
+                if not permissions["edit"]:
+                    raise PermissionDenied("食事記録を編集する権限がありません。")
+                form = MealRecordEditForm(request.POST)
+                if form.is_valid():
+                    update_meal_record(
+                        request, record_id=int(request.POST.get("record_id", "")),
+                        token=request.POST.get("operation_token", ""), **form.cleaned_data,
+                    )
+                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=updated")
+                message = "入力内容を確認してください。"
+            elif action == "confirm":
+                if not permissions["confirm"]:
+                    raise PermissionDenied("食事記録を確認する権限がありません。")
+                form = MealRecordConfirmForm(request.POST)
+                if form.is_valid():
+                    confirm_meal_record(
+                        request, record_id=int(request.POST.get("record_id", "")),
+                        token=request.POST.get("operation_token", ""),
+                        confirmation_comment=form.cleaned_data["confirmation_comment"],
+                    )
+                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=confirmed")
+                message = "確認コメントを確認してください。"
+            elif action == "publish":
+                if not permissions["publish"]:
+                    raise PermissionDenied("食事記録を公開変更する権限がありません。")
+                form = MealRecordPublicationForm(request.POST)
+                if form.is_valid():
+                    change_meal_record_publication(
+                        request, record_id=int(request.POST.get("record_id", "")),
+                        token=request.POST.get("operation_token", ""), **form.cleaned_data,
+                    )
+                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=published")
+                message = "公開状態を確認してください。"
+            elif action == "delete":
+                if not permissions["delete"]:
+                    raise PermissionDenied("食事記録を削除する権限がありません。")
+                form = MealRecordDeleteForm(request.POST)
+                if form.is_valid():
+                    delete_meal_record(
+                        request, record_id=int(request.POST.get("record_id", "")),
+                        token=request.POST.get("operation_token", ""),
+                        reason=form.cleaned_data["reason"], confirmed=True,
+                    )
+                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=deleted")
+                message = "誤登録理由と削除確認を入力してください。"
+            elif action == "bulk_confirm":
+                if not permissions["confirm"]:
+                    raise PermissionDenied("食事記録を確認する権限がありません。")
+                ids = request.POST.getlist("bulk_record_ids")
+                bulk_confirm_meal_records(
+                    request,
+                    operations=[(int(record_id), request.POST.get(f"confirm_token_{record_id}", "")) for record_id in ids],
+                )
+                return redirect(f"{request.path}?date={target_date.isoformat()}&result=confirmed")
+            else:
+                raise PermissionDenied("操作を確認できません。")
+        except (MealRecordOperationError, ValueError, TypeError):
+            # Do not reveal whether a record exists to callers without view permission.
+            message = "操作を完了できませんでした。権限・対象・最新状態を確認してください。"
+        except PermissionDenied:
+            raise
+    else:
+        message = {
+            "saved": "食事記録を登録しました。",
+            "updated": "食事記録を変更しました。",
+            "confirmed": "食事記録を確認しました。",
+            "published": "公開状態を変更しました。",
+            "deleted": "誤登録を削除しました。",
+        }.get(request.GET.get("result"))
+
+    # Without view permission, deliberately do not query/display stored records or their existence.
+    rows = list_meal_record_rows(target_date, include_records=permissions["view"])
+    menu_ids = {row["menu"].pk for row in rows}
+    for row in rows:
+        user, menu, record = row["user"], row["menu"], row["record"]
+        row["create_token"] = issue_meal_record_token(
+            actor_id=request.user.pk, facility_user_id=user.pk, meal_menu_id=menu.pk,
+        ) if permissions["create"] else None
+        if record is not None:
+            row["edit_token"] = issue_meal_record_token(actor_id=request.user.pk, facility_user_id=user.pk,
+                                                        meal_menu_id=menu.pk, operation="edit", record=record)
+            row["confirm_token"] = issue_meal_record_token(actor_id=request.user.pk, facility_user_id=user.pk,
+                                                           meal_menu_id=menu.pk, operation="confirm", record=record)
+            row["publish_token"] = issue_meal_record_token(actor_id=request.user.pk, facility_user_id=user.pk,
+                                                           meal_menu_id=menu.pk, operation="publish", record=record)
+            row["delete_token"] = issue_meal_record_token(actor_id=request.user.pk, facility_user_id=user.pk,
+                                                          meal_menu_id=menu.pk, operation="delete", record=record)
+    return render(request, "core/meal_record_list.html", {
+        "target_date": target_date, "rows": rows, "menus": [row["menu"] for row in rows if row["menu"].pk in menu_ids],
+        "permissions": permissions, "message": message, "input_form": MealRecordInputForm(),
+        "can_add_meal_menu": _can(request, "MEAL_MENU", "create"),
+        "edit_form": MealRecordEditForm(), "confirm_form": MealRecordConfirmForm(),
+        "publication_form": MealRecordPublicationForm(), "delete_form": MealRecordDeleteForm(),
+        "side_choices": MealRecord.Portion.choices,
+        "can_create_meal_insight": OtherRecord.RecordCategory.MEAL in allowed_insight_categories(request, "create"),
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def insight_record_list(request):
+    operations = ("view", "create", "edit", "delete", "confirm", "publish")
+    permissions = {op: allowed_insight_categories(request, op) for op in operations}
+    if not any(permissions.values()):
+        raise PermissionDenied("気づき記録を利用する権限がありません。")
+    raw_date = request.POST.get("target_date") if request.method == "POST" else request.GET.get("date")
+    try:
+        target_date = date.fromisoformat(raw_date) if raw_date else timezone.localdate()
+    except (TypeError, ValueError):
+        raise PermissionDenied("対象日を確認できません。")
+    raw_user_id = request.POST.get("facility_user_id") if request.method == "POST" else request.GET.get("facility_user_id")
+    try:
+        selected_user_id = int(raw_user_id) if raw_user_id else None
+    except (TypeError, ValueError):
+        raise PermissionDenied("対象利用者を確認できません。")
+
+    messages = {
+        "created": "気づき記録を登録しました。", "updated": "気づき内容を訂正しました。",
+        "confirmed": "気づき記録を確認しました。", "published": "公開状態を変更しました。",
+        "deleted": "誤登録の気づき記録を削除しました。",
+    }
+    message = messages.get(request.GET.get("result"))
+    form = None
+    if request.method == "POST":
+        action = request.POST.get("insight_action", "create")
+        try:
+            if action == "create":
+                form = InsightCreateForm(request.POST, target_date=target_date, categories=permissions["create"])
+                if not permissions["create"]:
+                    raise PermissionDenied("気づき記録を作成する権限がありません。")
+                if form.is_valid():
+                    create_insight(
+                        request, token=request.POST.get("operation_token", ""),
+                        record_category=form.cleaned_data["record_category"],
+                        meal_menu_id=form.cleaned_data["meal_menu"].pk if form.cleaned_data["meal_menu"] else None,
+                        content=form.cleaned_data["content"],
+                    )
+                    suffix = f"&facility_user_id={selected_user_id}" if selected_user_id else ""
+                    return redirect(f"{request.path}?date={target_date.isoformat()}{suffix}&result=created")
+                message = "記録分類・食事メニュー・記録内容を確認してください。"
+            else:
+                record_id = int(request.POST.get("record_id", ""))
+                token = request.POST.get("operation_token", "")
+                if action == "edit":
+                    if not permissions["edit"]:
+                        raise PermissionDenied("気づき内容を訂正する権限がありません。")
+                    form = InsightContentForm(request.POST)
+                    if form.is_valid():
+                        correct_insight(request, record_id=record_id, token=token, **form.cleaned_data)
+                        return redirect(f"{request.path}?date={target_date.isoformat()}&result=updated")
+                elif action == "confirm":
+                    if not permissions["confirm"]:
+                        raise PermissionDenied("気づき記録を確認する権限がありません。")
+                    confirm_insight(request, record_id=record_id, token=token)
+                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=confirmed")
+                elif action == "publish":
+                    if not permissions["publish"]:
+                        raise PermissionDenied("公開状態を変更する権限がありません。")
+                    form = InsightPublicationForm(request.POST)
+                    if form.is_valid():
+                        change_insight_publication(request, record_id=record_id, token=token, **form.cleaned_data)
+                        return redirect(f"{request.path}?date={target_date.isoformat()}&result=published")
+                elif action == "delete":
+                    if not permissions["delete"]:
+                        raise PermissionDenied("気づき記録を削除する権限がありません。")
+                    form = InsightDeleteForm(request.POST)
+                    if form.is_valid():
+                        delete_insight(request, record_id=record_id, token=token,
+                                       reason=form.cleaned_data["reason"])
+                        return redirect(f"{request.path}?date={target_date.isoformat()}&result=deleted")
+                else:
+                    raise PermissionDenied("操作を確認できません。")
+                message = "入力内容を確認してください。"
+        except InsightOperationError:
+            message = "操作を完了できませんでした。権限・対象・設定・最新状態を確認してください。"
+        except (ValueError, TypeError):
+            message = "操作を完了できませんでした。対象と入力内容を確認してください。"
+
+    users = FacilityUser.objects.all().order_by("name_kana", "full_name", "pk")
+    users = [user for user in users if derive_facility_user_status(user, target_date) == "利用中"]
+    if selected_user_id is not None:
+        users = [user for user in users if user.pk == selected_user_id]
+    visible = visible_insights(request, target_date) if permissions["view"] else []
+    records_by_user = {}
+    for record in visible:
+        records_by_user.setdefault(record.facility_user_id, []).append(record)
+    rows = []
+    for user in users:
+        records = records_by_user.get(user.pk, [])
+        row_records = []
+        for record in records:
+            category = record.record_category
+            row_records.append({
+                "item": record,
+                "edit_token": issue_insight_record_token(actor_id=request.user.pk, record=record, operation="edit")
+                    if category in permissions["edit"] else None,
+                "confirm_token": issue_insight_record_token(actor_id=request.user.pk, record=record, operation="confirm")
+                    if category in permissions["confirm"] else None,
+                "publish_token": issue_insight_record_token(actor_id=request.user.pk, record=record, operation="publish")
+                    if category in permissions["publish"] else None,
+                "delete_token": issue_insight_record_token(actor_id=request.user.pk, record=record, operation="delete")
+                    if category in permissions["delete"] else None,
+            })
+        rows.append({
+            "facility_user": user,
+            "records": row_records,
+            "summary": ("未確認あり" if any(r.confirmation_status == OtherRecord.ConfirmationStatus.UNCONFIRMED
+                                           for r in records)
+                        else "確認済み" if records else "－") if permissions["view"] else None,
+            "requires_review": any(r.confirmation_status == OtherRecord.ConfirmationStatus.UNCONFIRMED
+                                    for r in records) if permissions["view"] else None,
+            "create_token": issue_insight_create_token(
+                actor_id=request.user.pk, facility_user_id=user.pk, categories=permissions["create"]
+            ) if permissions["create"] and target_date == timezone.localdate() else None,
+            "create_form": (form if isinstance(form, InsightCreateForm) and selected_user_id == user.pk
+                            else InsightCreateForm(target_date=target_date, categories=permissions["create"],
+                                initial={"record_category": request.GET.get("category", ""),
+                                         "meal_menu": request.GET.get("meal_menu_id", "")})),
+        })
+    create_form = form if isinstance(form, InsightCreateForm) else InsightCreateForm(
+        target_date=target_date, categories=permissions["create"],
+        initial={"record_category": request.GET.get("category", ""),
+                 "meal_menu": request.GET.get("meal_menu_id", "")},
+    )
+    return render(request, "core/insight_record_list.html", {
+        "target_date": target_date, "today": timezone.localdate(), "rows": rows,
+        "permissions": permissions, "view_categories": permissions["view"],
+        "create_categories": permissions["create"], "create_form": create_form,
+        "menu_choices": list(MealMenu.objects.filter(target_date=target_date).order_by("meal_type", "pk")),
+        "insight_publish_choices": OtherRecord.PublishStatus.choices,
+        "selected_user_id": selected_user_id, "message": message,
     })

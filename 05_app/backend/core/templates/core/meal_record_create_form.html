@@ -1,0 +1,15 @@
+<form method="post">
+  {% csrf_token %}
+  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+  <input type="hidden" name="meal_action" value="create">
+  <input type="hidden" name="operation_token" value="{{ row.create_token }}">
+  <label>主食摂取量<select name="main_portion" required><option value="">選択</option>{% for value,label in input_form.fields.main_portion.choices %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
+  {% if row.menu.meal_type == "おやつ" %}
+    <input type="hidden" name="side_portion" value="提供なし">
+    <p>おやつは副食を「提供なし」として保存します。</p>
+  {% else %}
+    <label>副食摂取量<select name="side_portion" required><option value="">選択</option>{% for value,label in input_form.fields.side_portion.choices %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select></label>
+  {% endif %}
+  <label>特記事項<textarea name="special_note" rows="2"></textarea></label>
+  <button type="submit">記録する</button>
+</form>

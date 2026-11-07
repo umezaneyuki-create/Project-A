@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>気づき記録 | Project A</title>
+</head>
+<body>
+  <main>
+    <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
+    <h1>気づき記録</h1>
+    <form method="get">
+      <label>対象日 <input type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required></label>
+      {% if selected_user_id %}<input type="hidden" name="facility_user_id" value="{{ selected_user_id }}">{% endif %}
+      <button type="submit">表示</button>
+    </form>
+    <p>{{ target_date|date:"Y年n月j日" }}</p>
+    {% if message %}<p role="status">{{ message }}</p>{% endif %}
+    {% if not rows %}<p>対象日の利用者はいません。</p>{% endif %}
+    {% for row in rows %}
+      <section>
+        <h2>{{ row.facility_user.full_name }}</h2>
+        {% if view_categories %}
+          <p>要確認：{% if row.requires_review %}未確認あり{% else %}－{% endif %} ／ 確認状態：{{ row.summary }}</p>
+          {% if row.records %}
+            <ul>
+            {% for record in row.records %}
+              <li>
+                <article>
+                  <h3>{{ record.item.record_category }} · {{ record.item.created_at|date:"H:i" }}</h3>
+                  {% if record.item.meal_menu %}<p>食事メニュー：{{ record.item.meal_menu.get_meal_type_display }}・{{ record.item.meal_menu.menu_content }}</p>{% endif %}
+                  <p>記録職員：{{ record.item.recorder.full_name }}</p>
+                  <p>{{ record.item.content|linebreaksbr }}</p>
+                  <p>公開状態：{{ record.item.publish_status }} ／ 確認状態：{{ record.item.confirmation_status }}</p>
+                  {% if record.edit_token %}
+                    <details><summary>内容訂正</summary>
+                      <form method="post">{% csrf_token %}
+                        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
+                        <input type="hidden" name="insight_action" value="edit"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.edit_token }}">
+                        <label>気づき内容 <textarea name="content" required>{{ record.item.content }}</textarea></label><button type="submit">訂正を保存</button>
+                      </form>
+                    </details>
+                  {% endif %}
+                  {% if record.confirm_token and record.item.confirmation_status == "未確認" %}
+                    <form method="post">{% csrf_token %}
+                      <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
+                      <input type="hidden" name="insight_action" value="confirm"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.confirm_token }}">
+                      <button type="submit">この記録を確認済みにする</button>
+                    </form>
+                  {% endif %}
+                  {% if record.publish_token %}
+                    <form method="post">{% csrf_token %}
+                      <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
+                      <input type="hidden" name="insight_action" value="publish"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.publish_token }}">
+                      <label>公開状態 <select name="publish_status">{% for value,label in insight_publish_choices %}<option value="{{ value }}"{% if record.item.publish_status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+                      <button type="submit">公開状態を保存</button>
+                    </form>
+                  {% endif %}
+                  {% if record.delete_token %}
+                    <details><summary>誤登録を削除</summary>
+                      <form method="post">{% csrf_token %}
+                        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
+                        <input type="hidden" name="insight_action" value="delete"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.delete_token }}">
+                        <label>誤登録理由 <textarea name="reason" required></textarea></label><label><input type="checkbox" name="confirm_delete" value="yes" required> この1件の誤登録を削除する</label><button type="submit">削除</button>
+                      </form>
+                    </details>
+                  {% endif %}
+                </article>
+              </li>
+            {% endfor %}
+            </ul>
+          {% else %}<p>－</p>{% endif %}
+        {% else %}<p>過去の記録を参照する権限はありません。</p>{% endif %}
+        {% if row.create_token %}
+          <details><summary>気づき入力</summary>
+            <form method="post">{% csrf_token %}
+              <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
+              <input type="hidden" name="insight_action" value="create"><input type="hidden" name="operation_token" value="{{ row.create_token }}">
+              <p><label>記録分類 {{ row.create_form.record_category }}</label></p>
+              <p><label>食事メニュー {{ row.create_form.meal_menu }}</label></p>
+              <p><label>気づき内容 {{ row.create_form.content }}</label></p>
+              <p>公開初期値は施設設定を使用し、この画面から変更できません。確認は登録後に1件ずつ行います。</p>
+              <button type="submit">記録する</button>
+            </form>
+          </details>
+        {% endif %}
+      </section>
+    {% endfor %}
+  </main>
+</body>
+</html>

@@ -13,7 +13,7 @@
     {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
     {% if setting_message %}<p role="status">{{ setting_message }}</p>{% endif %}
     <nav aria-label="日中業務">
-      <span>健康</span> · <span>水分＋</span> · <span>気づき</span> · <span>写真</span>
+      <span>健康</span> · <span>水分＋</span> · {% if can_access_insights %}<a href="{% url 'insight-record-list' %}">気づき</a>{% else %}<span>気づき</span>{% endif %} · <span>写真</span>
     </nav>
     {% if rows %}
       <ul>

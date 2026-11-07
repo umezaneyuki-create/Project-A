@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>食事メニュー管理 | Project A</title>
+</head>
+<body>
+  <main>
+    <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
+    <h1>食事メニュー管理</h1>
+    <form method="get">
+      <label for="menu-date">対象日</label>
+      <input id="menu-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
+      <button type="submit">この日のメニューを見る</button>
+    </form>
+    <p>{{ target_date|date:"Y年n月j日" }}</p>
+    {% if message %}<p role="status">{{ message }}</p>{% endif %}
+
+    {% if can_create_meal_menus %}
+      <h2>施設作成メニューを登録</h2>
+      <p>登録対象日は上の日付選択で決まります。登録フォームでは変更できません。</p>
+      <form method="post">
+        {% csrf_token %}
+        <input type="hidden" name="menu_token" value="{{ create_token }}">
+        {{ form.as_p }}
+        <button type="submit">食事メニューを登録</button>
+      </form>
+    {% endif %}
+
+    {% if can_view_meal_menus %}
+      <h2>登録済みメニュー</h2>
+      {% if menus %}
+        <table>
+          <thead><tr><th>食事区分</th><th>料理名・内容</th><th>備考</th><th>登録元</th><th>操作</th></tr></thead>
+          <tbody>
+          {% for row in menus %}
+            <tr{% if row.item.pk == existing_menu_id %} id="existing-menu"{% endif %}>
+              <td>{{ row.item.get_meal_type_display }}</td>
+              <td>{{ row.item.menu_content }}</td>
+              <td>{{ row.item.notes|default:"－" }}</td>
+              <td>{% if row.item.source_document %}{{ row.item.source_document.provider_name|default:row.item.source_document.document_name }}{% else %}施設作成{% endif %}</td>
+              <td>
+                {% if can_edit_meal_menus %}<a href="{% url 'meal-menu-edit' row.item.pk %}">編集</a>{% endif %}
+                {% if can_delete_meal_menus %}
+                  <form method="post" action="{% url 'meal-menu-delete' row.item.pk %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="menu_token" value="{{ row.delete_token }}">
+                    <label><input type="checkbox" name="confirm_delete" value="yes" required> このメニューを削除することを確認</label>
+                    <button type="submit">削除</button>
+                  </form>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      {% else %}
+        <p>この日の食事メニューは登録されていません。</p>
+      {% endif %}
+    {% endif %}
+  </main>
+</body>
+</html>

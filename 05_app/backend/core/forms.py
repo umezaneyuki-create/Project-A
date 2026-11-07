@@ -3,7 +3,7 @@
 from django import forms
 from django.core.validators import RegexValidator
 
-from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, PermissionRole, WeeklyPlanVersion
+from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, WeeklyPlanVersion
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
 
 
@@ -381,3 +381,82 @@ class WeeklyPlanReviewForm(forms.Form):
 class FacilityUserStartDateForm(forms.Form):
     start_date = forms.DateField(label="利用開始日", widget=forms.DateInput(attrs={"type": "date"}))
     confirm_start = forms.BooleanField(label="同日付の基本利用曜日設定があることを確認しました", required=True)
+
+
+class MealMenuCreateForm(forms.Form):
+    meal_type = forms.ChoiceField(label="食事区分", choices=MealMenu.MealType.choices)
+    menu_content = forms.CharField(label="料理名・内容", strip=True, widget=forms.Textarea(attrs={"rows": 4}))
+    notes = forms.CharField(label="備考", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+
+class MealMenuEditForm(forms.Form):
+    menu_content = forms.CharField(label="料理名・内容", strip=True, widget=forms.Textarea(attrs={"rows": 4}))
+    notes = forms.CharField(label="備考", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+
+class MealMenuDeleteForm(forms.Form):
+    confirm_delete = forms.BooleanField(label="対象の食事メニューを削除することを確認しました", required=True)
+
+
+class MealRecordInputForm(forms.Form):
+    main_portion = forms.ChoiceField(label="主食摂取量", choices=MealRecord.Portion.choices)
+    side_portion = forms.ChoiceField(label="副食摂取量", choices=MealRecord.Portion.choices)
+    special_note = forms.CharField(label="特記事項", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+
+class MealRecordEditForm(MealRecordInputForm):
+    confirmation_comment = forms.CharField(label="確認コメント", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+
+class MealRecordConfirmForm(forms.Form):
+    confirmation_comment = forms.CharField(label="確認コメント", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+
+class MealRecordPublicationForm(forms.Form):
+    note_publish_status = forms.ChoiceField(label="特記事項公開状態", choices=MealRecord.PublishStatus.choices)
+    comment_publish_status = forms.ChoiceField(label="確認コメント公開状態", choices=MealRecord.PublishStatus.choices)
+
+
+class MealRecordDeleteForm(forms.Form):
+    reason = forms.CharField(label="誤登録理由", strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+    confirm_delete = forms.BooleanField(label="この誤登録1件を削除することを確認しました", required=True)
+
+
+class InsightCreateForm(forms.Form):
+    record_category = forms.ChoiceField(label="記録分類", choices=OtherRecord.RecordCategory.choices)
+    meal_menu = forms.ModelChoiceField(label="食事メニュー", queryset=MealMenu.objects.none(), required=False)
+    content = forms.CharField(label="気づき内容", strip=True, widget=forms.Textarea(attrs={"rows": 3}))
+
+    def __init__(self, *args, target_date=None, categories=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        categories = set(categories or OtherRecord.RecordCategory.values)
+        self.fields["record_category"].choices = [
+            (value, label) for value, label in OtherRecord.RecordCategory.choices if value in categories
+        ]
+        menus = MealMenu.objects.none()
+        if target_date is not None:
+            menus = MealMenu.objects.filter(target_date=target_date).order_by("meal_type", "pk")
+        self.fields["meal_menu"].queryset = menus
+
+    def clean(self):
+        cleaned = super().clean()
+        category = cleaned.get("record_category")
+        menu = cleaned.get("meal_menu")
+        if category == OtherRecord.RecordCategory.MEAL and menu is None:
+            self.add_error("meal_menu", "食事分類では対象日の食事メニューを選択してください。")
+        elif category in (OtherRecord.RecordCategory.HEALTH, OtherRecord.RecordCategory.OTHER) and menu is not None:
+            self.add_error("meal_menu", "健康・その他分類では食事メニューを選択できません。")
+        return cleaned
+
+
+class InsightContentForm(forms.Form):
+    content = forms.CharField(label="気づき内容", strip=True, widget=forms.Textarea(attrs={"rows": 3}))
+
+
+class InsightPublicationForm(forms.Form):
+    publish_status = forms.ChoiceField(label="公開状態", choices=OtherRecord.PublishStatus.choices)
+
+
+class InsightDeleteForm(forms.Form):
+    reason = forms.CharField(label="誤登録理由", strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+    confirm_delete = forms.BooleanField(label="この1件の誤登録を削除することを確認しました", required=True)

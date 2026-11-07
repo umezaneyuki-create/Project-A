@@ -822,3 +822,225 @@ class HealthMeasurementRecord(TimestampedModel):
             models.CheckConstraint(condition=Q(oxygen_saturation__isnull=True) | Q(oxygen_saturation__lte=100), name="core_measurement_spo2_max"),
         ]
         indexes = [models.Index(fields=("health_record", "measured_at"), name="core_measurement_time_idx")]
+
+
+class MealMenuSource(TimestampedModel):
+    """No.7: source document metadata; original-file registration is deferred."""
+
+    class RegistrationMethod(models.TextChoices):
+        CSV = "CSVデータ取込", "CSVデータ取込"
+        PDF = "PDFアップロード", "PDFアップロード"
+        IMAGE = "画像アップロード", "画像アップロード"
+        SCAN = "スキャン等", "スキャン等"
+
+    target_month = models.CharField(
+        max_length=7,
+        validators=[RegexValidator(r"^\d{4}-(0[1-9]|1[0-2])$", "対象年月はYYYY-MM形式で入力してください。")],
+        verbose_name="対象年月",
+    )
+    document_name = models.TextField(verbose_name="資料名")
+    provider_name = models.TextField(blank=True, verbose_name="提供元名称")
+    original_file_reference = models.TextField(verbose_name="原本ファイル参照")
+    registration_method = models.CharField(
+        max_length=12, choices=RegistrationMethod, verbose_name="原本登録方法"
+    )
+    notes = models.TextField(blank=True, verbose_name="備考")
+
+    class Meta:
+        verbose_name = "献立表資料"
+        verbose_name_plural = "献立表資料"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(registration_method__in=("CSVデータ取込", "PDFアップロード", "画像アップロード", "スキャン等")),
+                name="core_mealmenusource_method_values",
+            ),
+        ]
+
+
+class MealMenu(TimestampedModel):
+    """No.8: one facility menu per target date and meal category."""
+
+    class MealType(models.TextChoices):
+        BREAKFAST = "朝食", "朝食"
+        LUNCH = "昼食", "昼食"
+        DINNER = "夕食", "夕食"
+        SNACK = "おやつ", "おやつ"
+
+    source_document = models.ForeignKey(
+        MealMenuSource,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="meal_menus",
+        verbose_name="献立表資料ID",
+    )
+    target_date = models.DateField(verbose_name="対象日")
+    meal_type = models.CharField(max_length=3, choices=MealType, verbose_name="食事区分")
+    menu_content = models.TextField(verbose_name="料理名・内容")
+    notes = models.TextField(blank=True, verbose_name="備考")
+
+    class Meta:
+        verbose_name = "食事メニュー"
+        verbose_name_plural = "食事メニュー"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("target_date", "meal_type"), name="core_mealmenu_date_type_uniq"
+            ),
+            models.CheckConstraint(
+                condition=Q(meal_type__in=("朝食", "昼食", "夕食", "おやつ")),
+                name="core_mealmenu_type_values",
+            ),
+        ]
+
+
+class MealRecord(TimestampedModel):
+    """No.19: facility-user intake record for one No.8 meal menu."""
+
+    class Portion(models.TextChoices):
+        FULL = "完食", "完食"
+        NINE_TENTHS = "9割", "9割"
+        EIGHT_TENTHS = "8割", "8割"
+        SEVEN_TENTHS = "7割", "7割"
+        SIX_TENTHS = "6割", "6割"
+        FIVE_TENTHS = "5割", "5割"
+        FOUR_TENTHS = "4割", "4割"
+        THREE_TENTHS = "3割", "3割"
+        TWO_TENTHS = "2割", "2割"
+        ONE_TENTH = "1割", "1割"
+        NONE = "0割", "0割"
+        NOT_SERVED = "提供なし", "提供なし"
+
+    class PublishStatus(models.TextChoices):
+        PUBLISHED = "公開", "公開"
+        PRIVATE = "非公開", "非公開"
+
+    class ConfirmationStatus(models.TextChoices):
+        UNCONFIRMED = "未確認", "未確認"
+        CONFIRMED = "確認済み", "確認済み"
+
+    facility_user = models.ForeignKey(
+        FacilityUser, on_delete=models.PROTECT, related_name="meal_records", verbose_name="施設利用者ID"
+    )
+    meal_menu = models.ForeignKey(
+        MealMenu, on_delete=models.PROTECT, related_name="meal_records", verbose_name="食事メニューID"
+    )
+    recorder = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, related_name="recorded_meals", verbose_name="記録職員ID"
+    )
+    main_portion = models.CharField(max_length=4, choices=Portion, verbose_name="主食摂取量")
+    side_portion = models.CharField(max_length=4, choices=Portion, verbose_name="副食摂取量")
+    special_note = models.TextField(blank=True, verbose_name="特記事項")
+    note_publish_status = models.CharField(max_length=3, choices=PublishStatus, verbose_name="特記事項公開状態")
+    confirmation_status = models.CharField(
+        max_length=4, choices=ConfirmationStatus, default=ConfirmationStatus.UNCONFIRMED, verbose_name="確認状態"
+    )
+    confirmer = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="confirmed_meal_records", verbose_name="確認職員ID"
+    )
+    confirmed_at = models.DateTimeField(null=True, blank=True, verbose_name="確認日時")
+    confirmation_comment = models.TextField(blank=True, verbose_name="確認コメント")
+    comment_publish_status = models.CharField(
+        max_length=3, choices=PublishStatus, default=PublishStatus.PRIVATE, verbose_name="確認コメント公開状態"
+    )
+    recorded_at = models.DateTimeField(default=timezone.now, verbose_name="記録日時")
+
+    class Meta:
+        verbose_name = "食事記録"
+        verbose_name_plural = "食事記録"
+        constraints = [
+            models.UniqueConstraint(fields=("facility_user", "meal_menu"), name="core_mealrecord_user_menu_uniq"),
+            models.CheckConstraint(
+                condition=Q(main_portion__in=("完食", "9割", "8割", "7割", "6割", "5割", "4割", "3割", "2割", "1割", "0割", "提供なし")),
+                name="core_mealrecord_main_portion_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(side_portion__in=("完食", "9割", "8割", "7割", "6割", "5割", "4割", "3割", "2割", "1割", "0割", "提供なし")),
+                name="core_mealrecord_side_portion_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(note_publish_status__in=("公開", "非公開")), name="core_mealrecord_note_publish_values"
+            ),
+            models.CheckConstraint(
+                condition=Q(comment_publish_status__in=("公開", "非公開")), name="core_mealrecord_comment_publish_values"
+            ),
+            models.CheckConstraint(
+                condition=Q(confirmation_status="未確認", confirmer__isnull=True, confirmed_at__isnull=True)
+                | Q(confirmation_status="確認済み", confirmer__isnull=False, confirmed_at__isnull=False),
+                name="core_mealrecord_confirmation_fields",
+            ),
+        ]
+
+    @property
+    def requires_review(self):
+        return bool(self.special_note.strip()) and self.confirmation_status == self.ConfirmationStatus.UNCONFIRMED
+
+
+class OtherRecord(models.Model):
+    """No.23: one independently recorded staff insight."""
+
+    class RecordCategory(models.TextChoices):
+        HEALTH = "健康", "健康"
+        MEAL = "食事", "食事"
+        OTHER = "その他", "その他"
+
+    class PublishStatus(models.TextChoices):
+        PUBLISHED = "公開", "公開"
+        PRIVATE = "非公開", "非公開"
+
+    class ConfirmationStatus(models.TextChoices):
+        UNCONFIRMED = "未確認", "未確認"
+        CONFIRMED = "確認済み", "確認済み"
+
+    record_category = models.CharField(max_length=3, choices=RecordCategory, verbose_name="記録分類")
+    meal_menu = models.ForeignKey(
+        MealMenu, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="insight_records", verbose_name="食事メニューID"
+    )
+    facility_user = models.ForeignKey(
+        FacilityUser, on_delete=models.PROTECT, related_name="insight_records", verbose_name="施設利用者ID"
+    )
+    recorder = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, related_name="recorded_insights", verbose_name="記録職員ID"
+    )
+    content = models.TextField(verbose_name="記録内容")
+    publish_status = models.CharField(max_length=3, choices=PublishStatus, verbose_name="公開状態")
+    confirmation_status = models.CharField(
+        max_length=4, choices=ConfirmationStatus, default=ConfirmationStatus.UNCONFIRMED, verbose_name="確認状態"
+    )
+    confirmer = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="confirmed_insight_records", verbose_name="確認職員ID"
+    )
+    confirmed_at = models.DateTimeField(null=True, blank=True, verbose_name="確認日時")
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="作成日時")
+
+    class Meta:
+        verbose_name = "その他記録"
+        verbose_name_plural = "その他記録"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(record_category__in=("健康", "食事", "その他")),
+                name="core_otherrecord_category_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(record_category="食事", meal_menu__isnull=False)
+                | Q(record_category__in=("健康", "その他"), meal_menu__isnull=True),
+                name="core_otherrecord_meal_menu_matches_category",
+            ),
+            models.CheckConstraint(
+                condition=Q(publish_status__in=("公開", "非公開")), name="core_otherrecord_publish_values"
+            ),
+            models.CheckConstraint(
+                condition=Q(confirmation_status="未確認", confirmer__isnull=True, confirmed_at__isnull=True)
+                | Q(confirmation_status="確認済み", confirmer__isnull=False, confirmed_at__isnull=False),
+                name="core_otherrecord_confirmation_fields",
+            ),
+            models.CheckConstraint(
+                condition=~Exact(Trim("content"), Value("")), name="core_otherrecord_content_nonblank"
+            ),
+        ]
+
+    @property
+    def requires_review(self):
+        return self.confirmation_status == self.ConfirmationStatus.UNCONFIRMED
