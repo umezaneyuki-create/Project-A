@@ -64,7 +64,8 @@ C:\Project A\
 │           │   ├── __init__.py
 │           │   ├── 0001_initial.py
 │           │   ├── 0002_systemlog_functionpermission_operationhistory.py
-│           │   └── 0003_login_attempt_state.py
+│           │   ├── 0003_login_attempt_state.py
+│           │   └── 0004_systemsetting_facilitycalendar_and_more.py
 │           ├── management/
 │           │   ├── __init__.py
 │           │   └── commands/
@@ -80,15 +81,18 @@ C:\Project A\
 │           │   ├── staff_account_management.py
 │           │   ├── staff_authentication.py
 │           │   ├── staff_permissions.py
+│           │   ├── facility_operations.py
 │           │   └── temporary_password_change.py
 │           └── templates/
 │               └── core/
 │                   ├── staff_home.html
 │                   ├── staff_account_detail.html
 │                   ├── staff_account_list.html
+│                   ├── facility_operation_settings.html
 │                   ├── staff_login.html
 │                   ├── staff_role_detail.html
 │                   ├── staff_role_list.html
+│                   ├── water_cup_setting.html
 │                   └── temporary_password_change.html
 │
 ├── 99_chat-archive/                  # 過去チャット・検討記録（複数のMarkdown）
@@ -120,4 +124,4 @@ C:\Project A\
 
 ## 現行実装の範囲
 
-現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・29・30の物理モデル、初回セットアップ、職員向け共通権限判定・認証・セッション、認証情報の発行・失効、およびA-4職員アカウント・ロール管理の画面・処理が`05_app/backend/`にあります。その他の業務画面・業務機能は別工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。
+現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・29・30・31・32・37・38の物理モデル、初回セットアップ、職員向け共通権限判定・認証・セッション、認証情報の発行・失効、A-4職員管理、施設営業初回設定・水分換算設定が`05_app/backend/`にあります。No.37利用者別管理、No.31管理、No.39／40祝日取込、No.32の他設定、その他の業務画面・業務機能は後続工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。

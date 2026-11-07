@@ -3,7 +3,7 @@
 from django import forms
 from django.core.validators import RegexValidator
 
-from core.models import FunctionPermission, PermissionRole
+from core.models import FacilityOperationVersion, FunctionPermission, PermissionRole
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
 
 
@@ -199,3 +199,20 @@ class InPersonDeliveryConfirmationForm(forms.Form):
         label="対象者への実際の対面交付を完了しました",
         required=True,
     )
+
+
+class FacilityOperationInitialForm(forms.Form):
+    effective_date = forms.DateField(label="適用開始日", widget=forms.DateInput(attrs={"type": "date"}))
+    sunday = forms.ChoiceField(label="日曜日", choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    monday = forms.ChoiceField(label="月曜日", choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    tuesday = forms.ChoiceField(label="火曜日", choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    wednesday = forms.ChoiceField(label="水曜日", choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    thursday = forms.ChoiceField(label="木曜日", choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    friday = forms.ChoiceField(label="金曜日", choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    saturday = forms.ChoiceField(label="土曜日", choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    holiday_policy = forms.ChoiceField(label="祝日営業区分", choices=(("", "選択してください"), *FacilityOperationVersion.HolidayPolicy.choices))
+    confirm = forms.BooleanField(label="初回設定内容を確認しました")
+
+
+class WaterCupSettingForm(forms.Form):
+    milliliters = forms.IntegerField(label="水分1杯の標準換算量（mL）", min_value=1, max_value=1000)

@@ -12,6 +12,8 @@ from core.views import (
     staff_role_detail,
     staff_role_list,
     staff_role_new,
+    facility_operation_settings,
+    water_cup_setting,
     temporary_password_change,
 )
 
@@ -26,6 +28,8 @@ urlpatterns = [
     path("staff/roles/", staff_role_list, name="staff-role-list"),
     path("staff/roles/new/", staff_role_new, name="staff-role-new"),
     path("staff/roles/<int:role_id>/", staff_role_detail, name="staff-role-detail"),
+    path("staff/settings/facility-operation/", facility_operation_settings, name="facility-operation-settings"),
+    path("staff/settings/water-cup/", water_cup_setting, name="water-cup-setting"),
     path(
         "staff/change-temporary-password/",
         temporary_password_change,

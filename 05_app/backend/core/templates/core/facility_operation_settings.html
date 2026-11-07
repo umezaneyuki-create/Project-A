@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>施設運営設定 | Project A</title></head>
+<body><main><h1>施設運営設定</h1>
+{% if current %}<section><h2>現在の登録済み設定</h2><p>適用開始日：{{ current.effective_date }}</p>
+<ul><li>日曜日：{{ current.sunday }}</li><li>月曜日：{{ current.monday }}</li><li>火曜日：{{ current.tuesday }}</li><li>水曜日：{{ current.wednesday }}</li><li>木曜日：{{ current.thursday }}</li><li>金曜日：{{ current.friday }}</li><li>土曜日：{{ current.saturday }}</li><li>祝日営業区分：{{ current.holiday_policy }}</li></ul>
+<p>初回登録後の変更操作は後続工程で利用できます。</p></section>
+{% else %}<p>初回設定です。7曜日・祝日営業区分・適用開始日をすべて入力してください。ほかの設定から値は補完されません。</p>
+<form method="post">{% csrf_token %}{{ form.as_p }}<button type="submit">初回登録</button></form>{% endif %}
+<p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p></main></body></html>

@@ -514,3 +514,120 @@ class SystemUser(TimestampedModel, AbstractBaseUser):
     def is_active(self):
         """Expose Django's expected flag from the existing business status only."""
         return self.account_status == self.AccountStatus.ENABLED
+
+
+class WeeklyPlanVersion(models.Model):
+    """No.37: versioned facility-user weekday settings."""
+
+    class DayValue(models.TextChoices):
+        YES = "○", "○"
+        NO = "－", "－"
+
+    class VersionStatus(models.TextChoices):
+        REGISTERED = "登録済み", "登録済み"
+        RETRACTED = "取下げ済み", "取下げ済み"
+
+    facility_user = models.ForeignKey(FacilityUser, on_delete=models.PROTECT, related_name="weekly_plan_versions", verbose_name="施設利用者")
+    effective_date = models.DateField(verbose_name="適用開始日")
+    attendance_sun = models.CharField(max_length=1, choices=DayValue, verbose_name="基本通所_日")
+    attendance_mon = models.CharField(max_length=1, choices=DayValue, verbose_name="基本通所_月")
+    attendance_tue = models.CharField(max_length=1, choices=DayValue, verbose_name="基本通所_火")
+    attendance_wed = models.CharField(max_length=1, choices=DayValue, verbose_name="基本通所_水")
+    attendance_thu = models.CharField(max_length=1, choices=DayValue, verbose_name="基本通所_木")
+    attendance_fri = models.CharField(max_length=1, choices=DayValue, verbose_name="基本通所_金")
+    attendance_sat = models.CharField(max_length=1, choices=DayValue, verbose_name="基本通所_土")
+    bathing_sun = models.CharField(max_length=1, choices=DayValue, verbose_name="基本入浴_日")
+    bathing_mon = models.CharField(max_length=1, choices=DayValue, verbose_name="基本入浴_月")
+    bathing_tue = models.CharField(max_length=1, choices=DayValue, verbose_name="基本入浴_火")
+    bathing_wed = models.CharField(max_length=1, choices=DayValue, verbose_name="基本入浴_水")
+    bathing_thu = models.CharField(max_length=1, choices=DayValue, verbose_name="基本入浴_木")
+    bathing_fri = models.CharField(max_length=1, choices=DayValue, verbose_name="基本入浴_金")
+    bathing_sat = models.CharField(max_length=1, choices=DayValue, verbose_name="基本入浴_土")
+    version_status = models.CharField(max_length=6, choices=VersionStatus, default=VersionStatus.REGISTERED, verbose_name="版状態")
+
+    class Meta:
+        verbose_name = "基本利用曜日設定版"
+        verbose_name_plural = "基本利用曜日設定版"
+        constraints = [
+            models.CheckConstraint(condition=Q(version_status__in=("登録済み", "取下げ済み")), name="core_weekly_version_status"),
+            *[models.CheckConstraint(condition=Q(**{f"{field}__in": ("○", "－")}), name=f"core_weekly_{field}_values") for field in (
+                "attendance_sun", "attendance_mon", "attendance_tue", "attendance_wed", "attendance_thu", "attendance_fri", "attendance_sat",
+                "bathing_sun", "bathing_mon", "bathing_tue", "bathing_wed", "bathing_thu", "bathing_fri", "bathing_sat",
+            )],
+            models.UniqueConstraint(fields=("facility_user", "effective_date"), condition=Q(version_status="登録済み"), name="core_weekly_registered_date_uniq"),
+        ]
+
+
+class FacilityOperationVersion(models.Model):
+    """No.38: versioned facility operating-week settings."""
+
+    class DayValue(models.TextChoices):
+        OPEN = "営業", "営業"
+        CLOSED = "休業", "休業"
+
+    class HolidayPolicy(models.TextChoices):
+        GENERALLY_OPEN = "原則営業", "原則営業"
+        GENERALLY_CLOSED = "原則休業", "原則休業"
+
+    class VersionStatus(models.TextChoices):
+        REGISTERED = "登録済み", "登録済み"
+        RETRACTED = "取下げ済み", "取下げ済み"
+
+    effective_date = models.DateField(verbose_name="適用開始日")
+    sunday = models.CharField(max_length=2, choices=DayValue, verbose_name="基本営業_日")
+    monday = models.CharField(max_length=2, choices=DayValue, verbose_name="基本営業_月")
+    tuesday = models.CharField(max_length=2, choices=DayValue, verbose_name="基本営業_火")
+    wednesday = models.CharField(max_length=2, choices=DayValue, verbose_name="基本営業_水")
+    thursday = models.CharField(max_length=2, choices=DayValue, verbose_name="基本営業_木")
+    friday = models.CharField(max_length=2, choices=DayValue, verbose_name="基本営業_金")
+    saturday = models.CharField(max_length=2, choices=DayValue, verbose_name="基本営業_土")
+    holiday_policy = models.CharField(max_length=4, choices=HolidayPolicy, verbose_name="祝日営業区分")
+    version_status = models.CharField(max_length=6, choices=VersionStatus, default=VersionStatus.REGISTERED, verbose_name="版状態")
+
+    class Meta:
+        verbose_name = "施設営業設定版"
+        verbose_name_plural = "施設営業設定版"
+        constraints = [
+            models.CheckConstraint(condition=Q(version_status__in=("登録済み", "取下げ済み")), name="core_operation_version_status"),
+            *[models.CheckConstraint(condition=Q(**{f"{field}__in": ("営業", "休業")}), name=f"core_operation_{field}_values") for field in (
+                "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+            )],
+            models.CheckConstraint(condition=Q(holiday_policy__in=("原則営業", "原則休業")), name="core_operation_holiday_policy"),
+            models.UniqueConstraint(fields=("effective_date",), condition=Q(version_status="登録済み"), name="core_operation_registered_date_uniq"),
+        ]
+
+
+class FacilityCalendar(models.Model):
+    """No.31: one calendar exception per date."""
+
+    class DayType(models.TextChoices):
+        CLOSED = "休業日", "休業日"
+        EXTRA_OPEN = "臨時営業日", "臨時営業日"
+
+    target_date = models.DateField(unique=True, verbose_name="対象日")
+    day_type = models.CharField(max_length=5, choices=DayType, verbose_name="日区分")
+    name_reason = models.TextField(blank=True, verbose_name="名称・理由")
+    remarks = models.TextField(blank=True, verbose_name="備考")
+
+    class Meta:
+        verbose_name = "施設カレンダー"
+        verbose_name_plural = "施設カレンダー"
+        constraints = [models.CheckConstraint(condition=Q(day_type__in=("休業日", "臨時営業日")), name="core_calendar_day_type")]
+
+
+class SystemSetting(models.Model):
+    """No.32: generic key/value setting; values are not seeded."""
+
+    setting_code = models.CharField(max_length=100, unique=True, verbose_name="設定コード")
+    setting_name = models.TextField(verbose_name="設定名")
+    setting_category = models.TextField(verbose_name="設定カテゴリ")
+    setting_value = models.TextField(verbose_name="設定値")
+    value_type = models.TextField(verbose_name="設定値種別")
+    unit = models.TextField(blank=True, verbose_name="単位")
+    display_order = models.IntegerField(null=True, blank=True, verbose_name="表示順")
+    description = models.TextField(blank=True, verbose_name="説明")
+    is_active = models.BooleanField(default=True, verbose_name="有効状態")
+
+    class Meta:
+        verbose_name = "システム設定"
+        verbose_name_plural = "システム設定"

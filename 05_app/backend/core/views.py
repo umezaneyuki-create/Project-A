@@ -7,6 +7,7 @@ from django.views.decorators.http import require_http_methods, require_POST
 
 from core.forms import (
     CredentialManagementForm,
+    FacilityOperationInitialForm,
     InPersonDeliveryConfirmationForm,
     ReasonForm,
     RolePermissionForm,
@@ -18,9 +19,10 @@ from core.forms import (
     StaffRoleForm,
     StaffRoleListForm,
     TemporaryPasswordChangeForm,
+    WaterCupSettingForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import FunctionPermission, OperationHistory, PermissionRole, SystemUser
+from core.models import FacilityOperationVersion, FunctionPermission, OperationHistory, PermissionRole, SystemSetting, SystemUser
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
     DuplicateStaffCandidates,
@@ -48,6 +50,12 @@ from core.services.credential_issuance import (
 )
 from core.services.staff_permissions import has_staff_permission
 from core.services.session_authentication import logout_staff
+from core.services.facility_operations import (
+    FacilityOperationError,
+    WATER_CUP_ML_CODE,
+    register_initial_operation_version,
+    save_water_cup_ml,
+)
 from core.services.temporary_password_change import (
     PasswordChangeOutcome,
     change_temporary_password,
@@ -73,6 +81,8 @@ def _staff_home_links(request):
         "can_create_staff": _can(request, "STAFF_ACCOUNT", "create"),
         "can_view_roles": _can(request, "ROLE_MANAGE", "view"),
         "can_create_roles": _can(request, "ROLE_MANAGE", "create"),
+        "can_manage_operation_settings": _can(request, "FACILITY_OPERATION_SETTING", "manage"),
+        "can_manage_bath_settings": _can(request, "BATH_RECORD_SETTING", "manage"),
     }
 
 
@@ -116,6 +126,59 @@ def staff_home(request):
 def staff_logout(request):
     logout_staff(request)
     return redirect("staff-login")
+
+
+@require_http_methods(["GET", "POST"])
+def facility_operation_settings(request):
+    if request.method == "GET":
+        _require_screen_permission(request, "FACILITY_OPERATION_SETTING", "view")
+        current = FacilityOperationVersion.objects.filter(
+            version_status=FacilityOperationVersion.VersionStatus.REGISTERED
+        ).order_by("-effective_date", "-pk").first()
+        return render(request, "core/facility_operation_settings.html", {
+            "current": current,
+            "form": FacilityOperationInitialForm() if current is None else None,
+        })
+    form = FacilityOperationInitialForm(request.POST)
+    if form.is_valid():
+        try:
+            register_initial_operation_version(request, {
+                key: form.cleaned_data[key]
+                for key in ("effective_date", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "holiday_policy")
+            })
+            return redirect("facility-operation-settings")
+        except FacilityOperationError as exc:
+            form.add_error(None, str(exc))
+    else:
+        # Permission is checked for every attempted operation, including invalid submissions.
+        if not _can(request, "FACILITY_OPERATION_SETTING", "manage"):
+            raise PermissionDenied("この操作を実行する権限がありません。")
+    current = FacilityOperationVersion.objects.filter(
+        version_status=FacilityOperationVersion.VersionStatus.REGISTERED
+    ).order_by("-effective_date", "-pk").first()
+    return render(request, "core/facility_operation_settings.html", {
+        "current": current,
+        "form": form if current is None else None,
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def water_cup_setting(request):
+    setting = SystemSetting.objects.filter(setting_code=WATER_CUP_ML_CODE, is_active=True).first()
+    if request.method == "GET":
+        _require_screen_permission(request, "BATH_RECORD_SETTING", "view")
+        form = WaterCupSettingForm(initial={"milliliters": setting.setting_value} if setting else None)
+        return render(request, "core/water_cup_setting.html", {"form": form, "setting": setting})
+    form = WaterCupSettingForm(request.POST)
+    if form.is_valid():
+        try:
+            save_water_cup_ml(request, form.cleaned_data["milliliters"])
+            return redirect("water-cup-setting")
+        except FacilityOperationError as exc:
+            form.add_error(None, str(exc))
+    elif not _can(request, "BATH_RECORD_SETTING", "manage"):
+        raise PermissionDenied("この操作を実行する権限がありません。")
+    return render(request, "core/water_cup_setting.html", {"form": form, "setting": setting})
 
 
 @require_http_methods(["GET", "POST"])

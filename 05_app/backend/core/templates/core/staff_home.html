@@ -19,6 +19,8 @@
     <nav aria-label="職員管理">
       {% if can_view_staff %}<p><a href="{% url 'staff-account-list' %}">職員アカウント管理</a></p>{% elif can_create_staff %}<p><a href="{% url 'staff-account-new' %}">職員アカウント登録</a></p>{% endif %}
       {% if can_view_roles %}<p><a href="{% url 'staff-role-list' %}">権限ロール管理</a></p>{% elif can_create_roles %}<p><a href="{% url 'staff-role-new' %}">職員系ロール登録</a></p>{% endif %}
+      {% if can_manage_operation_settings %}<p><a href="{% url 'facility-operation-settings' %}">施設運営設定</a></p>{% endif %}
+      {% if can_manage_bath_settings %}<p><a href="{% url 'water-cup-setting' %}">入浴・記録設定（水分換算量）</a></p>{% endif %}
     </nav>
     <form method="post" action="{% url 'staff-logout' %}">
       {% csrf_token %}

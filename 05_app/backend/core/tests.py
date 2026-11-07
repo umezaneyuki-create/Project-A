@@ -28,6 +28,10 @@ from .models import (
     OperationHistory,
     PermissionRole,
     SystemLog,
+    FacilityCalendar,
+    FacilityOperationVersion,
+    SystemSetting,
+    WeeklyPlanVersion,
 )
 
 
@@ -68,6 +72,207 @@ class ModelStructureTests(SimpleTestCase):
         self.assertFalse(field.has_default())
 
 
+class FacilitySettingsTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.role = PermissionRole.objects.create(
+            role_name="設定管理テスト",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.user = SystemUser.objects.create_user(
+            login_identifier="PA-SETTINGS0001",
+            password="Facility-Settings-Test-Password-1",
+            permission_role=cls.role,
+            full_name="設定管理テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        for code in ("BASIC_WEEKLY_PLAN", "FACILITY_OPERATION_SETTING", "BATH_RECORD_SETTING"):
+            FunctionPermission.objects.create(
+                permission_role=cls.role,
+                business_function=code,
+                view_permission=FunctionPermission.PermissionValue.ALLOW,
+                create_permission=FunctionPermission.PermissionValue.ALLOW,
+                edit_permission=FunctionPermission.PermissionValue.DENY,
+                delete_permission=FunctionPermission.PermissionValue.DENY,
+                confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                manage_permission=FunctionPermission.PermissionValue.ALLOW,
+            )
+        cls.facility_user = FacilityUser.objects.create(
+            full_name="設定対象利用者",
+            name_kana="セッテイタイショウリヨウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=date(2026, 11, 1),
+        )
+
+    def setUp(self):
+        from types import SimpleNamespace
+        self.request = SimpleNamespace(user=self.user)
+
+    def _weekly_values(self, effective_date=date(2026, 11, 1)):
+        from core.services.facility_operations import WEEKLY_FIELDS
+        return {"effective_date": effective_date, **{name: WeeklyPlanVersion.DayValue.YES for name in WEEKLY_FIELDS}}
+
+    def _operation_values(self, effective_date=None):
+        from core.services.facility_operations import OPERATION_FIELDS
+        return {
+            "effective_date": effective_date or django_timezone.localdate(),
+            **{name: FacilityOperationVersion.DayValue.OPEN for name in OPERATION_FIELDS},
+            "holiday_policy": FacilityOperationVersion.HolidayPolicy.GENERALLY_CLOSED,
+        }
+
+    def test_no37_requires_all_fourteen_explicit_values_and_prevents_duplicate_registered_version(self):
+        from core.services.facility_operations import FacilityOperationError, register_weekly_plan
+        values = self._weekly_values()
+        with self.assertRaises(FacilityOperationError):
+            register_weekly_plan(self.request, self.facility_user, {k: v for k, v in values.items() if k != "bathing_sat"})
+        first = register_weekly_plan(self.request, self.facility_user, values)
+        self.assertEqual(first.bathing_sat, "○")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.37").count(), 1)
+        with self.assertRaises(FacilityOperationError):
+            register_weekly_plan(self.request, self.facility_user, values)
+        first.version_status = WeeklyPlanVersion.VersionStatus.RETRACTED
+        first.save(update_fields=("version_status",))
+        second = register_weekly_plan(self.request, self.facility_user, values)
+        self.assertNotEqual(first.pk, second.pk)
+
+    def test_no38_initial_registration_is_explicit_and_cannot_be_repeated(self):
+        from core.services.facility_operations import FacilityOperationError, register_initial_operation_version
+        values = self._operation_values()
+        version = register_initial_operation_version(self.request, values)
+        self.assertEqual(version.holiday_policy, "原則休業")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.38").count(), 1)
+        with self.assertRaises(FacilityOperationError):
+            register_initial_operation_version(self.request, values)
+
+    def test_no31_exception_overrides_weekday_and_holiday_data_is_marked_unconfirmed(self):
+        from core.services.facility_operations import evaluate_facility_day, register_initial_operation_version, register_weekly_plan
+        today = django_timezone.localdate()
+        register_weekly_plan(self.request, self.facility_user, self._weekly_values())
+        register_initial_operation_version(self.request, self._operation_values(today))
+        target = today + timedelta(days=1)
+        result = evaluate_facility_day(self.facility_user, target)
+        self.assertTrue(result.in_service)
+        self.assertTrue(result.operating)
+        self.assertTrue(result.holiday_unconfirmed)
+        FacilityCalendar.objects.create(target_date=target, day_type=FacilityCalendar.DayType.CLOSED)
+        result = evaluate_facility_day(self.facility_user, target)
+        self.assertFalse(result.operating)
+        self.assertEqual(result.reason, "施設カレンダー例外")
+
+    def test_confirmed_holiday_uses_policy_without_opening_a_closed_weekday(self):
+        from core.services.facility_operations import evaluate_facility_day, register_initial_operation_version, register_weekly_plan
+        today = django_timezone.localdate()
+        target = today + timedelta(days=(7 - today.weekday()) % 7)
+        self.facility_user.start_date = today
+        self.facility_user.save(update_fields=("start_date",))
+        register_weekly_plan(self.request, self.facility_user, self._weekly_values(today))
+        values = self._operation_values(today)
+        weekday = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[target.weekday()]
+        register_initial_operation_version(self.request, values)
+        self.assertFalse(evaluate_facility_day(self.facility_user, target, confirmed_holidays=(target,), holiday_data_confirmed=True).operating)
+        FacilityOperationVersion.objects.update(holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_OPEN)
+        self.assertTrue(evaluate_facility_day(self.facility_user, target, confirmed_holidays=(target,), holiday_data_confirmed=True).operating)
+        FacilityOperationVersion.objects.update(**{weekday: FacilityOperationVersion.DayValue.CLOSED})
+        self.assertFalse(evaluate_facility_day(self.facility_user, target, confirmed_holidays=(target,), holiday_data_confirmed=True).operating)
+
+    def test_no31_unique_date_and_extra_open_exception(self):
+        from core.services.facility_operations import evaluate_facility_day, register_initial_operation_version, register_weekly_plan
+        today = django_timezone.localdate()
+        target = today + timedelta(days=1)
+        self.facility_user.start_date = today
+        self.facility_user.save(update_fields=("start_date",))
+        register_weekly_plan(self.request, self.facility_user, self._weekly_values(today))
+        values = self._operation_values(today)
+        weekday = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[target.weekday()]
+        values[weekday] = FacilityOperationVersion.DayValue.CLOSED
+        register_initial_operation_version(self.request, values)
+        FacilityCalendar.objects.create(target_date=target, day_type=FacilityCalendar.DayType.EXTRA_OPEN)
+        self.assertTrue(evaluate_facility_day(self.facility_user, target).operating)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                FacilityCalendar.objects.create(target_date=target, day_type=FacilityCalendar.DayType.CLOSED)
+
+    def test_no4_service_period_and_weekly_version_selection_are_date_based(self):
+        from core.services.facility_operations import evaluate_facility_day, register_initial_operation_version, register_weekly_plan
+        today = django_timezone.localdate()
+        self.facility_user.start_date = today
+        self.facility_user.save(update_fields=("start_date",))
+        register_initial_operation_version(self.request, self._operation_values(today))
+        monday = today + timedelta(days=(7 - today.weekday()) % 7)
+        old = self._weekly_values(today)
+        old[f"attendance_{('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')[monday.weekday()]}"] = WeeklyPlanVersion.DayValue.NO
+        register_weekly_plan(self.request, self.facility_user, old)
+        new = self._weekly_values(monday + timedelta(days=1))
+        register_weekly_plan(self.request, self.facility_user, new)
+        register_weekly_plan(self.request, self.facility_user, self._weekly_values(today + timedelta(days=8)))
+        self.facility_user.suspension_start_date = today + timedelta(days=5)
+        self.facility_user.resumption_date = today + timedelta(days=8)
+        self.facility_user.end_date = today + timedelta(days=10)
+        self.facility_user.save(update_fields=("suspension_start_date", "resumption_date", "end_date"))
+        self.assertFalse(evaluate_facility_day(self.facility_user, today - timedelta(days=1)).in_service)
+        self.assertFalse(evaluate_facility_day(self.facility_user, monday).attendance)
+        self.assertFalse(evaluate_facility_day(self.facility_user, today + timedelta(days=6)).in_service)
+        self.assertTrue(evaluate_facility_day(self.facility_user, today + timedelta(days=8)).in_service)
+        self.assertFalse(evaluate_facility_day(self.facility_user, today + timedelta(days=11)).in_service)
+
+    def test_no4_start_and_resumption_dates_require_same_day_no37_version(self):
+        from core.services.facility_operations import evaluate_facility_day, register_initial_operation_version, register_weekly_plan
+        today = django_timezone.localdate()
+        self.facility_user.start_date = today
+        self.facility_user.save(update_fields=("start_date",))
+        register_initial_operation_version(self.request, self._operation_values(today))
+        register_weekly_plan(self.request, self.facility_user, self._weekly_values(today - timedelta(days=1)))
+        self.assertFalse(evaluate_facility_day(self.facility_user, today).in_service)
+        register_weekly_plan(self.request, self.facility_user, self._weekly_values(today))
+        self.assertTrue(evaluate_facility_day(self.facility_user, today).in_service)
+
+    def test_water_setting_range_same_value_and_audit_are_atomic(self):
+        from core.services.facility_operations import FacilityOperationError, save_water_cup_ml
+        setting, changed = save_water_cup_ml(self.request, "150")
+        self.assertTrue(changed)
+        self.assertEqual(setting.setting_value, "150")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+        _, changed = save_water_cup_ml(self.request, "150")
+        self.assertFalse(changed)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+        for invalid in ("0", "1001", "1.5", "abc"):
+            with self.subTest(invalid=invalid), self.assertRaises(FacilityOperationError):
+                save_water_cup_ml(self.request, invalid)
+
+    def test_settings_pages_require_permissions_and_expose_only_initial_or_water_setting(self):
+        self.client.force_login(self.user)
+        operation = self.client.get("/staff/settings/facility-operation/")
+        water = self.client.get("/staff/settings/water-cup/")
+        self.assertEqual(operation.status_code, 200)
+        self.assertContains(operation, "初回登録")
+        self.assertEqual(operation.context["form"].fields["sunday"].choices[0][0], "")
+        self.assertEqual(operation.context["form"].fields["holiday_policy"].choices[0][0], "")
+        self.assertEqual(water.status_code, 200)
+        self.assertContains(water, "水分1杯の標準換算量")
+        self.assertNotContains(water, "連絡帳自動公開時刻")
+
+    def test_missing_permission_refuses_write_without_creating_records(self):
+        from core.services.facility_operations import FacilityOperationError, save_water_cup_ml
+        FunctionPermission.objects.filter(permission_role=self.role, business_function="BATH_RECORD_SETTING").update(
+            manage_permission=FunctionPermission.PermissionValue.DENY
+        )
+        with self.assertRaises(FacilityOperationError):
+            save_water_cup_ml(self.request, "250")
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.32").exists())
+
+    def test_audit_failure_rolls_back_setting_write(self):
+        from core.services.facility_operations import save_water_cup_ml
+        with patch("core.services.facility_operations.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                save_water_cup_ml(self.request, "200")
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+
+
 class DatabaseConstraintTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -78,6 +283,10 @@ class DatabaseConstraintTests(TestCase):
             FunctionPermission.objects.count(),
             OperationHistory.objects.count(),
             SystemLog.objects.count(),
+            FacilityCalendar.objects.count(),
+            SystemSetting.objects.count(),
+            FacilityOperationVersion.objects.count(),
+            WeeklyPlanVersion.objects.count(),
         )
         cls.role = PermissionRole.objects.create(
             role_name="テスト職員",
@@ -101,7 +310,7 @@ class DatabaseConstraintTests(TestCase):
             issuance_id=issuance_id,
         )
 
-    def test_migrations_create_only_six_business_tables_and_no_seed_rows(self):
+    def test_migrations_create_approved_business_tables_and_no_seed_rows(self):
         tables = set(connection.introspection.table_names())
         expected = {
             "core_systemuser",
@@ -111,6 +320,10 @@ class DatabaseConstraintTests(TestCase):
             "core_operationhistory",
             "core_systemlog",
             "core_loginattemptstate",
+            "core_facilitycalendar",
+            "core_systemsetting",
+            "core_facilityoperationversion",
+            "core_weeklyplanversion",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -119,7 +332,7 @@ class DatabaseConstraintTests(TestCase):
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
-        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0))
+        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")
