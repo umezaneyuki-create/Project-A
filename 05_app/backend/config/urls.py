@@ -15,6 +15,11 @@ from core.views import (
     facility_operation_settings,
     water_cup_setting,
     temporary_password_change,
+    facility_user_list,
+    facility_user_new,
+    facility_user_detail,
+    facility_user_weekly_plan_new,
+    facility_user_start_date,
 )
 
 
@@ -30,6 +35,11 @@ urlpatterns = [
     path("staff/roles/<int:role_id>/", staff_role_detail, name="staff-role-detail"),
     path("staff/settings/facility-operation/", facility_operation_settings, name="facility-operation-settings"),
     path("staff/settings/water-cup/", water_cup_setting, name="water-cup-setting"),
+    path("staff/facility-users/", facility_user_list, name="facility-user-list"),
+    path("staff/facility-users/new/", facility_user_new, name="facility-user-new"),
+    path("staff/facility-users/<int:facility_user_id>/", facility_user_detail, name="facility-user-detail"),
+    path("staff/facility-users/<int:facility_user_id>/weekly-plan/", facility_user_weekly_plan_new, name="facility-user-weekly-plan-new"),
+    path("staff/facility-users/<int:facility_user_id>/start-date/", facility_user_start_date, name="facility-user-start-date"),
     path(
         "staff/change-temporary-password/",
         temporary_password_change,

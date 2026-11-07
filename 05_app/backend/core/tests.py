@@ -273,6 +273,357 @@ class FacilitySettingsTests(TestCase):
         self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
 
 
+class FacilityUserManagementFlowTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.role = PermissionRole.objects.create(
+            role_name="利用者管理テスト",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.staff = SystemUser.objects.create_user(
+            login_identifier="PA-ABCDEF234567",
+            password="Facility-Management-Test-Password-1",
+            permission_role=cls.role,
+            full_name="利用者管理テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        for code in ("CLIENT_MANAGE", "BASIC_WEEKLY_PLAN", "FAMILY_ACCOUNT"):
+            FunctionPermission.objects.create(
+                permission_role=cls.role,
+                business_function=code,
+                view_permission=FunctionPermission.PermissionValue.ALLOW,
+                create_permission=FunctionPermission.PermissionValue.ALLOW,
+                edit_permission=FunctionPermission.PermissionValue.ALLOW,
+                delete_permission=FunctionPermission.PermissionValue.DENY,
+                confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                manage_permission=FunctionPermission.PermissionValue.ALLOW,
+            )
+
+    def setUp(self):
+        from types import SimpleNamespace
+        self.request = SimpleNamespace(user=self.staff)
+
+    def _create_user(self, name="模擬利用者", kana="モギリヨウシャ", **extra):
+        from core.services.facility_user_management import create_facility_user
+        values = {
+            "full_name": name,
+            "name_kana": kana,
+            "care_level": FacilityUser.CareLevel.CARE_1,
+            "date_of_birth": None,
+            "gender": "",
+            "resident_address": "",
+            "body_condition": "",
+            "cognitive_condition": "",
+            "health_notes": "",
+            "care_notes": "",
+            "remarks": "",
+        }
+        values.update(extra)
+        return create_facility_user(self.request, values)
+
+    def _weekly_post(self, effective_date, value=WeeklyPlanVersion.DayValue.YES):
+        from core.services.facility_operations import WEEKLY_FIELDS
+        return {"stage": "input", "effective_date": effective_date.isoformat(), **{key: value for key in WEEKLY_FIELDS}}
+
+    def _confirm_weekly(self, user, review_response, **confirmations):
+        data = {
+            "stage": "confirm",
+            "review_token": review_response.context["review_token"],
+            "confirm_save": "on",
+            **confirmations,
+        }
+        return self.client.post(f"/staff/facility-users/{user.pk}/weekly-plan/", data)
+
+    def test_create_page_saves_no4_with_null_start_date_and_audit(self):
+        self.client.force_login(self.staff)
+        response = self.client.post("/staff/facility-users/new/", {
+            "full_name": "架空テスト利用者",
+            "name_kana": "カクウテストリヨウシャ",
+            "care_level": FacilityUser.CareLevel.CARE_2,
+            "confirm_registration": "on",
+        })
+        user = FacilityUser.objects.get(full_name="架空テスト利用者")
+        self.assertRedirects(response, f"/staff/facility-users/{user.pk}/")
+        self.assertIsNone(user.start_date)
+        from core.services.facility_user_management import derive_facility_user_status
+        self.assertEqual(derive_facility_user_status(user), "利用開始前")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.4", target_record_id=str(user.pk)).count(), 1)
+        self.assertFalse(SystemUser.objects.filter(facility_user=user).exists())
+
+    def test_create_form_requires_name_kana_and_care_level(self):
+        self.client.force_login(self.staff)
+        response = self.client.post("/staff/facility-users/new/", {"confirm_registration": "on"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(FacilityUser.objects.count(), 0)
+
+    def test_create_audit_failure_rolls_back_no4(self):
+        from core.services.facility_user_management import create_facility_user
+        values = {
+            "full_name": "監査失敗利用者", "name_kana": "カンサシッパイ", "care_level": FacilityUser.CareLevel.CARE_1,
+        }
+        with patch("core.services.facility_user_management.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                create_facility_user(self.request, values)
+        self.assertFalse(FacilityUser.objects.filter(full_name="監査失敗利用者").exists())
+
+    def test_list_defaults_to_current_users_and_distinguishes_unset_weekdays(self):
+        in_use = self._create_user("利用中の人", "リヨウチュウ")
+        in_use.start_date = django_timezone.localdate()
+        in_use.save(update_fields=("start_date",))
+        future = self._create_user("開始前の人", "カイシマエ")
+        future.start_date = django_timezone.localdate() + timedelta(days=2)
+        future.save(update_fields=("start_date",))
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/facility-users/")
+        self.assertContains(response, "利用中の人")
+        self.assertNotContains(response, "開始前の人")
+        self.assertContains(response, "未設定")
+        before = self.client.get("/staff/facility-users/", {"before_start": "on"})
+        self.assertContains(before, "開始前の人")
+
+    def test_list_search_and_state_filters_use_derived_status(self):
+        self._create_user("利用中対象", "リヨウチュウタイショウ")
+        ended = self._create_user("終了対象", "シュウリョウタイショウ")
+        ended.start_date = django_timezone.localdate() - timedelta(days=10)
+        ended.end_date = django_timezone.localdate() - timedelta(days=2)
+        ended.save(update_fields=("start_date", "end_date"))
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/facility-users/", {"name_kana": "シュウ", "statuses": ["利用終了"]})
+        self.assertContains(response, "終了対象")
+        self.assertNotContains(response, "利用中対象")
+
+    def test_detail_shows_four_sections_and_unregistered_family_account(self):
+        user = self._create_user()
+        self.client.force_login(self.staff)
+        response = self.client.get(f"/staff/facility-users/{user.pk}/")
+        self.assertContains(response, "① 基本情報・利用状態")
+        self.assertContains(response, "② ケア情報")
+        self.assertContains(response, "③-A 利用期間")
+        self.assertContains(response, "③-B 基本利用曜日")
+        self.assertContains(response, "④ 家族窓口情報")
+        self.assertContains(response, "アカウント未登録")
+
+    def test_weekly_input_validates_all_fourteen_and_builds_review_warnings(self):
+        from core.forms import WeeklyPlanInitialForm
+        fields = dict(WeeklyPlanInitialForm.DAY_FIELDS)
+        form = WeeklyPlanInitialForm()
+        self.assertEqual(form.fields["attendance_sun"].choices[0][0], "")
+        missing = WeeklyPlanInitialForm({"effective_date": django_timezone.localdate().isoformat()})
+        self.assertFalse(missing.is_valid())
+        all_off = {"effective_date": django_timezone.localdate().isoformat(), **{field: "－" for field in fields}}
+        all_off_form = WeeklyPlanInitialForm(all_off)
+        self.assertTrue(all_off_form.is_valid())
+        self.assertEqual(len(all_off_form.empty_days), 7)
+        mismatch = {"effective_date": django_timezone.localdate().isoformat(), **{field: "－" for field in fields}, "attendance_mon": "－", "bathing_mon": "○"}
+        mismatch_form = WeeklyPlanInitialForm(mismatch)
+        self.assertTrue(mismatch_form.is_valid())
+        self.assertEqual(mismatch_form.mismatch_days, ["月曜日"])
+        self.assertIn("この設定は保存できますが", mismatch_form.warnings[0])
+
+    def test_weekly_post_creates_no37_audit_and_does_not_copy_start_date(self):
+        user = self._create_user()
+        self.client.force_login(self.staff)
+        effective_date = django_timezone.localdate() + timedelta(days=5)
+        response = self.client.post(f"/staff/facility-users/{user.pk}/weekly-plan/", self._weekly_post(effective_date))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["weekly_stage"], "review")
+        self.assertContains(response, "保存前確認")
+        self.assertContains(response, "No.9予定の変更対象はありません")
+        self.assertEqual(WeeklyPlanVersion.objects.filter(facility_user=user).count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.37").count(), 0)
+        response = self._confirm_weekly(user, response)
+        self.assertRedirects(response, f"/staff/facility-users/{user.pk}/")
+        version = WeeklyPlanVersion.objects.get(facility_user=user)
+        self.assertEqual(version.effective_date, effective_date)
+        user.refresh_from_db()
+        self.assertIsNone(user.start_date)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.37", target_record_id=str(version.pk)).count(), 1)
+        detail = self.client.get(f"/staff/facility-users/{user.pk}/")
+        self.assertEqual(detail.context["start_form"].initial, {})
+
+    def test_weekly_review_requires_explicit_confirmation_for_all_empty_weekdays(self):
+        from core.forms import WeeklyPlanInitialForm
+        from core.services.facility_operations import WEEKLY_FIELDS
+        user = self._create_user()
+        self.client.force_login(self.staff)
+        values = {"stage": "input", "effective_date": django_timezone.localdate().isoformat(), **{field: "－" for field in WEEKLY_FIELDS}}
+        review = self.client.post(f"/staff/facility-users/{user.pk}/weekly-plan/", values)
+        self.assertEqual(review.status_code, 200)
+        self.assertEqual(len(review.context["review_empty_days"]), 7)
+        self.assertEqual(WeeklyPlanVersion.objects.filter(facility_user=user).count(), 0)
+        blocked = self._confirm_weekly(user, review)
+        self.assertEqual(blocked.status_code, 200)
+        self.assertTrue(blocked.context["review_form"].errors)
+        self.assertEqual(WeeklyPlanVersion.objects.filter(facility_user=user).count(), 0)
+        saved = self._confirm_weekly(user, review, confirm_all_empty="on")
+        self.assertEqual(saved.status_code, 302)
+        version = WeeklyPlanVersion.objects.get(facility_user=user)
+        self.assertTrue(all(getattr(version, field) == WeeklyPlanVersion.DayValue.NO for field in WEEKLY_FIELDS))
+
+    def test_weekly_review_warns_for_mismatch_then_saves_original_values(self):
+        from core.services.facility_operations import WEEKLY_FIELDS
+        user = self._create_user()
+        self.client.force_login(self.staff)
+        values = {"stage": "input", "effective_date": django_timezone.localdate().isoformat(), **{field: "－" for field in WEEKLY_FIELDS}}
+        values["bathing_mon"] = "○"
+        review = self.client.post(f"/staff/facility-users/{user.pk}/weekly-plan/", values)
+        self.assertEqual(review.status_code, 200)
+        self.assertContains(review, "この設定は保存できますが")
+        self.assertContains(review, "該当曜日：月曜日")
+        self.assertEqual(WeeklyPlanVersion.objects.filter(facility_user=user).count(), 0)
+        blocked = self._confirm_weekly(user, review)
+        self.assertEqual(blocked.status_code, 200)
+        self.assertTrue(blocked.context["review_form"].errors)
+        saved = self._confirm_weekly(user, review, confirm_all_empty="on", confirm_mismatch="on")
+        self.assertEqual(saved.status_code, 302)
+        version = WeeklyPlanVersion.objects.get(facility_user=user)
+        self.assertEqual(version.attendance_mon, WeeklyPlanVersion.DayValue.NO)
+        self.assertEqual(version.bathing_mon, WeeklyPlanVersion.DayValue.YES)
+
+    def test_weekly_review_token_tampering_and_duplicate_confirmation_do_not_duplicate(self):
+        user = self._create_user()
+        self.client.force_login(self.staff)
+        review = self.client.post(
+            f"/staff/facility-users/{user.pk}/weekly-plan/",
+            self._weekly_post(django_timezone.localdate()),
+        )
+        token = review.context["review_token"]
+        tampered = self.client.post(f"/staff/facility-users/{user.pk}/weekly-plan/", {
+            "stage": "confirm", "review_token": token[:-1] + ("x" if token[-1] != "x" else "y"), "confirm_save": "on",
+        })
+        self.assertEqual(tampered.status_code, 200)
+        self.assertEqual(WeeklyPlanVersion.objects.filter(facility_user=user).count(), 0)
+        self.assertEqual(self._confirm_weekly(user, review).status_code, 302)
+        duplicate = self._confirm_weekly(user, review)
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertEqual(WeeklyPlanVersion.objects.filter(facility_user=user).count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.37").count(), 1)
+
+    def test_weekly_review_can_return_to_input_without_saving(self):
+        user = self._create_user()
+        self.client.force_login(self.staff)
+        review = self.client.post(
+            f"/staff/facility-users/{user.pk}/weekly-plan/",
+            self._weekly_post(django_timezone.localdate() + timedelta(days=4)),
+        )
+        edit = self.client.post(f"/staff/facility-users/{user.pk}/weekly-plan/", {
+            "stage": "edit", "review_token": review.context["review_token"],
+        })
+        self.assertEqual(edit.status_code, 200)
+        self.assertEqual(edit.context["weekly_stage"], "input")
+        self.assertTrue(edit.context["weekly_form"].is_bound)
+        self.assertEqual(edit.context["weekly_form"].cleaned_data["attendance_mon"], WeeklyPlanVersion.DayValue.YES)
+        self.assertEqual(WeeklyPlanVersion.objects.filter(facility_user=user).count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.37").count(), 0)
+
+    def test_weekly_audit_failure_rolls_back_no37(self):
+        from core.services.facility_operations import WEEKLY_FIELDS, register_weekly_plan
+        user = self._create_user()
+        values = {"effective_date": django_timezone.localdate(), **{key: "○" for key in WEEKLY_FIELDS}}
+        with patch("core.services.facility_operations.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                register_weekly_plan(self.request, user, values, initial_only=True)
+        self.assertFalse(WeeklyPlanVersion.objects.filter(facility_user=user).exists())
+
+    def test_start_date_requires_matching_registered_no37_and_is_audited(self):
+        from core.services.facility_user_management import FacilityUserOperationError, register_facility_user_start_date
+        user = self._create_user()
+        start = django_timezone.localdate() + timedelta(days=3)
+        with self.assertRaises(FacilityUserOperationError):
+            register_facility_user_start_date(self.request, user.pk, start)
+        self.assertIsNone(FacilityUser.objects.get(pk=user.pk).start_date)
+        self.client.force_login(self.staff)
+        response = self.client.post(f"/staff/facility-users/{user.pk}/weekly-plan/", self._weekly_post(start))
+        self.assertEqual(response.status_code, 200)
+        response = self._confirm_weekly(user, response)
+        self.assertEqual(response.status_code, 302)
+        response = self.client.post(f"/staff/facility-users/{user.pk}/start-date/", {
+            "start_date": start.isoformat(), "confirm_start": "on",
+        })
+        self.assertRedirects(response, f"/staff/facility-users/{user.pk}/")
+        user.refresh_from_db()
+        self.assertEqual(user.start_date, start)
+        history = OperationHistory.objects.filter(target_entity="No.4", target_record_id=str(user.pk)).latest("pk")
+        self.assertEqual(history.operation_type, OperationHistory.OperationType.STATUS_CHANGE)
+        self.assertEqual(history.change_details["after"]["start_date"], start.isoformat())
+
+    def test_start_date_uses_edit_permission_without_requiring_manage(self):
+        from core.services.facility_operations import WEEKLY_FIELDS, register_weekly_plan
+        from core.services.facility_user_management import register_facility_user_start_date
+        FunctionPermission.objects.filter(permission_role=self.role, business_function="CLIENT_MANAGE").update(
+            edit_permission=FunctionPermission.PermissionValue.ALLOW,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        direct_user = self._create_user("直接登録", "チョクセツ")
+        start = django_timezone.localdate() + timedelta(days=2)
+        register_weekly_plan(self.request, direct_user, {"effective_date": start, **{field: "○" for field in WEEKLY_FIELDS}}, initial_only=True)
+        saved = register_facility_user_start_date(self.request, direct_user.pk, start)
+        self.assertEqual(saved.start_date, start)
+
+        view_user = self._create_user("画面登録", "ガメン")
+        register_weekly_plan(self.request, view_user, {"effective_date": start, **{field: "○" for field in WEEKLY_FIELDS}}, initial_only=True)
+        self.client.force_login(self.staff)
+        detail = self.client.get(f"/staff/facility-users/{view_user.pk}/")
+        self.assertIsNotNone(detail.context["start_form"])
+        response = self.client.post(f"/staff/facility-users/{view_user.pk}/start-date/", {
+            "start_date": start.isoformat(), "confirm_start": "on",
+        })
+        self.assertRedirects(response, f"/staff/facility-users/{view_user.pk}/")
+        view_user.refresh_from_db()
+        self.assertEqual(view_user.start_date, start)
+
+    def test_start_date_denies_manage_only_and_preserves_no4_and_no29(self):
+        from core.services.facility_operations import WEEKLY_FIELDS, register_weekly_plan
+        from core.services.facility_user_management import FacilityUserOperationError, register_facility_user_start_date
+        FunctionPermission.objects.filter(permission_role=self.role, business_function="CLIENT_MANAGE").update(
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            manage_permission=FunctionPermission.PermissionValue.ALLOW,
+        )
+        user = self._create_user("管理のみ", "カンリノミ")
+        start = django_timezone.localdate() + timedelta(days=1)
+        register_weekly_plan(self.request, user, {"effective_date": start, **{field: "○" for field in WEEKLY_FIELDS}}, initial_only=True)
+        history_count = OperationHistory.objects.filter(target_entity="No.4", target_record_id=str(user.pk)).count()
+        with self.assertRaises(FacilityUserOperationError):
+            register_facility_user_start_date(self.request, user.pk, start)
+        self.client.force_login(self.staff)
+        response = self.client.post(f"/staff/facility-users/{user.pk}/start-date/", {
+            "start_date": start.isoformat(), "confirm_start": "on",
+        })
+        self.assertEqual(response.status_code, 403)
+        user.refresh_from_db()
+        self.assertIsNone(user.start_date)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.4", target_record_id=str(user.pk)).count(), history_count)
+
+    def test_start_date_audit_failure_rolls_back_date(self):
+        from core.services.facility_user_management import register_facility_user_start_date
+        user = self._create_user()
+        start = django_timezone.localdate()
+        from core.services.facility_operations import WEEKLY_FIELDS, register_weekly_plan
+        register_weekly_plan(self.request, user, {"effective_date": start, **{key: "○" for key in WEEKLY_FIELDS}}, initial_only=True)
+        with patch("core.services.facility_user_management.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                register_facility_user_start_date(self.request, user.pk, start)
+        user.refresh_from_db()
+        self.assertIsNone(user.start_date)
+
+    def test_permission_denial_blocks_direct_urls_and_service_writes(self):
+        from core.services.facility_user_management import FacilityUserOperationError, create_facility_user
+        FunctionPermission.objects.filter(permission_role=self.role, business_function="CLIENT_MANAGE").update(
+            view_permission=FunctionPermission.PermissionValue.DENY,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get("/staff/facility-users/").status_code, 403)
+        self.assertEqual(self.client.get("/staff/facility-users/new/").status_code, 403)
+        with self.assertRaises(FacilityUserOperationError):
+            create_facility_user(self.request, {"full_name": "拒否", "name_kana": "キョヒ", "care_level": FacilityUser.CareLevel.CARE_1})
+        self.assertEqual(FacilityUser.objects.count(), 0)
+
+
 class DatabaseConstraintTests(TestCase):
     @classmethod
     def setUpTestData(cls):

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>施設利用者一覧 | Project A</title></head>
+<body>
+<main>
+  <h1>施設利用者一覧</h1>
+  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
+  {% if can_create %}<p><a href="{% url 'facility-user-new' %}">利用者を新規登録</a></p>{% endif %}
+  <form method="get">
+    {{ form.full_name.label_tag }} {{ form.full_name }}
+    {{ form.name_kana.label_tag }} {{ form.name_kana }}
+    {{ form.statuses.label_tag }} {{ form.statuses }}
+    {{ form.before_start }} {{ form.before_start.label_tag }}
+    {{ form.kana_order.label_tag }} {{ form.kana_order }}
+    <button type="submit">検索・絞り込み</button>
+    <a href="{% url 'facility-user-list' %}">条件を解除</a>
+  </form>
+  {% if form.errors %}<div role="alert">入力条件を確認してください。{{ form.errors }}</div>{% endif %}
+  <table>
+    <thead><tr><th>氏名</th><th>氏名カナ</th><th>要介護度</th><th>利用状態</th><th>基本通所曜日</th><th>基本入浴曜日</th></tr></thead>
+    <tbody>
+    {% for row in rows %}
+      <tr>
+        <td><a href="{% url 'facility-user-detail' row.user.pk %}">{{ row.user.full_name }}</a></td>
+        <td>{{ row.user.name_kana }}</td><td>{{ row.user.get_care_level_display }}</td><td>{{ row.status }}</td>
+        <td>{{ row.attendance_days }}</td><td>{{ row.bathing_days }}</td>
+      </tr>
+    {% empty %}<tr><td colspan="6">該当する施設利用者はいません。</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</main>
+</body>
+</html>

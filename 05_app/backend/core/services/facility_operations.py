@@ -53,7 +53,7 @@ def _write_history(*, entity, record_id, operation, before, after, actor):
     )
 
 
-def register_weekly_plan(request, facility_user, values):
+def register_weekly_plan(request, facility_user, values, *, initial_only=False):
     """Register a complete No.37 version; never edits or retracts old versions."""
     expected = {"effective_date", *WEEKLY_FIELDS}
     if set(values) != expected or any(values[field] not in WeeklyPlanVersion.DayValue.values for field in WEEKLY_FIELDS):
@@ -61,10 +61,16 @@ def register_weekly_plan(request, facility_user, values):
     effective_date = values.get("effective_date")
     if not isinstance(effective_date, date):
         raise FacilityOperationError("適用開始日を確認してください。")
+    if initial_only and effective_date < timezone.localdate():
+        raise FacilityOperationError("通常の初回登録では、適用開始日に本日または将来日を指定してください。")
     try:
         with transaction.atomic():
             actor = _actor_for(request, "BASIC_WEEKLY_PLAN", "create")
             facility_user = type(facility_user).objects.select_for_update().get(pk=facility_user.pk)
+            if initial_only and facility_user.start_date is not None:
+                raise FacilityOperationError("初回曜日設定は利用開始日前に登録してください。")
+            if initial_only and WeeklyPlanVersion.objects.filter(facility_user=facility_user).exists():
+                raise FacilityOperationError("基本利用曜日設定版がすでに登録されています。")
             payload = {key: value for key, value in values.items() if key != "effective_date"}
             obj = WeeklyPlanVersion.objects.create(facility_user=facility_user, effective_date=effective_date, **payload)
             _write_history(entity="No.37", record_id=obj.pk, operation=OperationHistory.OperationType.CREATE,

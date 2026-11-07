@@ -3,7 +3,7 @@
 from django import forms
 from django.core.validators import RegexValidator
 
-from core.models import FacilityOperationVersion, FunctionPermission, PermissionRole
+from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, PermissionRole, WeeklyPlanVersion
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
 
 
@@ -216,3 +216,93 @@ class FacilityOperationInitialForm(forms.Form):
 
 class WaterCupSettingForm(forms.Form):
     milliliters = forms.IntegerField(label="水分1杯の標準換算量（mL）", min_value=1, max_value=1000)
+
+
+class FacilityUserListForm(forms.Form):
+    STATUS_CHOICES = (
+        ("利用開始前", "利用開始前"),
+        ("利用中", "利用中"),
+        ("休止", "休止"),
+        ("利用終了", "利用終了"),
+    )
+    full_name = forms.CharField(label="氏名", required=False, strip=True)
+    name_kana = forms.CharField(label="氏名カナ", required=False, strip=True)
+    statuses = forms.MultipleChoiceField(label="利用状態", required=False, choices=STATUS_CHOICES)
+    before_start = forms.BooleanField(label="利用開始前の利用者を表示", required=False)
+    kana_order = forms.ChoiceField(label="氏名カナ順", choices=(("asc", "昇順"), ("desc", "降順")), required=False)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.is_bound:
+            self.initial.setdefault("statuses", ["利用中"])
+            self.initial.setdefault("kana_order", "asc")
+
+
+class FacilityUserCreateForm(forms.Form):
+    full_name = forms.CharField(label="氏名", strip=True)
+    name_kana = forms.CharField(label="氏名カナ", strip=True)
+    care_level = forms.ChoiceField(label="要介護度", choices=(("", "選択してください"), *FacilityUser.CareLevel.choices))
+    date_of_birth = forms.DateField(label="生年月日", required=False, widget=forms.DateInput(attrs={"type": "date"}))
+    gender = forms.CharField(label="性別", required=False, strip=True)
+    resident_address = forms.CharField(label="利用者住所", required=False, strip=True, widget=forms.Textarea)
+    body_condition = forms.CharField(label="身体機能・状態", required=False, strip=True, widget=forms.Textarea)
+    cognitive_condition = forms.CharField(label="認知機能・状態", required=False, strip=True, widget=forms.Textarea)
+    health_notes = forms.CharField(label="健康状態・留意事項", required=False, strip=True, widget=forms.Textarea)
+    care_notes = forms.CharField(label="介助上の注意事項", required=False, strip=True, widget=forms.Textarea)
+    remarks = forms.CharField(label="備考", required=False, strip=True, widget=forms.Textarea)
+    confirm_registration = forms.BooleanField(label="基本情報・ケア情報を確認して登録します", required=True)
+
+
+class WeeklyPlanInitialForm(forms.Form):
+    DAY_FIELDS = (
+        ("attendance_sun", "基本通所・日曜日"), ("attendance_mon", "基本通所・月曜日"),
+        ("attendance_tue", "基本通所・火曜日"), ("attendance_wed", "基本通所・水曜日"),
+        ("attendance_thu", "基本通所・木曜日"), ("attendance_fri", "基本通所・金曜日"),
+        ("attendance_sat", "基本通所・土曜日"), ("bathing_sun", "基本入浴・日曜日"),
+        ("bathing_mon", "基本入浴・月曜日"), ("bathing_tue", "基本入浴・火曜日"),
+        ("bathing_wed", "基本入浴・水曜日"), ("bathing_thu", "基本入浴・木曜日"),
+        ("bathing_fri", "基本入浴・金曜日"), ("bathing_sat", "基本入浴・土曜日"),
+    )
+    effective_date = forms.DateField(label="適用開始日", widget=forms.DateInput(attrs={"type": "date"}))
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.warnings = []
+        self.empty_days = []
+        self.mismatch_days = []
+        choices = (("", "選択してください"), *WeeklyPlanVersion.DayValue.choices)
+        for name, label in self.DAY_FIELDS:
+            self.fields[name] = forms.ChoiceField(label=label, choices=choices, required=True)
+
+    def clean(self):
+        cleaned = super().clean()
+        if any(name not in cleaned for name, _ in self.DAY_FIELDS):
+            return cleaned
+        if all(cleaned[name] == WeeklyPlanVersion.DayValue.NO for name, _ in self.DAY_FIELDS):
+            self.empty_days = ["日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"]
+            self.warnings.append("通所・入浴の全曜日が「－」です。曜日設定なしで保存します。")
+        for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat"):
+            if (cleaned.get(f"attendance_{day}") == WeeklyPlanVersion.DayValue.NO
+                    and cleaned.get(f"bathing_{day}") == WeeklyPlanVersion.DayValue.YES):
+                self.mismatch_days.append(dict(self.DAY_FIELDS)[f"attendance_{day}"].replace("基本通所・", ""))
+        if self.mismatch_days:
+            self.warnings.append(
+                "通所「－」・入浴「○」の曜日があります。この設定は保存できますが、該当曜日に通常の来所予定がない場合、"
+                "基本入浴曜日の設定だけでは入浴候補になりません。内容を確認してください。"
+            )
+        return cleaned
+
+
+class WeeklyPlanReviewForm(forms.Form):
+    confirm_save = forms.BooleanField(label="対象利用者・適用開始日・14曜日・影響・注意事項を確認して確定します")
+    confirm_all_empty = forms.BooleanField(label="全曜日－で曜日設定なしとして保存することを確認しました", required=False)
+    confirm_mismatch = forms.BooleanField(label="通所－・入浴○の注意事項を確認しました", required=False)
+
+    def __init__(self, *args, requires_all_empty=False, requires_mismatch=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["confirm_all_empty"].required = requires_all_empty
+        self.fields["confirm_mismatch"].required = requires_mismatch
+
+
+class FacilityUserStartDateForm(forms.Form):
+    start_date = forms.DateField(label="利用開始日", widget=forms.DateInput(attrs={"type": "date"}))
+    confirm_start = forms.BooleanField(label="同日付の基本利用曜日設定があることを確認しました", required=True)

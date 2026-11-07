@@ -2,12 +2,17 @@
 
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
+from django.core import signing
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_http_methods, require_POST
+from django.utils import timezone
 
 from core.forms import (
     CredentialManagementForm,
     FacilityOperationInitialForm,
+    FacilityUserCreateForm,
+    FacilityUserListForm,
+    FacilityUserStartDateForm,
     InPersonDeliveryConfirmationForm,
     ReasonForm,
     RolePermissionForm,
@@ -20,9 +25,11 @@ from core.forms import (
     StaffRoleListForm,
     TemporaryPasswordChangeForm,
     WaterCupSettingForm,
+    WeeklyPlanInitialForm,
+    WeeklyPlanReviewForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import FacilityOperationVersion, FunctionPermission, OperationHistory, PermissionRole, SystemSetting, SystemUser
+from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, OperationHistory, PermissionRole, SystemSetting, SystemUser, WeeklyPlanVersion
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
     DuplicateStaffCandidates,
@@ -54,12 +61,24 @@ from core.services.facility_operations import (
     FacilityOperationError,
     WATER_CUP_ML_CODE,
     register_initial_operation_version,
+    register_weekly_plan,
     save_water_cup_ml,
+)
+from core.services.facility_user_management import (
+    FacilityUserOperationError,
+    applicable_weekly_plan,
+    create_facility_user,
+    derive_facility_user_status,
+    register_facility_user_start_date,
+    weekday_labels,
 )
 from core.services.temporary_password_change import (
     PasswordChangeOutcome,
     change_temporary_password,
 )
+
+
+WEEKLY_PLAN_REVIEW_SALT = "project-a.weekly-plan-initial-review"
 
 
 GENERIC_CREDENTIAL_ERROR = "ログインIDまたは一時パスワードを確認し、もう一度お試しください。"
@@ -83,6 +102,8 @@ def _staff_home_links(request):
         "can_create_roles": _can(request, "ROLE_MANAGE", "create"),
         "can_manage_operation_settings": _can(request, "FACILITY_OPERATION_SETTING", "manage"),
         "can_manage_bath_settings": _can(request, "BATH_RECORD_SETTING", "manage"),
+        "can_view_facility_users": _can(request, "CLIENT_MANAGE", "view"),
+        "can_create_facility_users": _can(request, "CLIENT_MANAGE", "create"),
     }
 
 
@@ -179,6 +200,263 @@ def water_cup_setting(request):
     elif not _can(request, "BATH_RECORD_SETTING", "manage"):
         raise PermissionDenied("この操作を実行する権限がありません。")
     return render(request, "core/water_cup_setting.html", {"form": form, "setting": setting})
+
+
+def _facility_user_detail_context(
+    request, facility_user, *, weekly_form=None, weekly_stage="input", review_form=None,
+    review_token=None, review_values=None, start_form=None, message=None,
+):
+    today = timezone.localdate()
+    status = derive_facility_user_status(facility_user, today)
+    versions = list(facility_user.weekly_plan_versions.order_by("effective_date", "pk"))
+    active_weekly = applicable_weekly_plan(facility_user, today)
+    can_create_weekly = _can(request, "BASIC_WEEKLY_PLAN", "create")
+    can_edit_client = _can(request, "CLIENT_MANAGE", "edit")
+    can_view_family = _can(request, "FAMILY_ACCOUNT", "view")
+    family_contact_values = (
+        facility_user.contact_name, facility_user.contact_relationship, facility_user.contact_phone,
+        facility_user.contact_email, facility_user.contact_address,
+    )
+    family_contact_status = "未登録" if not any(family_contact_values) else "登録済み"
+    system_account = SystemUser.objects.filter(facility_user=facility_user).first() if can_view_family else None
+    if not can_view_family:
+        account_status = "参照権限がありません"
+    elif system_account is None:
+        account_status = "アカウント未登録"
+    else:
+        account_status = f"登録済み（{system_account.account_type}・{system_account.account_status}）"
+
+    next_action = None
+    same_day_plan = bool(facility_user.start_date and WeeklyPlanVersion.objects.filter(
+        facility_user=facility_user, effective_date=facility_user.start_date,
+        version_status=WeeklyPlanVersion.VersionStatus.REGISTERED,
+    ).exists())
+    if status != "利用終了":
+        if facility_user.start_date is None and not versions:
+            next_action = "基本通所・入浴曜日（No.37）を登録してください。"
+        elif facility_user.start_date is None and versions:
+            dates = "、".join(version.effective_date.isoformat() for version in versions if version.version_status == WeeklyPlanVersion.VersionStatus.REGISTERED)
+            next_action = f"利用開始日を登録してください。同日付のNo.37が必要です。登録済みNo.37の適用開始日：{dates or 'なし'}。日付は自動入力されません。"
+        elif facility_user.start_date is not None and not same_day_plan:
+            next_action = "利用開始日と同日付のNo.37がありません。既存版の例外訂正は今回の対象外のため要確認です。"
+
+    return {
+        "facility_user": facility_user,
+        "status": status,
+        "versions": versions,
+        "active_weekly": active_weekly,
+        "attendance_days": weekday_labels(active_weekly, "attendance"),
+        "bathing_days": weekday_labels(active_weekly, "bathing"),
+        "weekly_form": weekly_form or (WeeklyPlanInitialForm() if can_create_weekly and not versions and facility_user.start_date is None else None),
+        "start_form": start_form or (FacilityUserStartDateForm() if can_edit_client and facility_user.start_date is None and versions else None),
+        "weekly_stage": weekly_stage,
+        "review_form": review_form,
+        "review_token": review_token,
+        "review_values": review_values,
+        "review_weekdays": [
+            (label, weekly_form.cleaned_data[name])
+            for name, label in WeeklyPlanInitialForm.DAY_FIELDS
+            if weekly_form and hasattr(weekly_form, "cleaned_data") and name in weekly_form.cleaned_data
+        ],
+        "review_empty_days": weekly_form.empty_days if weekly_form else [],
+        "review_mismatch_days": weekly_form.mismatch_days if weekly_form else [],
+        "can_create_weekly": can_create_weekly,
+        "can_edit_client": can_edit_client,
+        "family_contact_status": family_contact_status,
+        "account_status": account_status,
+        "next_action": next_action,
+        "message": message,
+    }
+
+
+def facility_user_list(request):
+    _require_screen_permission(request, "CLIENT_MANAGE", "view")
+    if request.GET:
+        form = FacilityUserListForm(request.GET)
+    else:
+        form = FacilityUserListForm()
+    users = list(FacilityUser.objects.all())
+    if request.GET and form.is_valid():
+        cleaned = form.cleaned_data
+        if cleaned["full_name"]:
+            users = [user for user in users if cleaned["full_name"].casefold() in user.full_name.casefold()]
+        if cleaned["name_kana"]:
+            users = [user for user in users if cleaned["name_kana"].casefold() in user.name_kana.casefold()]
+        states = ["利用開始前"] if cleaned["before_start"] else cleaned["statuses"]
+        if states:
+            users = [user for user in users if derive_facility_user_status(user) in states]
+        order = cleaned["kana_order"] or "asc"
+    elif request.GET:
+        users = []
+        order = "asc"
+    else:
+        users = [user for user in users if derive_facility_user_status(user) == "利用中"]
+        order = "asc"
+    users.sort(key=lambda user: (user.name_kana.casefold(), user.full_name.casefold(), user.pk), reverse=(order == "desc"))
+    rows = []
+    for user in users:
+        plan = applicable_weekly_plan(user)
+        rows.append({
+            "user": user,
+            "status": derive_facility_user_status(user),
+            "attendance_days": weekday_labels(plan, "attendance"),
+            "bathing_days": weekday_labels(plan, "bathing"),
+        })
+    return render(request, "core/facility_user_list.html", {
+        "form": form,
+        "rows": rows,
+        "can_create": _can(request, "CLIENT_MANAGE", "create"),
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def facility_user_new(request):
+    if not _can(request, "CLIENT_MANAGE", "create"):
+        raise PermissionDenied("施設利用者を登録する権限がありません。")
+    form = FacilityUserCreateForm(request.POST or None)
+    message = None
+    if request.method == "POST" and form.is_valid():
+        try:
+            facility_user = create_facility_user(request, {
+                key: form.cleaned_data[key]
+                for key in (
+                    "full_name", "name_kana", "care_level", "date_of_birth", "gender", "resident_address",
+                    "body_condition", "cognitive_condition", "health_notes", "care_notes", "remarks",
+                )
+            })
+            return redirect("facility-user-detail", facility_user_id=facility_user.pk)
+        except FacilityUserOperationError as exc:
+            form.add_error(None, str(exc))
+    return render(request, "core/facility_user_detail.html", {
+        "is_new": True,
+        "create_form": form,
+        "message": message,
+    })
+
+
+@require_http_methods(["GET"])
+def facility_user_detail(request, facility_user_id):
+    _require_screen_permission(request, "CLIENT_MANAGE", "view")
+    facility_user = get_object_or_404(FacilityUser, pk=facility_user_id)
+    return render(request, "core/facility_user_detail.html", {
+        "is_new": False,
+        **_facility_user_detail_context(request, facility_user),
+    })
+
+
+@require_POST
+def facility_user_weekly_plan_new(request, facility_user_id):
+    if not _can(request, "BASIC_WEEKLY_PLAN", "create"):
+        raise PermissionDenied("基本利用曜日を登録する権限がありません。")
+    if not _can(request, "CLIENT_MANAGE", "view"):
+        raise PermissionDenied("施設利用者を参照する権限がありません。")
+    facility_user = get_object_or_404(FacilityUser, pk=facility_user_id)
+    action = request.POST.get("stage", "input")
+
+    if action in {"edit", "confirm"}:
+        try:
+            payload = signing.loads(
+                request.POST.get("review_token", ""), salt=WEEKLY_PLAN_REVIEW_SALT, max_age=900
+            )
+            if payload.get("facility_user_id") != facility_user.pk:
+                raise signing.BadSignature("facility user mismatch")
+            values = payload["values"]
+        except (signing.BadSignature, KeyError, TypeError):
+            return render(request, "core/facility_user_detail.html", {
+                "is_new": False,
+                **_facility_user_detail_context(
+                    request, facility_user,
+                    message="確認内容の有効期限が切れたか、内容を確認できません。最初から入力してください。",
+                ),
+            })
+
+        form = WeeklyPlanInitialForm(values)
+        if not form.is_valid():
+            action = "input"
+        elif action == "edit":
+            return render(request, "core/facility_user_detail.html", {
+                "is_new": False,
+                **_facility_user_detail_context(request, facility_user, weekly_form=form),
+            })
+        else:
+            review_form = WeeklyPlanReviewForm(
+                request.POST,
+                requires_all_empty=bool(form.empty_days),
+                requires_mismatch=bool(form.mismatch_days),
+            )
+            if review_form.is_valid():
+                try:
+                    register_weekly_plan(request, facility_user, form.cleaned_data, initial_only=True)
+                    return redirect("facility-user-detail", facility_user_id=facility_user.pk)
+                except FacilityOperationError as exc:
+                    form.add_error(None, str(exc))
+                    return render(request, "core/facility_user_detail.html", {
+                        "is_new": False,
+                        **_facility_user_detail_context(request, facility_user, weekly_form=form, message=str(exc)),
+                    })
+            return render(request, "core/facility_user_detail.html", {
+                "is_new": False,
+                **_facility_user_detail_context(
+                    request, facility_user, weekly_form=form, weekly_stage="review",
+                    review_form=review_form, review_token=request.POST.get("review_token"),
+                    review_values=form.cleaned_data,
+                ),
+            })
+
+    form = WeeklyPlanInitialForm(request.POST)
+    if form.is_valid():
+        if facility_user.start_date is not None or WeeklyPlanVersion.objects.filter(facility_user=facility_user).exists():
+            form.add_error(None, "初回登録条件を満たしません。最新状態を確認してください。")
+        else:
+            values = {
+                key: value.isoformat() if hasattr(value, "isoformat") else value
+                for key, value in form.cleaned_data.items()
+            }
+            token = signing.dumps(
+                {"facility_user_id": facility_user.pk, "values": values}, salt=WEEKLY_PLAN_REVIEW_SALT
+            )
+            review_form = WeeklyPlanReviewForm(
+                requires_all_empty=bool(form.empty_days),
+                requires_mismatch=bool(form.mismatch_days),
+            )
+            return render(request, "core/facility_user_detail.html", {
+                "is_new": False,
+                **_facility_user_detail_context(
+                    request, facility_user, weekly_form=form, weekly_stage="review",
+                    review_form=review_form, review_token=token, review_values=form.cleaned_data,
+                ),
+            })
+    return render(request, "core/facility_user_detail.html", {
+        "is_new": False,
+        **_facility_user_detail_context(
+            request, facility_user, weekly_form=form,
+            message="入力内容を確認してください。未選択の曜日は保存されません。",
+        ),
+    })
+
+@require_POST
+def facility_user_start_date(request, facility_user_id):
+    if not _can(request, "CLIENT_MANAGE", "edit"):
+        raise PermissionDenied("利用開始日を登録する権限がありません。")
+    if not _can(request, "CLIENT_MANAGE", "view"):
+        raise PermissionDenied("施設利用者を参照する権限がありません。")
+    facility_user = get_object_or_404(FacilityUser, pk=facility_user_id)
+    form = FacilityUserStartDateForm(request.POST)
+    message = None
+    if form.is_valid():
+        try:
+            register_facility_user_start_date(request, facility_user.pk, form.cleaned_data["start_date"])
+            return redirect("facility-user-detail", facility_user_id=facility_user.pk)
+        except FacilityUserOperationError as exc:
+            form.add_error(None, str(exc))
+            message = str(exc)
+    else:
+        message = "入力内容または同日付の曜日設定を確認してください。"
+    facility_user.refresh_from_db()
+    return render(request, "core/facility_user_detail.html", {
+        "is_new": False,
+        **_facility_user_detail_context(request, facility_user, start_form=form, message=message),
+    })
 
 
 @require_http_methods(["GET", "POST"])
