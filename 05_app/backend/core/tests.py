@@ -31,6 +31,7 @@ from .models import (
     FacilityCalendar,
     FacilityOperationVersion,
     SystemSetting,
+    WaterRecord,
     WeeklyPlanVersion,
 )
 
@@ -638,6 +639,7 @@ class DatabaseConstraintTests(TestCase):
             SystemSetting.objects.count(),
             FacilityOperationVersion.objects.count(),
             WeeklyPlanVersion.objects.count(),
+            WaterRecord.objects.count(),
         )
         cls.role = PermissionRole.objects.create(
             role_name="テスト職員",
@@ -678,12 +680,15 @@ class DatabaseConstraintTests(TestCase):
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
-        self.assertEqual({name for name in tables if name.startswith("core_")}, expected - {"django_migrations"})
+        self.assertEqual(
+            {name for name in tables if name.startswith("core_")},
+            expected - {"django_migrations"} | {"core_waterrecord"},
+        )
         self.assertIn("django_session", tables)
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
-        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")
@@ -3850,3 +3855,336 @@ class StaffLoginAdditionalTests(TestCase):
         response = self.client.get("/staff/")
         self.assertRedirects(response, "/staff/login/", fetch_redirect_response=False)
         self.assertNotIn("_auth_user_id", self.client.session)
+
+
+@override_settings(PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"])
+class WaterRecordViewTests(TestCase):
+    password = "Water-Record-Staff-Password-2026!"
+
+    def setUp(self):
+        self.role = PermissionRole.objects.create(
+            role_name="水分記録テスト職員ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-WATERTEST001",
+            password=self.password,
+            permission_role=self.role,
+            full_name="架空の水分記録テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        self.permission = FunctionPermission.objects.create(
+            permission_role=self.role,
+            business_function="WATER_RECORD",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.ALLOW,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+        self.facility_user = FacilityUser.objects.create(
+            full_name="架空の水分記録対象者",
+            name_kana="カクウノタイショウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=django_timezone.localdate(),
+        )
+        self.setting = SystemSetting.objects.create(
+            setting_code="WATER_CUP_STANDARD_ML",
+            setting_name="水分1杯の標準換算量",
+            setting_category="水分",
+            setting_value="200",
+            value_type="整数",
+            unit="mL",
+            is_active=True,
+        )
+        self.client.post("/staff/login/", {
+            "login_identifier": self.staff.login_identifier,
+            "password": self.password,
+        })
+
+    def _add(self, *, token=None):
+        page = self.client.get(f"/staff/water-records/{self.facility_user.pk}/")
+        self.assertEqual(page.status_code, 200)
+        match = re.search(rb'name="water_token" value="([^"]+)"', page.content)
+        token = token or (match.group(1).decode("ascii") if match else None)
+        return self.client.post(
+            f"/staff/water-records/{self.facility_user.pk}/add/",
+            {"water_token": token},
+        )
+
+    def test_single_tap_creates_one_record_with_setting_snapshot_and_audit(self):
+        response = self._add()
+        self.assertEqual(response.status_code, 302)
+        record = WaterRecord.objects.get()
+        self.assertEqual((record.cup_count, record.cup_ml), (1, 200))
+        history = OperationHistory.objects.get(target_entity="No.20")
+        self.assertEqual(history.target_record_id, str(record.pk))
+        self.assertEqual(history.operation_type, OperationHistory.OperationType.CREATE)
+        self.assertEqual(history.actor_id, self.staff.pk)
+        self.assertEqual(history.actor_type, OperationHistory.ActorType.SYSTEM_USER)
+        self.setting.setting_value = "250"
+        self.setting.save(update_fields=("setting_value",))
+        record.refresh_from_db()
+        self.assertEqual(record.cup_ml, 200)
+
+    def test_no20_has_exactly_twelve_approved_attributes_and_fk_delete_protection(self):
+        from django.db.models import BigAutoField
+
+        self.assertEqual(len(WaterRecord._meta.fields), 12)
+        self.assertIsInstance(WaterRecord._meta.pk, BigAutoField)
+        self.assertEqual(WaterRecord._meta.get_field("facility_user").remote_field.on_delete.__name__, "PROTECT")
+        self.assertEqual(WaterRecord._meta.get_field("recorded_by").remote_field.on_delete.__name__, "PROTECT")
+        self.assertEqual(WaterRecord._meta.get_field("cup_ml").null, True)
+
+    def test_conversion_setting_writer_and_water_writer_share_postgres_lock(self):
+        from .services.facility_operations import WATER_SETTING_LOCK_ID
+        from .services.water_records import WATER_SETTING_LOCK_ID as RECORD_SETTING_LOCK_ID
+
+        self.assertEqual(RECORD_SETTING_LOCK_ID, WATER_SETTING_LOCK_ID)
+
+    def test_same_single_tap_token_is_idempotent(self):
+        from .services.water_records import issue_water_cup_token
+
+        token = issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk)
+        self._add(token=token)
+        self._add(token=token)
+        self.assertEqual(WaterRecord.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.20").count(), 1)
+
+    def test_cancel_removes_only_one_record_and_writes_delete_history(self):
+        self.permission.delete_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("delete_permission",))
+        self._add()
+        self._add()
+        records = list(WaterRecord.objects.order_by("pk"))
+        response = self.client.post(
+            f"/staff/water-records/{self.facility_user.pk}/{records[0].pk}/cancel/"
+        )
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(WaterRecord.objects.filter(pk=records[0].pk).exists())
+        self.assertTrue(WaterRecord.objects.filter(pk=records[1].pk).exists())
+        history = OperationHistory.objects.get(target_entity="No.20", operation_type="削除")
+        self.assertEqual(history.change_details["before"]["cup_ml"], 200)
+        self.assertIsNone(history.change_details["after"])
+        summary = self.client.get(f"/staff/water-records/{self.facility_user.pk}/")
+        self.assertContains(summary, "合計 1杯")
+        self.assertContains(summary, "推定 200mL")
+
+    def test_record_insert_failure_does_not_leave_history(self):
+        from django.db import DatabaseError
+        from .services.water_records import WaterRecordOperationError, issue_water_cup_token, register_water_cup
+
+        token = issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk)
+        with patch("core.services.water_records.WaterRecord.objects.create", side_effect=DatabaseError("insert failed")):
+            with self.assertRaises(WaterRecordOperationError):
+                register_water_cup(SimpleNamespace(user=self.staff), self.facility_user.pk, token)
+        self.assertEqual(WaterRecord.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.20").count(), 0)
+
+    def test_cancel_audit_failure_rolls_back_deletion(self):
+        from django.db import DatabaseError
+        from .services.water_records import WaterRecordOperationError, cancel_water_record
+
+        record = WaterRecord.objects.create(
+            facility_user=self.facility_user,
+            recorded_by=self.staff,
+            cup_count=1,
+            cup_ml=200,
+        )
+        self.permission.delete_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("delete_permission",))
+        with patch("core.services.water_records._history", side_effect=DatabaseError("audit unavailable")):
+            with self.assertRaises(WaterRecordOperationError):
+                cancel_water_record(SimpleNamespace(user=self.staff), self.facility_user.pk, record.pk)
+        self.assertTrue(WaterRecord.objects.filter(pk=record.pk).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.20").count(), 0)
+
+    def test_create_only_permission_allows_add_but_never_exposes_summary_or_history(self):
+        from .services.water_records import issue_water_cup_token
+
+        self.permission.view_permission = FunctionPermission.PermissionValue.DENY
+        self.permission.save(update_fields=("view_permission",))
+        today = self.client.get("/staff/today/")
+        self.assertEqual(today.status_code, 200)
+        self.assertNotContains(today, "推定量")
+        self.assertNotContains(today, "水分記録を見る")
+        token = issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk)
+        added = self.client.post(
+            f"/staff/water-records/{self.facility_user.pk}/add/",
+            {"water_token": token},
+        )
+        self.assertEqual(added.status_code, 302)
+        self.assertEqual(WaterRecord.objects.count(), 1)
+        self.assertEqual(
+            self.client.get(f"/staff/water-records/{self.facility_user.pk}/").status_code,
+            403,
+        )
+
+    def test_missing_or_invalid_setting_and_inactive_no4_period_refuse_creation(self):
+        from .services.water_records import issue_water_cup_token
+
+        token = issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk)
+        self.setting.is_active = False
+        self.setting.save(update_fields=("is_active",))
+        self.assertEqual(self.client.get("/staff/today/").status_code, 200)
+        self.assertEqual(
+            self.client.post(
+                f"/staff/water-records/{self.facility_user.pk}/add/",
+                {"water_token": token},
+            ).status_code,
+            302,
+        )
+        self.assertEqual(WaterRecord.objects.count(), 0)
+        self.setting.is_active = True
+        self.setting.setting_value = "0"
+        self.setting.save(update_fields=("is_active", "setting_value"))
+        self.assertEqual(WaterRecord.objects.count(), 0)
+        self.setting.setting_value = "200"
+        self.setting.save(update_fields=("setting_value",))
+        self.facility_user.start_date = django_timezone.localdate() + timedelta(days=1)
+        self.facility_user.save(update_fields=("start_date",))
+        token = issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk)
+        request = SimpleNamespace(user=self.staff)
+        from .services.water_records import register_water_cup
+        from .services.water_records import WaterRecordOperationError
+        with self.assertRaises(WaterRecordOperationError):
+            register_water_cup(request, self.facility_user.pk, token)
+        self.assertEqual(WaterRecord.objects.count(), 0)
+
+    def test_no29_failure_rolls_back_record(self):
+        from .services.water_records import issue_water_cup_token, register_water_cup
+
+        token = issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk)
+        request = SimpleNamespace(user=self.staff)
+        from django.db import DatabaseError
+        from .services.water_records import WaterRecordOperationError
+        with patch("core.services.water_records._history", side_effect=DatabaseError("audit unavailable")):
+            with self.assertRaises(WaterRecordOperationError):
+                register_water_cup(request, self.facility_user.pk, token)
+        self.assertEqual(WaterRecord.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.20").count(), 0)
+
+    def test_csrf_protects_water_write_and_cancel_is_post_only(self):
+        from django.test import Client
+        from .services.water_records import issue_water_cup_token
+
+        client = Client(enforce_csrf_checks=True)
+        client.post("/staff/login/", {
+            "login_identifier": self.staff.login_identifier,
+            "password": self.password,
+        })
+        token = issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk)
+        denied = client.post(
+            f"/staff/water-records/{self.facility_user.pk}/add/", {"water_token": token}
+        )
+        self.assertEqual(denied.status_code, 403)
+        cancel_get = self.client.get(
+            f"/staff/water-records/{self.facility_user.pk}/1/cancel/"
+        )
+        self.assertEqual(cancel_get.status_code, 405)
+
+
+class WaterSettingConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.role = PermissionRole.objects.create(
+            role_name="水分設定競合テストロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-WATERCONCUR1",
+            password="Concurrency-Test-Password-1!",
+            permission_role=self.role,
+            full_name="架空の競合テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        for business_function, values in (
+            ("WATER_RECORD", {
+                "view_permission": FunctionPermission.PermissionValue.ALLOW,
+                "create_permission": FunctionPermission.PermissionValue.ALLOW,
+                "edit_permission": FunctionPermission.PermissionValue.DENY,
+                "delete_permission": FunctionPermission.PermissionValue.DENY,
+                "confirm_permission": FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                "publish_permission": FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                "manage_permission": FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            }),
+            ("BATH_RECORD_SETTING", {
+                "view_permission": FunctionPermission.PermissionValue.ALLOW,
+                "create_permission": FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                "edit_permission": FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                "delete_permission": FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                "confirm_permission": FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                "publish_permission": FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                "manage_permission": FunctionPermission.PermissionValue.ALLOW,
+            }),
+        ):
+            FunctionPermission.objects.create(permission_role=self.role, business_function=business_function, **values)
+        self.facility_user = FacilityUser.objects.create(
+            full_name="架空の競合対象者",
+            name_kana="カクウノキョウゴウタイショウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=django_timezone.localdate(),
+        )
+        SystemSetting.objects.create(
+            setting_code="WATER_CUP_STANDARD_ML",
+            setting_name="水分1杯の標準換算量",
+            setting_category="水分",
+            setting_value="200",
+            value_type="整数",
+            unit="mL",
+            is_active=True,
+        )
+
+    def test_setting_change_waits_for_record_snapshot_transaction(self):
+        from threading import Event, Thread
+        from .services.facility_operations import WATER_SETTING_LOCK_ID, save_water_cup_ml
+        from .services.water_records import issue_water_cup_token, register_water_cup
+
+        request = SimpleNamespace(user=self.staff)
+        token = issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk)
+        waiting_for_setting_lock = Event()
+        finished = Event()
+        worker_errors = []
+
+        def execute_wrapper(execute, sql, params, many, context):
+            if "pg_advisory_xact_lock" in sql.lower() and params and params[0] == WATER_SETTING_LOCK_ID:
+                waiting_for_setting_lock.set()
+            return execute(sql, params, many, context)
+
+        def add_record():
+            close_old_connections()
+            try:
+                with connection.execute_wrapper(execute_wrapper):
+                    register_water_cup(
+                        SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk)),
+                        self.facility_user.pk,
+                        token,
+                    )
+            except Exception as exc:
+                worker_errors.append(exc)
+            finally:
+                close_old_connections()
+                finished.set()
+
+        worker = Thread(target=add_record)
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_xact_lock(%s)", [WATER_SETTING_LOCK_ID])
+            worker.start()
+            self.assertTrue(waiting_for_setting_lock.wait(5), "record writer never attempted the shared setting lock")
+            self.assertFalse(finished.wait(0.25), "record writer bypassed the setting transaction lock")
+            save_water_cup_ml(request, "250")
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive(), "record writer remained blocked after setting transaction committed")
+        self.assertEqual(worker_errors, [])
+        record = WaterRecord.objects.get(facility_user=self.facility_user)
+        self.assertEqual(record.cup_ml, 250)

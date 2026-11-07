@@ -22,6 +22,7 @@
       {% if can_manage_operation_settings %}<p><a href="{% url 'facility-operation-settings' %}">施設運営設定</a></p>{% endif %}
       {% if can_manage_bath_settings %}<p><a href="{% url 'water-cup-setting' %}">入浴・記録設定（水分換算量）</a></p>{% endif %}
       {% if can_view_facility_users %}<p><a href="{% url 'facility-user-list' %}">施設利用者管理</a></p>{% elif can_create_facility_users %}<p><a href="{% url 'facility-user-new' %}">施設利用者登録</a></p>{% endif %}
+      {% if can_access_a1 %}<p><a href="{% url 'today-facility-users' %}">本日の利用者一覧</a></p>{% endif %}
     </nav>
     <form method="post" action="{% url 'staff-logout' %}">
       {% csrf_token %}

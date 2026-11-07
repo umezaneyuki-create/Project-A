@@ -29,7 +29,7 @@ from core.forms import (
     WeeklyPlanReviewForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, OperationHistory, PermissionRole, SystemSetting, SystemUser, WeeklyPlanVersion
+from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, OperationHistory, PermissionRole, SystemSetting, SystemUser, WaterRecord, WeeklyPlanVersion
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
     DuplicateStaffCandidates,
@@ -76,9 +76,30 @@ from core.services.temporary_password_change import (
     PasswordChangeOutcome,
     change_temporary_password,
 )
+from core.services.water_records import (
+    WaterRecordOperationError,
+    cancel_water_record,
+    current_water_cup_ml,
+    issue_water_cup_token,
+    register_water_cup,
+    water_day_summary,
+)
 
 
 WEEKLY_PLAN_REVIEW_SALT = "project-a.weekly-plan-initial-review"
+A1_BUSINESS_FUNCTIONS = (
+    "HEALTH_RECORD", "BATH_RECORD", "MEAL_RECORD", "WATER_RECORD",
+    "ACTIVITY_RECORD", "ACTIVITY_OBSERVATION", "OTHER_RECORD", "PHOTO_MANAGE",
+)
+PERMISSION_FIELD_OPERATIONS = {
+    "view_permission": "view",
+    "create_permission": "create",
+    "edit_permission": "edit",
+    "delete_permission": "delete",
+    "confirm_permission": "confirm",
+    "publish_permission": "publish",
+    "manage_permission": "manage",
+}
 
 
 GENERIC_CREDENTIAL_ERROR = "ログインIDまたは一時パスワードを確認し、もう一度お試しください。"
@@ -104,7 +125,16 @@ def _staff_home_links(request):
         "can_manage_bath_settings": _can(request, "BATH_RECORD_SETTING", "manage"),
         "can_view_facility_users": _can(request, "CLIENT_MANAGE", "view"),
         "can_create_facility_users": _can(request, "CLIENT_MANAGE", "create"),
+        "can_access_a1": _has_a1_access(request),
     }
+
+
+def _has_a1_access(request):
+    return any(
+        _can(request, business_function, PERMISSION_FIELD_OPERATIONS[field])
+        for business_function in A1_BUSINESS_FUNCTIONS
+        for field in APPLICABLE_OPERATIONS.get(business_function, ())
+    )
 
 
 @require_http_methods(["GET", "POST"])
@@ -457,6 +487,100 @@ def facility_user_start_date(request, facility_user_id):
         "is_new": False,
         **_facility_user_detail_context(request, facility_user, start_form=form, message=message),
     })
+
+
+@require_http_methods(["GET"])
+def today_facility_users(request):
+    if not _has_a1_access(request):
+        raise PermissionDenied("A-1の日中業務を表示する権限がありません。")
+    can_create_water = _can(request, "WATER_RECORD", "create")
+    can_view_water = _can(request, "WATER_RECORD", "view")
+    cup_ml = current_water_cup_ml()
+    target_date = timezone.localdate()
+    rows = []
+    for facility_user in FacilityUser.objects.all().order_by("name_kana", "full_name", "pk"):
+        if derive_facility_user_status(facility_user, target_date) != "利用中":
+            continue
+        summary = water_day_summary(facility_user, target_date) if can_view_water else None
+        rows.append({
+            "facility_user": facility_user,
+            "water_summary": summary,
+            "water_token": issue_water_cup_token(actor_id=request.user.pk, facility_user_id=facility_user.pk)
+            if can_create_water and cup_ml is not None else None,
+        })
+    result_messages = {
+        "saved": "水分1杯を記録しました。",
+        "duplicate": "この送信操作は処理済みです。二重登録はしていません。",
+        "error": "水分を記録できませんでした。対象利用者・利用期間・換算量設定を確認してください。",
+    }
+    return render(request, "core/today_facility_users.html", {
+        "rows": rows,
+        "today": target_date,
+        "cup_ml": cup_ml,
+        "can_create_water": can_create_water,
+        "can_view_water": can_view_water,
+        "can_view_health": _can(request, "HEALTH_RECORD", "view"),
+        "can_create_health": _can(request, "HEALTH_RECORD", "create"),
+        "result_message": result_messages.get(request.GET.get("result")),
+        "setting_message": "水分1杯の換算量が未設定または無効です。初回登録または設定確認を行ってください。" if cup_ml is None else None,
+    })
+
+
+@require_http_methods(["GET"])
+def water_record_list(request, facility_user_id):
+    if not _can(request, "WATER_RECORD", "view"):
+        raise PermissionDenied("水分記録を閲覧する権限がありません。")
+    facility_user = get_object_or_404(FacilityUser, pk=facility_user_id)
+    if derive_facility_user_status(facility_user, timezone.localdate()) != "利用中":
+        raise PermissionDenied("本日のNo.4利用可能期間外の利用者記録は表示できません。")
+    summary = water_day_summary(facility_user)
+    cup_ml = current_water_cup_ml()
+    result_messages = {
+        "saved": "水分1杯を記録しました。",
+        "duplicate": "この送信操作は処理済みです。二重登録はしていません。",
+        "cancelled": "水分記録1件を取り消しました。",
+        "error": "水分記録を処理できませんでした。利用期間・換算量設定・権限を確認してください。",
+    }
+    return render(request, "core/water_record_list.html", {
+        "facility_user": facility_user,
+        "today": timezone.localdate(),
+        "cup_ml": cup_ml,
+        "summary": summary,
+        "can_create_water": _can(request, "WATER_RECORD", "create"),
+        "can_delete_water": _can(request, "WATER_RECORD", "delete"),
+        "water_token": issue_water_cup_token(actor_id=request.user.pk, facility_user_id=facility_user.pk)
+        if _can(request, "WATER_RECORD", "create") and cup_ml is not None else None,
+        "result_message": result_messages.get(request.GET.get("result")),
+        "setting_message": "水分1杯の換算量が未設定または無効です。換算量を設定するまで杯数記録はできません。" if cup_ml is None else None,
+    })
+
+
+@require_POST
+def water_record_add(request, facility_user_id):
+    if not _can(request, "WATER_RECORD", "create"):
+        raise PermissionDenied("水分記録を作成する権限がありません。")
+    try:
+        result = register_water_cup(request, facility_user_id, request.POST.get("water_token", ""))
+        result_code = "saved" if result.created else "duplicate"
+    except WaterRecordOperationError:
+        result_code = "error"
+    if _can(request, "WATER_RECORD", "view"):
+        return redirect(f"/staff/water-records/{facility_user_id}/?result={result_code}")
+    return redirect(f"/staff/today/?result={result_code}")
+
+
+@require_POST
+def water_record_cancel(request, facility_user_id, record_id):
+    if not _can(request, "WATER_RECORD", "delete"):
+        raise PermissionDenied("水分記録を取り消す権限がありません。")
+    try:
+        cancel_water_record(request, facility_user_id, record_id)
+        result_code = "cancelled"
+    except WaterRecordOperationError:
+        result_code = "error"
+    if _can(request, "WATER_RECORD", "view"):
+        return redirect(f"/staff/water-records/{facility_user_id}/?result={result_code}")
+    return redirect(f"/staff/today/?result={result_code}")
 
 
 @require_http_methods(["GET", "POST"])

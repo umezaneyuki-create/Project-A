@@ -63,7 +63,7 @@ ASGI_APPLICATION = "config.asgi.application"
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": "project_a_dev",
+        "NAME": os.environ.get("PROJECT_A_DB_NAME", "project_a_dev"),
         "USER": "project_a_dev",
         "PASSWORD": DB_PASSWORD,
         "HOST": "127.0.0.1",

@@ -20,12 +20,20 @@ from core.views import (
     facility_user_detail,
     facility_user_weekly_plan_new,
     facility_user_start_date,
+    today_facility_users,
+    water_record_list,
+    water_record_add,
+    water_record_cancel,
 )
 
 
 urlpatterns = [
     path("staff/login/", staff_login, name="staff-login"),
     path("staff/", staff_home, name="staff-home"),
+    path("staff/today/", today_facility_users, name="today-facility-users"),
+    path("staff/water-records/<int:facility_user_id>/", water_record_list, name="water-record-list"),
+    path("staff/water-records/<int:facility_user_id>/add/", water_record_add, name="water-record-add"),
+    path("staff/water-records/<int:facility_user_id>/<int:record_id>/cancel/", water_record_cancel, name="water-record-cancel"),
     path("staff/logout/", staff_logout, name="staff-logout"),
     path("staff/accounts/", staff_account_list, name="staff-account-list"),
     path("staff/accounts/new/", staff_account_new, name="staff-account-new"),

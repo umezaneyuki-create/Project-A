@@ -4,6 +4,7 @@ from django.db import models
 from django.db.models import F, Q, Value
 from django.db.models.functions import Trim
 from django.db.models.lookups import Exact
+from django.utils import timezone
 
 from .managers import SystemUserManager
 
@@ -631,3 +632,95 @@ class SystemSetting(models.Model):
     class Meta:
         verbose_name = "システム設定"
         verbose_name_plural = "システム設定"
+
+
+class WaterRecord(models.Model):
+    """No.20: one water provision or water-related note per record."""
+
+    class NotePublishStatus(models.TextChoices):
+        PUBLISHED = "公開", "公開"
+        PRIVATE = "非公開", "非公開"
+
+    class NoteConfirmationStatus(models.TextChoices):
+        UNCONFIRMED = "未確認", "未確認"
+        CONFIRMED = "確認済み", "確認済み"
+
+    facility_user = models.ForeignKey(
+        FacilityUser, on_delete=models.PROTECT, related_name="water_records", verbose_name="施設利用者ID"
+    )
+    recorded_by = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, related_name="water_records", verbose_name="記録職員ID"
+    )
+    cup_count = models.PositiveIntegerField(null=True, blank=True, verbose_name="提供杯数")
+    cup_ml = models.PositiveSmallIntegerField(null=True, blank=True, verbose_name="1杯換算量")
+    drink_type = models.TextField(blank=True, verbose_name="飲料種別")
+    special_note = models.TextField(blank=True, verbose_name="特記事項")
+    note_publish_status = models.CharField(
+        max_length=3, choices=NotePublishStatus, null=True, blank=True, verbose_name="特記事項公開状態"
+    )
+    note_confirmation_status = models.CharField(
+        max_length=4, choices=NoteConfirmationStatus, null=True, blank=True, verbose_name="特記事項確認状態"
+    )
+    note_confirmed_by = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="confirmed_water_records", verbose_name="特記事項確認職員ID",
+    )
+    note_confirmed_at = models.DateTimeField(null=True, blank=True, verbose_name="特記事項確認日時")
+    created_at = models.DateTimeField(default=timezone.now, verbose_name="作成日時")
+
+    class Meta:
+        verbose_name = "水分記録"
+        verbose_name_plural = "水分記録"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(cup_count__isnull=True) | Q(cup_count__gte=1),
+                name="core_water_cup_count_positive",
+            ),
+            models.CheckConstraint(
+                condition=(Q(cup_ml__isnull=True) | Q(cup_ml__gte=1, cup_ml__lte=1000)),
+                name="core_water_cup_ml_range",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(cup_count__isnull=True, cup_ml__isnull=True)
+                    | Q(cup_count__isnull=False, cup_ml__isnull=False)
+                ),
+                name="core_water_cups_require_conversion",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~Exact(Trim("special_note"), Value(""))
+                    | Q(cup_count__isnull=False)
+                ),
+                name="core_water_note_or_cups_required",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(
+                        special_note="",
+                        note_publish_status__isnull=True,
+                        note_confirmation_status__isnull=True,
+                        note_confirmed_by__isnull=True,
+                        note_confirmed_at__isnull=True,
+                    )
+                    | (
+                        ~Exact(Trim("special_note"), Value(""))
+                        & Q(note_publish_status__in=("公開", "非公開"))
+                        & (
+                            Q(
+                                note_confirmation_status="未確認",
+                                note_confirmed_by__isnull=True,
+                                note_confirmed_at__isnull=True,
+                            )
+                            | Q(
+                                note_confirmation_status="確認済み",
+                                note_confirmed_by__isnull=False,
+                                note_confirmed_at__isnull=False,
+                            )
+                        )
+                    )
+                ),
+                name="core_water_note_review_metadata",
+            ),
+        ]
+        indexes = [models.Index(fields=("facility_user", "created_at"), name="core_water_user_created_idx")]

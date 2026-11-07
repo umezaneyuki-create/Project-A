@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本日の利用者 | Project A</title>
+</head>
+<body>
+  <main>
+    <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
+    <h1>本日の利用者</h1>
+    <p>{{ today|date:"Y年n月j日" }}</p>
+    {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
+    {% if setting_message %}<p role="status">{{ setting_message }}</p>{% endif %}
+    <nav aria-label="日中業務">
+      <span>健康</span> · <span>水分＋</span> · <span>気づき</span> · <span>写真</span>
+    </nav>
+    {% if rows %}
+      <ul>
+      {% for row in rows %}
+        <li>
+          <h2>{{ row.facility_user.full_name }}</h2>
+          {% if can_view_water %}
+            <p>水分：{{ row.water_summary.cup_count }}杯{% if row.water_summary.last_water %} · 最終 {{ row.water_summary.last_water.created_at|date:"H:i" }}{% endif %}</p>
+            <p>推定量：{{ row.water_summary.estimated_ml }}mL</p>
+            <p><a href="{% url 'water-record-list' row.facility_user.pk %}">水分記録を見る</a></p>
+          {% endif %}
+          {% if can_create_water %}
+            {% if row.water_token %}
+              <form method="post" action="{% url 'water-record-add' row.facility_user.pk %}">
+                {% csrf_token %}
+                <input type="hidden" name="water_token" value="{{ row.water_token }}">
+                <button type="submit">水分＋1杯{% if cup_ml %}（{{ cup_ml }}mL）{% endif %}</button>
+              </form>
+            {% else %}<button type="button" disabled>水分＋1杯（設定確認が必要）</button>{% endif %}
+          {% endif %}
+        </li>
+      {% endfor %}
+      </ul>
+    {% else %}<p>本日の利用期間に該当する利用者はいません。</p>{% endif %}
+  </main>
+</body>
+</html>
