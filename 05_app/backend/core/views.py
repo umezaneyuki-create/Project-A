@@ -1,6 +1,7 @@
 """Small public views for the current staff credential setup flow."""
 
 from django.core.exceptions import PermissionDenied
+from datetime import date, timedelta
 from django.core.paginator import Paginator
 from django.core import signing
 from django.shortcuts import get_object_or_404, redirect, render
@@ -10,6 +11,9 @@ from django.utils import timezone
 from core.forms import (
     CredentialManagementForm,
     FacilityOperationInitialForm,
+    HealthMeasurementForm,
+    HealthMeasurementCorrectionForm,
+    HealthThresholdForm,
     FacilityUserCreateForm,
     FacilityUserListForm,
     FacilityUserStartDateForm,
@@ -29,7 +33,7 @@ from core.forms import (
     WeeklyPlanReviewForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, OperationHistory, PermissionRole, SystemSetting, SystemUser, WaterRecord, WeeklyPlanVersion
+from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, WaterRecord, WeeklyPlanVersion
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
     DuplicateStaffCandidates,
@@ -63,6 +67,8 @@ from core.services.facility_operations import (
     register_initial_operation_version,
     register_weekly_plan,
     save_water_cup_ml,
+    health_threshold_settings,
+    save_health_thresholds,
 )
 from core.services.facility_user_management import (
     FacilityUserOperationError,
@@ -83,6 +89,23 @@ from core.services.water_records import (
     issue_water_cup_token,
     register_water_cup,
     water_day_summary,
+)
+from core.services.health_records import (
+    HealthRecordOperationError,
+    health_measurements_for_day,
+    issue_health_measurement_token,
+    register_health_measurement,
+    adopt_health_measurement,
+    bulk_adopt_health_measurements,
+    health_record_adoption_state,
+    issue_health_adoption_token,
+    measurement_adoption_label,
+    health_measurement_review_flags,
+    issue_health_record_operation_token,
+    correct_health_measurement,
+    change_health_measurement_source,
+    delete_health_measurement,
+    delete_empty_health_record,
 )
 
 
@@ -216,20 +239,40 @@ def facility_operation_settings(request):
 @require_http_methods(["GET", "POST"])
 def water_cup_setting(request):
     setting = SystemSetting.objects.filter(setting_code=WATER_CUP_ML_CODE, is_active=True).first()
+    health_values = health_threshold_settings()
+    health_form = HealthThresholdForm(initial=health_values)
     if request.method == "GET":
         _require_screen_permission(request, "BATH_RECORD_SETTING", "view")
         form = WaterCupSettingForm(initial={"milliliters": setting.setting_value} if setting else None)
-        return render(request, "core/water_cup_setting.html", {"form": form, "setting": setting})
-    form = WaterCupSettingForm(request.POST)
-    if form.is_valid():
-        try:
-            save_water_cup_ml(request, form.cleaned_data["milliliters"])
-            return redirect("water-cup-setting")
-        except FacilityOperationError as exc:
-            form.add_error(None, str(exc))
-    elif not _can(request, "BATH_RECORD_SETTING", "manage"):
+        return render(request, "core/water_cup_setting.html", {
+            "form": form, "setting": setting, "health_form": health_form,
+            "health_values": health_values, "can_manage_settings": _can(request, "BATH_RECORD_SETTING", "manage"),
+        })
+    if not _can(request, "BATH_RECORD_SETTING", "manage"):
         raise PermissionDenied("この操作を実行する権限がありません。")
-    return render(request, "core/water_cup_setting.html", {"form": form, "setting": setting})
+    if request.POST.get("setting_action") == "health":
+        health_form = HealthThresholdForm(request.POST)
+        if health_form.is_valid():
+            try:
+                save_health_thresholds(request, {
+                    key: health_form.cleaned_data[key] for key in health_threshold_settings()
+                })
+                return redirect("water-cup-setting")
+            except FacilityOperationError as exc:
+                health_form.add_error(None, str(exc))
+        form = WaterCupSettingForm(initial={"milliliters": setting.setting_value} if setting else None)
+    else:
+        form = WaterCupSettingForm(request.POST)
+        if form.is_valid():
+            try:
+                save_water_cup_ml(request, form.cleaned_data["milliliters"])
+                return redirect("water-cup-setting")
+            except FacilityOperationError as exc:
+                form.add_error(None, str(exc))
+    return render(request, "core/water_cup_setting.html", {
+        "form": form, "setting": setting, "health_form": health_form,
+        "health_values": health_values, "can_manage_settings": True,
+    })
 
 
 def _facility_user_detail_context(
@@ -507,6 +550,7 @@ def today_facility_users(request):
             "water_summary": summary,
             "water_token": issue_water_cup_token(actor_id=request.user.pk, facility_user_id=facility_user.pk)
             if can_create_water and cup_ml is not None else None,
+            "can_access_health": _can(request, "HEALTH_RECORD", "view") or _can(request, "HEALTH_RECORD", "create"),
         })
     result_messages = {
         "saved": "水分1杯を記録しました。",
@@ -523,6 +567,227 @@ def today_facility_users(request):
         "can_create_health": _can(request, "HEALTH_RECORD", "create"),
         "result_message": result_messages.get(request.GET.get("result")),
         "setting_message": "水分1杯の換算量が未設定または無効です。初回登録または設定確認を行ってください。" if cup_ml is None else None,
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def health_measurements(request, facility_user_id):
+    can_view = _can(request, "HEALTH_RECORD", "view")
+    can_create = _can(request, "HEALTH_RECORD", "create")
+    can_edit = _can(request, "HEALTH_RECORD", "edit")
+    can_delete = _can(request, "HEALTH_RECORD", "delete")
+    can_confirm = _can(request, "HEALTH_RECORD", "confirm")
+    if not (can_view or can_create or can_edit or can_delete or can_confirm):
+        raise PermissionDenied("健康測定を利用する権限がありません。")
+
+    raw_date = request.POST.get("target_date") if request.method == "POST" else request.GET.get("date")
+    if raw_date:
+        try:
+            target_date = date.fromisoformat(raw_date)
+        except (TypeError, ValueError):
+            raise PermissionDenied("対象日を確認できません。")
+    else:
+        target_date = timezone.localdate()
+    facility_user = get_object_or_404(FacilityUser, pk=facility_user_id)
+    if derive_facility_user_status(facility_user, target_date) != "利用中":
+        raise PermissionDenied("対象日はNo.4の利用可能期間外です。")
+
+    form = HealthMeasurementForm(initial={"measured_at": timezone.localtime().replace(second=0, microsecond=0)}) if can_create else None
+    token = issue_health_measurement_token(
+        actor_id=request.user.pk, facility_user_id=facility_user.pk, target_date=target_date
+    ) if can_create else None
+    result_code = request.GET.get("result")
+    message = {
+        "saved": "健康測定を記録しました。",
+        "duplicate": "この送信操作は処理済みです。二重登録はしていません。",
+        "confirmed": "確定値を採用し、確認履歴を記録しました。",
+        "confirm_error": "確認・採用できませんでした。画面を再読み込みして対象と権限を確認してください。",
+        "error": "健康測定を記録できませんでした。権限・対象日・入力内容を確認してください。",
+        "operation_saved": "健康記録の操作を保存し、変更履歴を記録しました。",
+        "operation_error": "操作を完了できませんでした。権限・対象・理由・最新状態を確認してください。",
+    }.get(result_code)
+
+    if request.method == "POST":
+        health_action = request.POST.get("health_action")
+        if health_action in {"correct_measurement", "replace_source", "release_source", "delete_measurement", "delete_health_record"}:
+            if not can_view:
+                raise PermissionDenied("健康記録を閲覧する権限がありません。")
+            try:
+                if health_action in {"release_source", "delete_measurement", "delete_health_record"} and request.POST.get("confirm_action") != "yes":
+                    raise HealthRecordOperationError("確認チェックが必要です。")
+                action_token = request.POST.get("operation_token", "")
+                record = HealthRecord.objects.get(facility_user=facility_user, target_date=target_date)
+                if health_action == "correct_measurement":
+                    form = HealthMeasurementCorrectionForm(request.POST)
+                    if not form.is_valid():
+                        raise HealthRecordOperationError("訂正値を確認してください。")
+                    correct_health_measurement(request, health_record_id=record.pk,
+                        measurement_id=int(request.POST.get("measurement_id", "")), token=action_token,
+                        values=form.cleaned_data, reason=form.cleaned_data.get("reason", ""))
+                elif health_action == "replace_source":
+                    change_health_measurement_source(request, health_record_id=record.pk,
+                        measurement_id=int(request.POST.get("measurement_id", "")), group=request.POST.get("group", ""),
+                        action="replace", token=action_token, replacement_id=int(request.POST.get("replacement_id", "")),
+                        reason=request.POST.get("reason", ""))
+                elif health_action == "release_source":
+                    change_health_measurement_source(request, health_record_id=record.pk,
+                        measurement_id=int(request.POST.get("measurement_id", "")), group=request.POST.get("group", ""),
+                        action="release", token=action_token, reason=request.POST.get("reason", ""))
+                elif health_action == "delete_measurement":
+                    delete_health_measurement(request, health_record_id=record.pk,
+                        measurement_id=int(request.POST.get("measurement_id", "")), token=action_token,
+                        reason=request.POST.get("reason", ""))
+                else:
+                    delete_empty_health_record(request, health_record_id=record.pk, token=action_token,
+                                               reason=request.POST.get("reason", ""))
+                result_code = "operation_saved"
+            except (HealthRecord.DoesNotExist, HealthMeasurementRecord.DoesNotExist, ValueError, HealthRecordOperationError):
+                result_code = "operation_error"
+            return redirect(f"/staff/facility-users/{facility_user.pk}/health/?date={target_date.isoformat()}&result={result_code}")
+        if request.POST.get("health_action") == "bulk_adopt":
+            if not can_view or not _can(request, "HEALTH_RECORD", "confirm"):
+                raise PermissionDenied("健康記録を閲覧・確認する権限がありません。")
+            selections = []
+            try:
+                for raw in request.POST.getlist("bulk_item"):
+                    record_id, measurement_id, group, token = raw.split("|", 3)
+                    selections.append((record_id, measurement_id, group, token))
+                bulk_adopt_health_measurements(request, selections)
+                result_code = "confirmed"
+            except (ValueError, HealthRecordOperationError):
+                result_code = "confirm_error"
+            return redirect(f"/staff/facility-users/{facility_user.pk}/health/?date={target_date.isoformat()}&result={result_code}")
+        if request.POST.get("health_action") == "adopt":
+            if not can_view or not _can(request, "HEALTH_RECORD", "confirm"):
+                raise PermissionDenied("健康記録を閲覧・確認する権限がありません。")
+            try:
+                record = HealthRecord.objects.get(facility_user=facility_user, target_date=target_date)
+                adopt_health_measurement(
+                    request, health_record_id=record.pk,
+                    measurement_id=int(request.POST.get("measurement_id", "")),
+                    group=request.POST.get("group", ""), token=request.POST.get("adoption_token", ""),
+                )
+                result_code = "confirmed"
+            except (HealthRecord.DoesNotExist, ValueError, HealthRecordOperationError):
+                result_code = "confirm_error"
+            return redirect(f"/staff/facility-users/{facility_user.pk}/health/?date={target_date.isoformat()}&result={result_code}")
+        if not can_create:
+            raise PermissionDenied("健康測定を記録する権限がありません。")
+        form = HealthMeasurementForm(request.POST)
+        token = request.POST.get("health_token", "")
+        if form.is_valid():
+            try:
+                result = register_health_measurement(
+                    request,
+                    facility_user.pk,
+                    target_date,
+                    form.cleaned_data,
+                    token,
+                )
+                result_code = "saved" if result.created else "duplicate"
+            except HealthRecordOperationError:
+                result_code = "error"
+            if can_view:
+                return redirect(f"/staff/facility-users/{facility_user.pk}/health/?date={target_date.isoformat()}&result={result_code}")
+            return redirect("/staff/today/?result=health_saved")
+
+    history = health_measurements_for_day(facility_user, target_date) if can_view else ()
+    health_record = HealthRecord.objects.filter(facility_user=facility_user, target_date=target_date).first() if can_view else None
+    adoption_state = health_record_adoption_state(health_record) if can_view else None
+    thresholds = health_threshold_settings() if can_view else {}
+    can_confirm = can_view and can_confirm
+    measurement_rows = []
+    bulk_candidates = []
+    bulk_ineligible_reasons = []
+    group_fields = {
+        "temperature": ("temperature",),
+        "blood_pressure": ("systolic_blood_pressure", "diastolic_blood_pressure"),
+        "pulse": ("pulse",), "oxygen_saturation": ("oxygen_saturation",),
+    }
+    group_labels = {"temperature": "体温", "blood_pressure": "血圧", "pulse": "脈拍", "oxygen_saturation": "SpO₂"}
+    source_fields = {
+        "temperature": "confirmed_temperature_source_id", "blood_pressure": "confirmed_blood_pressure_source_id",
+        "pulse": "confirmed_pulse_source_id", "oxygen_saturation": "confirmed_oxygen_saturation_source_id",
+    }
+    flag_labels = {"temperature": "体温", "blood_pressure": "血圧（収縮期・拡張期のいずれか）",
+                   "pulse": "脈拍", "oxygen_saturation": "SpO₂"}
+    for item in history:
+        flags = health_measurement_review_flags(item, thresholds)
+        measurement_rows.append({
+            "item": item,
+            "adoption_label": measurement_adoption_label(health_record, item),
+            "review_flags": flags,
+            "review_reasons": [flag_labels[flag] for flag in flags],
+            "adoption_tokens": {
+                group: issue_health_adoption_token(actor_id=request.user.pk, health_record=health_record,
+                                                   measurement=item, group=group)
+                for group, value_fields in {
+                    "temperature": ("temperature",), "blood_pressure": ("systolic_blood_pressure", "diastolic_blood_pressure"),
+                    "pulse": ("pulse",), "oxygen_saturation": ("oxygen_saturation",),
+                }.items() if can_confirm and all(getattr(item, field) is not None for field in value_fields)
+            },
+            "operation_tokens": {
+                operation: issue_health_record_operation_token(actor_id=request.user.pk, health_record=health_record,
+                    measurement=item, operation=operation)
+                for operation, allowed in (("correct", can_edit), ("delete_measurement", can_delete))
+                if health_record and allowed
+            },
+            "source_operations": [
+                {"group": group, "label": group_labels[group],
+                 "replace_token": issue_health_record_operation_token(actor_id=request.user.pk, health_record=health_record,
+                    measurement=item, operation="replace"),
+                 "release_token": issue_health_record_operation_token(actor_id=request.user.pk, health_record=health_record,
+                    measurement=item, operation="release"),
+                 "replacements": [candidate for candidate in history if candidate.pk != item.pk and
+                    all(getattr(candidate, field) is not None for field in group_fields[group])]
+                }
+                for group in source_fields if can_confirm and health_record and getattr(health_record, source_fields[group]) == item.pk
+            ],
+        })
+        if can_confirm and health_record:
+            for group, value_fields in group_fields.items():
+                if (all(getattr(item, field) is not None for field in value_fields)
+                        and group not in flags
+                        and getattr(health_record, source_fields[group]) is None):
+                    bulk_candidates.append({
+                        "label": f"{item.measured_at:%H:%M} No.17 #{item.pk}・{group_labels[group]}",
+                        "value": f"{health_record.pk}|{item.pk}|{group}|" + issue_health_adoption_token(
+                            actor_id=request.user.pk, health_record=health_record, measurement=item, group=group
+                        ),
+                    })
+    if can_confirm and health_record:
+        any_measurement = list(history)
+        for group, value_fields in group_fields.items():
+            if getattr(health_record, source_fields[group]) is not None:
+                bulk_ineligible_reasons.append(f"{group_labels[group]}：現在採用済みのため一括上書きしません")
+            elif not any(all(getattr(row, field) is not None for field in value_fields) for row in any_measurement):
+                bulk_ineligible_reasons.append(f"{group_labels[group]}：該当する測定値がありません")
+            elif any(group in health_measurement_review_flags(row, thresholds) and all(
+                    getattr(row, field) is not None for field in value_fields) for row in any_measurement):
+                bulk_ineligible_reasons.append(f"{group_labels[group]}：基準値に該当する要確認値は一括対象外です")
+    return render(request, "core/health_measurements.html", {
+        "facility_user": facility_user,
+        "target_date": target_date,
+        "is_past_day": target_date < timezone.localdate(),
+        "can_view_health": can_view,
+        "can_create_health": can_create,
+        "measurements": measurement_rows,
+        "health_record": health_record,
+        "adoption_state": adoption_state,
+        "can_confirm_health": can_confirm,
+        "bulk_candidates": bulk_candidates,
+        "bulk_ineligible_reasons": bulk_ineligible_reasons,
+        "form": form,
+        "health_token": token,
+        "message": message,
+        "previous_date": target_date - timedelta(days=1),
+        "next_date": target_date + timedelta(days=1),
+        "today": timezone.localdate(),
+        "can_edit_health": can_view and can_edit,
+        "can_delete_health": can_view and can_delete,
+        "delete_health_record_token": issue_health_record_operation_token(actor_id=request.user.pk,
+            health_record=health_record, measurement=None, operation="delete_health_record")
+            if can_view and can_delete and health_record else None,
     })
 
 

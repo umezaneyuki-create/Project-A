@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>健康測定 | Project A</title>
+</head>
+<body>
+  <main>
+    <p><a href="{% url 'today-facility-users' %}">本日の利用者一覧へ戻る</a></p>
+    <h1>{{ facility_user.full_name }}さんの健康測定</h1>
+    <p>{{ target_date|date:"Y年n月j日" }}{% if is_past_day %}（過去日）{% else %}（当日）{% endif %}</p>
+    <nav aria-label="測定対象日">
+      <a href="?date={{ previous_date|date:'Y-m-d' }}">前日</a>
+      {% if next_date <= today %}<a href="?date={{ next_date|date:'Y-m-d' }}">翌日</a>{% endif %}
+    </nav>
+    {% if message %}<p role="status">{{ message }}</p>{% endif %}
+    {% if can_create_health %}
+      <h2>測定値を登録</h2>
+      <form method="post">
+        {% csrf_token %}
+        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+        <input type="hidden" name="health_token" value="{{ health_token }}">
+        {{ form.as_p }}
+        <button type="submit">記録する</button>
+      </form>
+    {% endif %}
+    {% if can_view_health %}
+      <h2>No.16 確定値</h2>
+      {% if health_record %}
+        <p>全体の確認状態：{{ adoption_state.confirmation_status }}（最終確認：{% if health_record.confirmed_by %}{{ health_record.confirmed_by.full_name }} {{ health_record.confirmed_at|date:"Y-m-d H:i" }}{% else %}未確認{% endif %}）</p>
+        <ul>
+          <li>体温：{{ health_record.confirmed_temperature|default:"－" }}{% if health_record.confirmed_temperature_source_id %}（No.17 #{{ health_record.confirmed_temperature_source_id }}）{% endif %}</li>
+          <li>血圧：{% if health_record.confirmed_systolic_blood_pressure is not None %}{{ health_record.confirmed_systolic_blood_pressure }}/{{ health_record.confirmed_diastolic_blood_pressure }}{% else %}－{% endif %}{% if health_record.confirmed_blood_pressure_source_id %}（No.17 #{{ health_record.confirmed_blood_pressure_source_id }}）{% endif %}</li>
+          <li>脈拍：{{ health_record.confirmed_pulse|default:"－" }}{% if health_record.confirmed_pulse_source_id %}（No.17 #{{ health_record.confirmed_pulse_source_id }}）{% endif %}</li>
+          <li>SpO₂：{{ health_record.confirmed_oxygen_saturation|default:"－" }}{% if health_record.confirmed_oxygen_saturation_source_id %}（No.17 #{{ health_record.confirmed_oxygen_saturation_source_id }}）{% endif %}</li>
+        </ul>
+        {% if can_delete_health and not measurements %}
+          <form method="post">
+            {% csrf_token %}
+            <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+            <input type="hidden" name="health_action" value="delete_health_record">
+            <input type="hidden" name="operation_token" value="{{ delete_health_record_token }}">
+            <label>誤登録理由 <input name="reason" required maxlength="500"></label>
+            <label><input type="checkbox" name="confirm_action" value="yes" required> 確定値・測定記録・関連情報がないことを確認してNo.16を削除します</label>
+            <button type="submit">No.16誤登録を削除</button>
+          </form>
+        {% endif %}
+      {% else %}<p>No.16確定値はまだありません。</p>{% endif %}
+      <h2>測定履歴</h2>
+      {% if measurements %}
+        <ol>
+        {% for row in measurements %}{% with item=row.item %}
+          <li>
+            {{ item.measured_at|date:"Y-m-d H:i" }} · {{ item.measured_by.full_name }}
+            · 採用状態：{{ row.adoption_label }}
+            {% if row.review_flags %}<strong>要確認（{{ row.review_reasons|join:'、' }}）</strong>{% endif %}
+            {% if item.temperature is not None %} · 体温 {{ item.temperature }}℃{% endif %}
+            {% if item.systolic_blood_pressure is not None %} · 血圧 {{ item.systolic_blood_pressure }}/{{ item.diastolic_blood_pressure }}mmHg{% endif %}
+            {% if item.pulse is not None %} · 脈拍 {{ item.pulse }}回/分{% endif %}
+            {% if item.oxygen_saturation is not None %} · SpO₂ {{ item.oxygen_saturation }}％{% endif %}
+            {% if item.weight is not None %} · 体重 {{ item.weight }}kg{% endif %}
+            {% if item.height is not None %} · 身長 {{ item.height }}cm{% endif %}
+            {% if can_edit_health and row.operation_tokens.correct %}
+              <details><summary>No.17を訂正</summary>
+                <form method="post">
+                  {% csrf_token %}
+                  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+                  <input type="hidden" name="health_action" value="correct_measurement">
+                  <input type="hidden" name="measurement_id" value="{{ item.pk }}">
+                  <input type="hidden" name="operation_token" value="{{ row.operation_tokens.correct }}">
+                  <label>体温 <input name="temperature" value="{{ item.temperature|default_if_none:'' }}"></label>
+                  <label>収縮期血圧 <input name="systolic_blood_pressure" value="{{ item.systolic_blood_pressure|default_if_none:'' }}"></label>
+                  <label>拡張期血圧 <input name="diastolic_blood_pressure" value="{{ item.diastolic_blood_pressure|default_if_none:'' }}"></label>
+                  <label>脈拍 <input name="pulse" value="{{ item.pulse|default_if_none:'' }}"></label>
+                  <label>SpO₂ <input name="oxygen_saturation" value="{{ item.oxygen_saturation|default_if_none:'' }}"></label>
+                  <label>体重 <input name="weight" value="{{ item.weight|default_if_none:'' }}"></label>
+                  <label>身長 <input name="height" value="{{ item.height|default_if_none:'' }}"></label>
+                  <label>訂正理由 <textarea name="reason"></textarea></label>
+                  <button type="submit">訂正を保存</button>
+                </form>
+              </details>
+            {% endif %}
+            {% for source_op in row.source_operations %}
+              <details><summary>{{ source_op.label }}の採用元を置換・解除</summary>
+                {% if source_op.replacements %}
+                  <form method="post">
+                    {% csrf_token %}
+                    <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+                    <input type="hidden" name="health_action" value="replace_source">
+                    <input type="hidden" name="measurement_id" value="{{ item.pk }}">
+                    <input type="hidden" name="group" value="{{ source_op.group }}">
+                    <input type="hidden" name="operation_token" value="{{ source_op.replace_token }}">
+                    <label>置換先No.17 <select name="replacement_id" required>
+                      {% for candidate in source_op.replacements %}<option value="{{ candidate.pk }}">No.17 #{{ candidate.pk }} {{ candidate.measured_at|date:'Y-m-d H:i' }}</option>{% endfor %}
+                    </select></label>
+                    <button type="submit">採用元を置換</button>
+                  </form>
+                {% endif %}
+                <form method="post">
+                  {% csrf_token %}
+                  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+                  <input type="hidden" name="health_action" value="release_source">
+                  <input type="hidden" name="measurement_id" value="{{ item.pk }}">
+                  <input type="hidden" name="group" value="{{ source_op.group }}">
+                  <input type="hidden" name="operation_token" value="{{ source_op.release_token }}">
+                  <label>解除理由 <input name="reason" required></label>
+                  <label><input type="checkbox" name="confirm_action" value="yes" required> {{ source_op.label }}の確定値と採用元を解除します</label>
+                  <button type="submit">採用元を解除</button>
+                </form>
+              </details>
+            {% endfor %}
+            {% if can_delete_health and row.operation_tokens.delete_measurement and not item.adopted_history and row.adoption_label == '未採用' %}
+              <details><summary>No.17誤登録を削除</summary>
+                <form method="post">
+                  {% csrf_token %}
+                  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+                  <input type="hidden" name="health_action" value="delete_measurement">
+                  <input type="hidden" name="measurement_id" value="{{ item.pk }}">
+                  <input type="hidden" name="operation_token" value="{{ row.operation_tokens.delete_measurement }}">
+                  <label>削除理由 <input name="reason" required></label>
+                  <label><input type="checkbox" name="confirm_action" value="yes" required> 採用元参照がない誤登録記録を削除します</label>
+                  <button type="submit">No.17を削除</button>
+                </form>
+              </details>
+            {% endif %}
+            {% if can_confirm_health and health_record %}
+              {% for group, token in row.adoption_tokens.items %}
+                <form method="post" style="display:inline">
+                  {% csrf_token %}
+                  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+                  <input type="hidden" name="health_action" value="adopt">
+                  <input type="hidden" name="group" value="{{ group }}">
+                  <input type="hidden" name="measurement_id" value="{{ item.pk }}">
+                  <input type="hidden" name="adoption_token" value="{{ token }}">
+                  <button type="submit">{% if group == 'temperature' %}体温{% elif group == 'blood_pressure' %}血圧{% elif group == 'pulse' %}脈拍{% else %}SpO₂{% endif %}を採用・再確認</button>
+                </form>
+              {% endfor %}
+            {% endif %}
+          </li>
+        {% endwith %}{% endfor %}
+        </ol>
+      {% else %}<p>この日の測定記録はありません。</p>{% endif %}
+      {% if can_confirm_health and bulk_candidates %}
+        <h3>要確認ではない測定値を一括採用</h3>
+        <p>要確認値と採用済みグループは対象外です。選択した項目だけをまとめて確定します。</p>
+        <form method="post">
+          {% csrf_token %}
+          <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+          <input type="hidden" name="health_action" value="bulk_adopt">
+          {% for option in bulk_candidates %}<p><label><input type="checkbox" name="bulk_item" value="{{ option.value }}">{{ option.label }}</label></p>{% endfor %}
+          <button type="submit">選択した項目を一括確認</button>
+        </form>
+      {% endif %}
+      {% if can_confirm_health and bulk_ineligible_reasons %}<p>一括確認の対象外：{{ bulk_ineligible_reasons|join:'、' }}</p>{% endif %}
+    {% endif %}
+  </main>
+</body>
+</html>

@@ -2,5 +2,9 @@
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入浴・記録設定 | Project A</title></head>
 <body><main><h1>入浴・記録設定</h1><section><h2>水分1杯の標準換算量</h2>
 {% if setting %}<p>現在の設定：{{ setting.setting_value }}mL</p>{% else %}<p>未設定です。初期値は自動設定されません。</p>{% endif %}
-<form method="post">{% csrf_token %}{{ form.as_p }}<button type="submit">設定を保存</button></form></section>
+{% if can_manage_settings %}<form method="post">{% csrf_token %}<input type="hidden" name="setting_action" value="water">{{ form.as_p }}<button type="submit">設定を保存</button></form>{% endif %}</section>
+<section><h2>健康測定の要確認基準値</h2>
+<p>未設定の項目は判定しません。設定を変更すると当日の表示が再判定されますが、測定値・確定値・確認状態は変更されません。</p>
+<ul>{% for field, value in health_values.items %}<li>{{ field }}：{% if value %}{{ value }}{% else %}未設定{% endif %}</li>{% endfor %}</ul>
+{% if can_manage_settings %}<form method="post">{% csrf_token %}<input type="hidden" name="setting_action" value="health">{{ health_form.as_p }}<button type="submit">健康基準値を保存</button></form>{% endif %}</section>
 <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p></main></body></html>

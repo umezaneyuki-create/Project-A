@@ -20,6 +20,18 @@ from core.services.staff_permissions import has_staff_permission
 WATER_CUP_ML_CODE = "WATER_CUP_STANDARD_ML"
 OPERATION_SETTING_LOCK_ID = 0x50524A4100000005
 WATER_SETTING_LOCK_ID = 0x50524A4100000006
+HEALTH_THRESHOLD_LOCK_ID = 0x50524A4100000007
+HEALTH_THRESHOLD_FIELDS = {
+    "temperature_lower": ("健康_体温_下限", "体温下限", "℃", "数値"),
+    "temperature_upper": ("健康_体温_上限", "体温上限", "℃", "数値"),
+    "systolic_lower": ("健康_収縮期血圧_下限", "収縮期血圧下限", "mmHg", "整数"),
+    "systolic_upper": ("健康_収縮期血圧_上限", "収縮期血圧上限", "mmHg", "整数"),
+    "diastolic_lower": ("健康_拡張期血圧_下限", "拡張期血圧下限", "mmHg", "整数"),
+    "diastolic_upper": ("健康_拡張期血圧_上限", "拡張期血圧上限", "mmHg", "整数"),
+    "pulse_lower": ("健康_脈拍_下限", "脈拍下限", "回/分", "整数"),
+    "pulse_upper": ("健康_脈拍_上限", "脈拍上限", "回/分", "整数"),
+    "oxygen_saturation_lower": ("健康_SpO2_下限", "SpO₂下限", "%", "整数"),
+}
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 WEEKDAY_INDEX = {0: "monday", 1: "tuesday", 2: "wednesday", 3: "thursday", 4: "friday", 5: "saturday", 6: "sunday"}
 WEEKLY_FIELDS = tuple(f"attendance_{day}" for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat")) + tuple(
@@ -146,6 +158,90 @@ def save_water_cup_ml(request, raw_value):
         _write_history(entity="No.32", record_id=setting.pk, operation=operation,
                        before=before, after={"setting_value": setting.setting_value}, actor=actor)
         return setting, True
+
+
+def health_threshold_settings():
+    codes = [item[0] for item in HEALTH_THRESHOLD_FIELDS.values()]
+    rows = {row.setting_code: row for row in SystemSetting.objects.filter(setting_code__in=codes, is_active=True)}
+    return {
+        field: rows[code].setting_value if code in rows else ""
+        for field, (code, _name, _unit, _kind) in HEALTH_THRESHOLD_FIELDS.items()
+    }
+
+
+def save_health_thresholds(request, values):
+    """Atomically update the nine optional No.32 thresholds with No.29 histories."""
+    if set(values) != set(HEALTH_THRESHOLD_FIELDS):
+        raise FacilityOperationError("健康基準値9項目を確認してください。")
+    normalized = {}
+    for field, value in values.items():
+        if value in (None, ""):
+            normalized[field] = None
+            continue
+        if field.startswith("temperature_"):
+            try:
+                from decimal import Decimal, InvalidOperation
+                parsed = Decimal(str(value))
+            except (InvalidOperation, ValueError) as exc:
+                raise FacilityOperationError("体温基準値は小数第1位までの数値で入力してください。") from exc
+            if not parsed.is_finite() or parsed.as_tuple().exponent < -1:
+                raise FacilityOperationError("体温基準値は小数第1位までの数値で入力してください。")
+            normalized[field] = parsed
+        else:
+            if isinstance(value, bool) or not str(value).isdigit():
+                raise FacilityOperationError("血圧・脈拍・SpO₂基準値は整数で入力してください。")
+            parsed = int(value)
+            if field != "oxygen_saturation_lower" and parsed < 1:
+                raise FacilityOperationError("血圧・脈拍基準値は正整数で入力してください。")
+            if field == "oxygen_saturation_lower" and not 0 <= parsed <= 100:
+                raise FacilityOperationError("SpO₂下限は0～100の整数で入力してください。")
+            normalized[field] = parsed
+    for lower, upper in (("temperature_lower", "temperature_upper"), ("systolic_lower", "systolic_upper"),
+                         ("diastolic_lower", "diastolic_upper"), ("pulse_lower", "pulse_upper")):
+        if normalized[lower] is not None and normalized[upper] is not None and normalized[lower] >= normalized[upper]:
+            raise FacilityOperationError("健康基準値の下限は上限より小さい値にしてください。")
+    with transaction.atomic():
+        actor = _actor_for(request, "BATH_RECORD_SETTING", "manage")
+        if connection.vendor != "postgresql":
+            raise FacilityOperationError("健康基準値の排他制御を利用できません。")
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [HEALTH_THRESHOLD_LOCK_ID])
+        codes = [item[0] for item in HEALTH_THRESHOLD_FIELDS.values()]
+        existing = {
+            row.setting_code: row
+            for row in SystemSetting.objects.select_for_update().filter(setting_code__in=codes)
+        }
+        for field, (code, name, unit, kind) in HEALTH_THRESHOLD_FIELDS.items():
+            raw = normalized[field]
+            row = existing.get(code)
+            if raw in (None, ""):
+                if row is not None and row.is_active:
+                    before = {"setting_code": code, "setting_value": row.setting_value, "is_active": True}
+                    row.is_active = False
+                    row.save(update_fields=("is_active",))
+                    _write_history(entity="No.32", record_id=row.pk, operation=OperationHistory.OperationType.UPDATE,
+                                   before=before, after={"setting_code": code, "setting_value": row.setting_value, "is_active": False,
+                                                         "health_review_rederived": True}, actor=actor)
+                continue
+            value = format(raw, "f") if hasattr(raw, "as_tuple") else str(raw)
+            if row is not None and row.is_active and row.setting_value == value:
+                continue
+            before = None if row is None else {"setting_code": code, "setting_value": row.setting_value, "is_active": row.is_active}
+            if row is None:
+                row = SystemSetting.objects.create(
+                    setting_code=code, setting_name=name, setting_category="健康測定",
+                    setting_value=value, value_type=kind, unit=unit, is_active=True,
+                )
+                operation = OperationHistory.OperationType.CREATE
+            else:
+                row.setting_name, row.setting_category = name, "健康測定"
+                row.setting_value, row.value_type, row.unit, row.is_active = value, kind, unit, True
+                row.save(update_fields=("setting_name", "setting_category", "setting_value", "value_type", "unit", "is_active"))
+                operation = OperationHistory.OperationType.UPDATE
+            _write_history(entity="No.32", record_id=row.pk, operation=operation, before=before,
+                           after={"setting_code": code, "setting_value": value, "is_active": True,
+                                  "health_review_rederived": True}, actor=actor)
+    return health_threshold_settings()
 
 
 @dataclass(frozen=True)

@@ -671,6 +671,7 @@ class WaterRecord(models.Model):
     class Meta:
         verbose_name = "水分記録"
         verbose_name_plural = "水分記録"
+        indexes = [models.Index(fields=("facility_user", "created_at"), name="core_water_user_created_idx")]
         constraints = [
             models.CheckConstraint(
                 condition=Q(cup_count__isnull=True) | Q(cup_count__gte=1),
@@ -723,4 +724,101 @@ class WaterRecord(models.Model):
                 name="core_water_note_review_metadata",
             ),
         ]
-        indexes = [models.Index(fields=("facility_user", "created_at"), name="core_water_user_created_idx")]
+
+
+class HealthRecord(TimestampedModel):
+    """No.16: one health confirmation record per facility user and target day."""
+
+    class PublishStatus(models.TextChoices):
+        PUBLISHED = "公開", "公開"
+        PRIVATE = "非公開", "非公開"
+
+    class ConfirmationStatus(models.TextChoices):
+        UNCONFIRMED = "未確認", "未確認"
+        CONFIRMED = "確認済み", "確認済み"
+
+    facility_user = models.ForeignKey(
+        FacilityUser, on_delete=models.PROTECT, related_name="health_records", verbose_name="施設利用者ID"
+    )
+    target_date = models.DateField(verbose_name="対象日")
+    confirmed_temperature = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True, verbose_name="確定体温")
+    confirmed_systolic_blood_pressure = models.PositiveIntegerField(null=True, blank=True, verbose_name="確定収縮期血圧")
+    confirmed_diastolic_blood_pressure = models.PositiveIntegerField(null=True, blank=True, verbose_name="確定拡張期血圧")
+    confirmed_pulse = models.PositiveIntegerField(null=True, blank=True, verbose_name="確定脈拍")
+    confirmed_oxygen_saturation = models.PositiveSmallIntegerField(null=True, blank=True, verbose_name="確定酸素飽和度")
+    special_note = models.TextField(blank=True, verbose_name="特記事項")
+    special_note_publish_status = models.CharField(max_length=3, choices=PublishStatus, default=PublishStatus.PRIVATE, verbose_name="特記事項公開状態")
+    confirmation_status = models.CharField(max_length=4, choices=ConfirmationStatus, default=ConfirmationStatus.UNCONFIRMED, verbose_name="確認状態")
+    confirmed_by = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, null=True, blank=True, related_name="confirmed_health_records", verbose_name="確認職員ID"
+    )
+    confirmed_at = models.DateTimeField(null=True, blank=True, verbose_name="確認日時")
+    confirmation_comment = models.TextField(blank=True, verbose_name="確認コメント")
+    confirmation_comment_publish_status = models.CharField(max_length=3, choices=PublishStatus, default=PublishStatus.PRIVATE, verbose_name="確認コメント公開状態")
+    confirmed_temperature_source = models.ForeignKey(
+        "HealthMeasurementRecord", on_delete=models.PROTECT, null=True, blank=True, related_name="temperature_adopted_by", verbose_name="確定体温元測定記録ID"
+    )
+    confirmed_blood_pressure_source = models.ForeignKey(
+        "HealthMeasurementRecord", on_delete=models.PROTECT, null=True, blank=True, related_name="blood_pressure_adopted_by", verbose_name="確定血圧元測定記録ID"
+    )
+    confirmed_pulse_source = models.ForeignKey(
+        "HealthMeasurementRecord", on_delete=models.PROTECT, null=True, blank=True, related_name="pulse_adopted_by", verbose_name="確定脈拍元測定記録ID"
+    )
+    confirmed_oxygen_saturation_source = models.ForeignKey(
+        "HealthMeasurementRecord", on_delete=models.PROTECT, null=True, blank=True, related_name="oxygen_saturation_adopted_by", verbose_name="確定SpO₂元測定記録ID"
+    )
+
+    class Meta:
+        verbose_name = "健康記録"
+        verbose_name_plural = "健康記録"
+        constraints = [
+            models.UniqueConstraint(fields=("facility_user", "target_date"), name="core_health_user_day_uniq"),
+            models.CheckConstraint(
+                condition=(Q(confirmed_systolic_blood_pressure__isnull=True, confirmed_diastolic_blood_pressure__isnull=True)
+                           | Q(confirmed_systolic_blood_pressure__isnull=False, confirmed_diastolic_blood_pressure__isnull=False)),
+                name="core_health_confirmed_bp_pair",
+            ),
+            models.CheckConstraint(condition=Q(special_note_publish_status__in=("公開", "非公開")), name="core_health_note_publish_values"),
+            models.CheckConstraint(condition=Q(confirmation_status__in=("未確認", "確認済み")), name="core_health_confirmation_values"),
+            models.CheckConstraint(condition=Q(confirmation_comment_publish_status__in=("公開", "非公開")), name="core_health_comment_publish_values"),
+            models.CheckConstraint(condition=Q(confirmed_oxygen_saturation__isnull=True) | Q(confirmed_oxygen_saturation__lte=100), name="core_health_confirmed_spo2_max"),
+        ]
+
+
+class HealthMeasurementRecord(TimestampedModel):
+    """No.17: one measurement event; multiple records per No.16 are allowed."""
+
+    health_record = models.ForeignKey(
+        HealthRecord, on_delete=models.PROTECT, related_name="measurements", verbose_name="健康記録ID"
+    )
+    measured_at = models.DateTimeField(verbose_name="測定日時")
+    measured_by = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, related_name="health_measurements", verbose_name="測定職員ID"
+    )
+    temperature = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True, verbose_name="体温")
+    systolic_blood_pressure = models.PositiveIntegerField(null=True, blank=True, verbose_name="収縮期血圧")
+    diastolic_blood_pressure = models.PositiveIntegerField(null=True, blank=True, verbose_name="拡張期血圧")
+    pulse = models.PositiveIntegerField(null=True, blank=True, verbose_name="脈拍")
+    oxygen_saturation = models.PositiveSmallIntegerField(null=True, blank=True, verbose_name="酸素飽和度")
+    weight = models.DecimalField(max_digits=7, decimal_places=2, null=True, blank=True, verbose_name="体重")
+    height = models.DecimalField(max_digits=7, decimal_places=2, null=True, blank=True, verbose_name="身長")
+    adopted_history = models.BooleanField(default=False, verbose_name="確定値採用履歴あり")
+
+    class Meta:
+        verbose_name = "健康測定記録"
+        verbose_name_plural = "健康測定記録"
+        constraints = [
+            models.CheckConstraint(
+                condition=(Q(systolic_blood_pressure__isnull=True, diastolic_blood_pressure__isnull=True)
+                           | Q(systolic_blood_pressure__isnull=False, diastolic_blood_pressure__isnull=False)),
+                name="core_measurement_bp_pair",
+            ),
+            models.CheckConstraint(
+                condition=(Q(temperature__isnull=False) | Q(systolic_blood_pressure__isnull=False)
+                           | Q(diastolic_blood_pressure__isnull=False) | Q(pulse__isnull=False)
+                           | Q(oxygen_saturation__isnull=False) | Q(weight__isnull=False) | Q(height__isnull=False)),
+                name="core_measurement_value_required",
+            ),
+            models.CheckConstraint(condition=Q(oxygen_saturation__isnull=True) | Q(oxygen_saturation__lte=100), name="core_measurement_spo2_max"),
+        ]
+        indexes = [models.Index(fields=("health_record", "measured_at"), name="core_measurement_time_idx")]

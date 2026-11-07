@@ -66,7 +66,8 @@ C:\Project A\
 │           │   ├── 0002_systemlog_functionpermission_operationhistory.py
 │           │   ├── 0003_login_attempt_state.py
 │           │   ├── 0004_systemsetting_facilitycalendar_and_more.py
-│           │   └── 0005_waterrecord.py
+│           │   ├── 0005_waterrecord.py
+│           │   └── 0006_health_records.py
 │           ├── management/
 │           │   ├── __init__.py
 │           │   └── commands/
@@ -85,7 +86,8 @@ C:\Project A\
 │           │   ├── staff_permissions.py
 │           │   ├── facility_operations.py
 │           │   ├── temporary_password_change.py
-│           │   └── water_records.py
+│           │   ├── water_records.py
+│           │   └── health_records.py
 │           └── templates/
 │               └── core/
 │                   ├── facility_user_list.html
@@ -100,7 +102,8 @@ C:\Project A\
 │                   ├── water_cup_setting.html
 │                   ├── temporary_password_change.html
 │                   ├── today_facility_users.html
-│                   └── water_record_list.html
+│                   ├── water_record_list.html
+│                   └── health_measurements.html
 │
 ├── 99_chat-archive/                  # 過去チャット・検討記録（複数のMarkdown）
 │   ├── 23〜51_*                      # 要件・データモデル・権限・認証等の作業記録
@@ -131,4 +134,4 @@ C:\Project A\
 
 ## 現行実装の範囲
 
-現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・20・29・30・31・32・37・38の物理モデル、初回セットアップ、職員向け共通権限判定・認証・セッション、認証情報の発行・失効、A-4職員管理、施設営業初回設定・水分換算設定、施設利用者一覧・登録・詳細、No.37初回曜日設定、No.4利用開始日登録、A-1本日の利用者一覧・水分記録が`05_app/backend/`にあります。No.37既存版の変更・訂正、No.31管理、No.39／40祝日取込、No.32の他設定、No.4の休止・再開・終了、その他の業務画面・業務機能は後続工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。
+現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・16・17・20・29・30・31・32・37・38の物理モデル、初回セットアップ、職員向け共通権限判定・認証・セッション、認証情報の発行・失効、A-4職員管理、施設営業・水分換算・健康基準値設定、施設利用者一覧・登録・詳細、No.37初回曜日設定、No.4利用開始日登録、A-1本日の利用者一覧・水分記録・健康測定登録・確定値採用・確認・履歴表示が`05_app/backend/`にあります。第14作業単位は14-1正式完了承認済み、14-2実装・隔離検証済みで、14-3は未着手です。第14作業単位全体は未完了です。No.37既存版の変更・訂正、No.31管理、No.39／40祝日取込、No.32の他設定、No.4の休止・再開・終了、その他の業務画面・業務機能は後続工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。

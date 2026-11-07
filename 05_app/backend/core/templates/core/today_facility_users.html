@@ -20,6 +20,7 @@
       {% for row in rows %}
         <li>
           <h2>{{ row.facility_user.full_name }}</h2>
+          {% if row.can_access_health %}<p><a href="{% url 'health-measurements' row.facility_user.pk %}">健康測定を記録・参照</a></p>{% endif %}
           {% if can_view_water %}
             <p>水分：{{ row.water_summary.cup_count }}杯{% if row.water_summary.last_water %} · 最終 {{ row.water_summary.last_water.created_at|date:"H:i" }}{% endif %}</p>
             <p>推定量：{{ row.water_summary.estimated_ml }}mL</p>

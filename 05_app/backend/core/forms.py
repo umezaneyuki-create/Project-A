@@ -218,6 +218,81 @@ class WaterCupSettingForm(forms.Form):
     milliliters = forms.IntegerField(label="水分1杯の標準換算量（mL）", min_value=1, max_value=1000)
 
 
+class HealthThresholdForm(forms.Form):
+    temperature_lower = forms.DecimalField(required=False, max_digits=5, decimal_places=1, label="体温下限（℃）")
+    temperature_upper = forms.DecimalField(required=False, max_digits=5, decimal_places=1, label="体温上限（℃）")
+    systolic_lower = forms.IntegerField(required=False, min_value=1, label="収縮期血圧下限（mmHg）")
+    systolic_upper = forms.IntegerField(required=False, min_value=1, label="収縮期血圧上限（mmHg）")
+    diastolic_lower = forms.IntegerField(required=False, min_value=1, label="拡張期血圧下限（mmHg）")
+    diastolic_upper = forms.IntegerField(required=False, min_value=1, label="拡張期血圧上限（mmHg）")
+    pulse_lower = forms.IntegerField(required=False, min_value=1, label="脈拍下限（回/分）")
+    pulse_upper = forms.IntegerField(required=False, min_value=1, label="脈拍上限（回/分）")
+    oxygen_saturation_lower = forms.IntegerField(required=False, min_value=0, max_value=100, label="SpO₂下限（%）")
+    confirm_health_settings = forms.BooleanField(label="変更前後と要確認表示への影響を確認しました")
+
+    def clean(self):
+        cleaned = super().clean()
+        for lower, upper, label in (
+            ("temperature_lower", "temperature_upper", "体温"),
+            ("systolic_lower", "systolic_upper", "収縮期血圧"),
+            ("diastolic_lower", "diastolic_upper", "拡張期血圧"),
+            ("pulse_lower", "pulse_upper", "脈拍"),
+        ):
+            low, high = cleaned.get(lower), cleaned.get(upper)
+            if low is not None and high is not None and low >= high:
+                self.add_error(upper, f"{label}の下限は上限より小さい値にしてください。")
+        return cleaned
+
+
+class HealthMeasurementForm(forms.Form):
+    measured_at = forms.DateTimeField(
+        label="測定日時",
+        widget=forms.DateTimeInput(format="%Y-%m-%dT%H:%M", attrs={"type": "datetime-local"}),
+    )
+    temperature = forms.DecimalField(required=False, max_digits=5, decimal_places=1, label="体温（℃）")
+    systolic_blood_pressure = forms.IntegerField(required=False, min_value=0, label="収縮期血圧（mmHg）")
+    diastolic_blood_pressure = forms.IntegerField(required=False, min_value=0, label="拡張期血圧（mmHg）")
+    pulse = forms.IntegerField(required=False, min_value=0, label="脈拍（回/分）")
+    oxygen_saturation = forms.IntegerField(required=False, min_value=0, max_value=100, label="酸素飽和度（%）")
+    weight = forms.DecimalField(required=False, max_digits=7, decimal_places=2, label="体重（kg）")
+    height = forms.DecimalField(required=False, max_digits=7, decimal_places=2, label="身長（cm）")
+
+    def clean(self):
+        cleaned = super().clean()
+        fields = (
+            "temperature", "systolic_blood_pressure", "diastolic_blood_pressure",
+            "pulse", "oxygen_saturation", "weight", "height",
+        )
+        if not any(cleaned.get(name) is not None for name in fields):
+            raise forms.ValidationError("測定値を1項目以上入力してください。")
+        systolic = cleaned.get("systolic_blood_pressure")
+        diastolic = cleaned.get("diastolic_blood_pressure")
+        if (systolic is None) != (diastolic is None):
+            raise forms.ValidationError("血圧を記録する場合は、収縮期・拡張期の両方を入力してください。")
+        return cleaned
+
+
+class HealthMeasurementCorrectionForm(forms.Form):
+    temperature = forms.DecimalField(required=False, max_digits=5, decimal_places=1, label="体温（℃）")
+    systolic_blood_pressure = forms.IntegerField(required=False, min_value=0, label="収縮期血圧（mmHg）")
+    diastolic_blood_pressure = forms.IntegerField(required=False, min_value=0, label="拡張期血圧（mmHg）")
+    pulse = forms.IntegerField(required=False, min_value=0, label="脈拍（回/分）")
+    oxygen_saturation = forms.IntegerField(required=False, min_value=0, max_value=100, label="酸素飽和度（%）")
+    weight = forms.DecimalField(required=False, max_digits=7, decimal_places=2, label="体重（kg）")
+    height = forms.DecimalField(required=False, max_digits=7, decimal_places=2, label="身長（cm）")
+    reason = forms.CharField(required=False, strip=True, label="訂正理由", widget=forms.Textarea(attrs={"rows": 2}))
+
+    def clean(self):
+        cleaned = super().clean()
+        fields = ("temperature", "systolic_blood_pressure", "diastolic_blood_pressure", "pulse",
+                  "oxygen_saturation", "weight", "height")
+        if not any(cleaned.get(name) is not None for name in fields):
+            raise forms.ValidationError("測定値を1項目以上入力してください。")
+        if (cleaned.get("systolic_blood_pressure") is None) != (cleaned.get("diastolic_blood_pressure") is None):
+            raise forms.ValidationError("血圧を記録する場合は、収縮期・拡張期の両方を入力してください。")
+        return cleaned
+
+
 class FacilityUserListForm(forms.Form):
     STATUS_CHOICES = (
         ("利用開始前", "利用開始前"),

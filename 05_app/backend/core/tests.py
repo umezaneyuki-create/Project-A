@@ -6,6 +6,7 @@ import time
 import unittest
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,6 +25,8 @@ from .models import (
     BUSINESS_FUNCTION_CODES,
     FacilityUser,
     FunctionPermission,
+    HealthMeasurementRecord,
+    HealthRecord,
     LoginAttemptState,
     OperationHistory,
     PermissionRole,
@@ -272,6 +275,48 @@ class FacilitySettingsTests(TestCase):
             with self.assertRaises(RuntimeError):
                 save_water_cup_ml(self.request, "200")
         self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+
+    def test_health_thresholds_are_optional_independent_and_audited_only_when_changed(self):
+        from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS, health_threshold_settings, save_health_thresholds
+        values = {key: None for key in HEALTH_THRESHOLD_FIELDS}
+        values.update({"temperature_lower": Decimal("35.0"), "temperature_upper": Decimal("38.0"),
+                       "systolic_lower": 90, "systolic_upper": 140, "oxygen_saturation_lower": 92})
+        saved = save_health_thresholds(self.request, values)
+        self.assertEqual(saved["temperature_lower"], "35.0")
+        self.assertEqual(saved["systolic_lower"], "90")
+        self.assertEqual(saved["pulse_lower"], "")
+        self.assertEqual(SystemSetting.objects.filter(setting_category="健康測定", is_active=True).count(), 5)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 5)
+        save_health_thresholds(self.request, values)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 5)
+        values["temperature_lower"] = None
+        save_health_thresholds(self.request, values)
+        disabled = SystemSetting.objects.get(setting_code="健康_体温_下限")
+        self.assertFalse(disabled.is_active)
+        self.assertNotEqual(disabled.setting_value, "")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 6)
+
+    def test_health_threshold_settings_and_no29_history_roll_back_together(self):
+        from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS, save_health_thresholds
+        values = {key: None for key in HEALTH_THRESHOLD_FIELDS}
+        values["temperature_lower"] = Decimal("35.5")
+        with patch("core.services.facility_operations.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                save_health_thresholds(self.request, values)
+        self.assertFalse(SystemSetting.objects.filter(setting_category="健康測定").exists())
+
+    def test_health_threshold_form_validates_pairs_formats_and_no_medical_defaults(self):
+        from core.forms import HealthThresholdForm
+        base = {"confirm_health_settings": "on"}
+        valid = HealthThresholdForm({**base, "temperature_lower": "35.5", "systolic_lower": "90", "oxygen_saturation_lower": "0"})
+        self.assertTrue(valid.is_valid(), valid.errors)
+        bad_pair = HealthThresholdForm({**base, "pulse_lower": "80", "pulse_upper": "80"})
+        self.assertFalse(bad_pair.is_valid())
+        bad_fraction = HealthThresholdForm({**base, "temperature_lower": "35.55"})
+        self.assertFalse(bad_fraction.is_valid())
+        bad_spo2 = HealthThresholdForm({**base, "oxygen_saturation_lower": "101"})
+        self.assertFalse(bad_spo2.is_valid())
+        self.assertIsNone(HealthThresholdForm().initial.get("temperature_lower"))
 
 
 class FacilityUserManagementFlowTests(TestCase):
@@ -640,6 +685,8 @@ class DatabaseConstraintTests(TestCase):
             FacilityOperationVersion.objects.count(),
             WeeklyPlanVersion.objects.count(),
             WaterRecord.objects.count(),
+            HealthRecord.objects.count(),
+            HealthMeasurementRecord.objects.count(),
         )
         cls.role = PermissionRole.objects.create(
             role_name="テスト職員",
@@ -677,6 +724,8 @@ class DatabaseConstraintTests(TestCase):
             "core_systemsetting",
             "core_facilityoperationversion",
             "core_weeklyplanversion",
+            "core_healthrecord",
+            "core_healthmeasurementrecord",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -688,7 +737,7 @@ class DatabaseConstraintTests(TestCase):
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
-        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")
@@ -4188,3 +4237,827 @@ class WaterSettingConcurrencyTests(TransactionTestCase):
         self.assertEqual(worker_errors, [])
         record = WaterRecord.objects.get(facility_user=self.facility_user)
         self.assertEqual(record.cup_ml, 250)
+
+
+class HealthMeasurementTests(TestCase):
+    password = "Health-Record-Test-Password-2026!"
+
+    def setUp(self):
+        self.role = PermissionRole.objects.create(
+            role_name="健康測定テスト職員ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-HEALTHTEST01",
+            password=self.password,
+            permission_role=self.role,
+            full_name="架空の健康測定職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        self.permission = FunctionPermission.objects.create(
+            permission_role=self.role,
+            business_function="HEALTH_RECORD",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.ALLOW,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.DENY,
+            publish_permission=FunctionPermission.PermissionValue.DENY,
+            manage_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+        self.target_date = django_timezone.localdate()
+        self.facility_user = FacilityUser.objects.create(
+            full_name="架空の健康記録対象者",
+            name_kana="カクウノケンコウキロクタイショウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.target_date,
+        )
+        self.client.post("/staff/login/", {
+            "login_identifier": self.staff.login_identifier,
+            "password": self.password,
+        })
+
+    @property
+    def url(self):
+        return f"/staff/facility-users/{self.facility_user.pk}/health/"
+
+    def _page_token(self, target_date=None):
+        target_date = target_date or self.target_date
+        response = self.client.get(self.url, {"date": target_date.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        match = re.search(rb'name="health_token" value="([^"]+)"', response.content)
+        self.assertIsNotNone(match)
+        return match.group(1).decode("ascii")
+
+    def _post(self, *, token=None, target_date=None, fields=None):
+        target_date = target_date or self.target_date
+        token = token or self._page_token(target_date)
+        payload = {
+            "target_date": target_date.isoformat(),
+            "health_token": token,
+            "measured_at": django_timezone.localtime().replace(second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M"),
+            "temperature": "36.5",
+        }
+        payload.update(fields or {})
+        return self.client.post(self.url, payload)
+
+    def test_no16_and_no17_have_approved_attribute_counts_and_constraints(self):
+        from django.db.models import BigAutoField
+
+        self.assertEqual(len(HealthRecord._meta.fields), 21)
+        self.assertEqual(len(HealthMeasurementRecord._meta.fields), 14)
+        self.assertIsInstance(HealthRecord._meta.pk, BigAutoField)
+        self.assertIsInstance(HealthMeasurementRecord._meta.pk, BigAutoField)
+        self.assertTrue(HealthRecord._meta.get_field("facility_user").remote_field.on_delete.__name__ == "PROTECT")
+        self.assertTrue(HealthMeasurementRecord._meta.get_field("health_record").remote_field.on_delete.__name__ == "PROTECT")
+        self.assertEqual(HealthMeasurementRecord._meta.get_field("adopted_history").default, False)
+
+    def test_registration_creates_no16_no17_and_audits_atomically_without_adoption(self):
+        response = self._post(fields={"systolic_blood_pressure": "120", "diastolic_blood_pressure": "80"})
+        self.assertEqual(response.status_code, 302)
+        health_record = HealthRecord.objects.get(facility_user=self.facility_user, target_date=self.target_date)
+        measurement = HealthMeasurementRecord.objects.get(health_record=health_record)
+        self.assertEqual(health_record.confirmation_status, HealthRecord.ConfirmationStatus.UNCONFIRMED)
+        self.assertEqual(health_record.special_note_publish_status, HealthRecord.PublishStatus.PRIVATE)
+        self.assertEqual(health_record.confirmation_comment_publish_status, HealthRecord.PublishStatus.PRIVATE)
+        self.assertIsNone(health_record.confirmed_temperature)
+        self.assertIsNone(health_record.confirmed_blood_pressure_source_id)
+        self.assertFalse(measurement.adopted_history)
+        histories = OperationHistory.objects.filter(target_entity__in=("No.16", "No.17")).order_by("target_entity")
+        self.assertEqual(histories.count(), 2)
+        self.assertEqual(set(histories.values_list("target_entity", flat=True)), {"No.16", "No.17"})
+        self.assertTrue(all(h.actor_id == self.staff.pk for h in histories))
+        audit_rows = list(histories)
+        self.assertEqual(len({row.change_details["request_nonce"] for row in audit_rows}), 1)
+        measurement_audit = next(row for row in audit_rows if row.target_entity == "No.17")
+        self.assertEqual(measurement_audit.change_details["after"]["temperature"], "36.5")
+
+    def test_repeat_measurements_share_no16_and_keep_confirmed_values_unchanged(self):
+        self._post()
+        health_record = HealthRecord.objects.get()
+        health_record.confirmed_temperature = "37.0"
+        health_record.confirmation_status = HealthRecord.ConfirmationStatus.CONFIRMED
+        health_record.save(update_fields=("confirmed_temperature", "confirmation_status", "updated_at"))
+        self._post(fields={"temperature": "37.2", "pulse": "75"})
+        self.assertEqual(HealthRecord.objects.count(), 1)
+        self.assertEqual(HealthMeasurementRecord.objects.count(), 2)
+        health_record.refresh_from_db()
+        self.assertEqual(health_record.confirmed_temperature, Decimal("37.0"))
+        self.assertEqual(health_record.confirmation_status, HealthRecord.ConfirmationStatus.CONFIRMED)
+
+    def test_same_request_token_is_idempotent_but_new_measurement_is_allowed(self):
+        token = self._page_token()
+        self._post(token=token)
+        self._post(token=token)
+        self.assertEqual(HealthRecord.objects.count(), 1)
+        self.assertEqual(HealthMeasurementRecord.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.17").count(), 1)
+
+    def test_empty_or_incomplete_blood_pressure_is_rejected(self):
+        empty = self.client.post(self.url, {
+            "target_date": self.target_date.isoformat(),
+            "health_token": self._page_token(),
+            "measured_at": django_timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
+        })
+        self.assertEqual(empty.status_code, 200)
+        self.assertEqual(HealthMeasurementRecord.objects.count(), 0)
+        partial = self.client.post(self.url, {
+            "target_date": self.target_date.isoformat(),
+            "health_token": self._page_token(),
+            "measured_at": django_timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
+            "systolic_blood_pressure": "120",
+        })
+        self.assertEqual(partial.status_code, 200)
+        self.assertContains(partial, "収縮期・拡張期の両方")
+        self.assertEqual(HealthMeasurementRecord.objects.count(), 0)
+
+    def test_no29_failure_rolls_back_new_health_record_and_measurement(self):
+        from django.db import DatabaseError
+        from .services.health_records import HealthRecordOperationError
+        from .services import health_records
+
+        token = self._page_token()
+        with patch.object(health_records, "_write_history", side_effect=[None, DatabaseError("audit unavailable")]):
+            with self.assertRaises(HealthRecordOperationError):
+                health_records.register_health_measurement(
+                    SimpleNamespace(user=self.staff), self.facility_user.pk, self.target_date,
+                    {"measured_at": django_timezone.now(), "temperature": Decimal("36.5")}, token,
+                )
+        self.assertEqual(HealthRecord.objects.count(), 0)
+        self.assertEqual(HealthMeasurementRecord.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity__in=("No.16", "No.17")).count(), 0)
+
+    def test_create_only_can_register_without_viewing_health_data(self):
+        self.permission.view_permission = FunctionPermission.PermissionValue.DENY
+        self.permission.save(update_fields=("view_permission",))
+        page = self.client.get(self.url)
+        self.assertEqual(page.status_code, 200)
+        self.assertNotContains(page, "測定履歴")
+        response = self._post()
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(HealthMeasurementRecord.objects.count(), 1)
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+        self.assertNotContains(self.client.get(self.url), "この日の測定記録はありません")
+
+    def test_view_only_sees_history_but_no_form_and_post_is_forbidden(self):
+        self.permission.create_permission = FunctionPermission.PermissionValue.DENY
+        self.permission.save(update_fields=("create_permission",))
+        page = self.client.get(self.url)
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "測定履歴")
+        self.assertNotContains(page, "記録する")
+        self.assertEqual(self.client.post(self.url, {}).status_code, 403)
+
+    def test_user_without_health_permission_cannot_fetch_direct_url_or_existing_health_data(self):
+        self.permission.view_permission = FunctionPermission.PermissionValue.DENY
+        self.permission.create_permission = FunctionPermission.PermissionValue.DENY
+        self.permission.save(update_fields=("view_permission", "create_permission"))
+        health_record = HealthRecord.objects.create(
+            facility_user=self.facility_user,
+            target_date=self.target_date,
+            special_note="HEALTH-PRIVATE-MARKER",
+        )
+        HealthMeasurementRecord.objects.create(
+            health_record=health_record,
+            measured_at=django_timezone.now(),
+            measured_by=self.staff,
+            temperature=Decimal("36.5"),
+        )
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 403)
+        self.assertNotContains(response, "HEALTH-PRIVATE-MARKER", status_code=403)
+        self.assertNotContains(response, "測定履歴", status_code=403)
+
+    def test_unauthenticated_direct_url_does_not_show_health_data(self):
+        from django.test import Client
+
+        anonymous = Client()
+        response = anonymous.get(self.url)
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn("測定履歴".encode("utf-8"), response.content)
+
+    def test_no4_outside_period_is_denied_for_get_and_save(self):
+        token = self._page_token()
+        self.facility_user.start_date = self.target_date + timedelta(days=1)
+        self.facility_user.save(update_fields=("start_date",))
+        self.assertEqual(self.client.get(self.url).status_code, 403)
+        self.assertEqual(self._post(token=token).status_code, 403)
+        self.assertEqual(HealthRecord.objects.count(), 0)
+
+    def test_csrf_protects_registration(self):
+        from django.test import Client
+
+        client = Client(enforce_csrf_checks=True)
+        login_page = client.get("/staff/login/")
+        login_match = re.search(rb'name="csrfmiddlewaretoken" value="([^\"]+)"', login_page.content)
+        self.assertIsNotNone(login_match)
+        client.post("/staff/login/", {
+            "login_identifier": self.staff.login_identifier,
+            "password": self.password,
+            "csrfmiddlewaretoken": login_match.group(1).decode("ascii"),
+        })
+        health_page = client.get(self.url)
+        self.assertEqual(health_page.status_code, 200)
+        token_match = re.search(rb'name="health_token" value="([^\"]+)"', health_page.content)
+        self.assertIsNotNone(token_match)
+        denied = client.post(self.url, {
+            "target_date": self.target_date.isoformat(),
+            "health_token": token_match.group(1).decode("ascii"),
+            "measured_at": django_timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
+            "temperature": "36.5",
+        })
+        self.assertEqual(denied.status_code, 403)
+
+    def _adoption_setup(self):
+        self.permission.confirm_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("confirm_permission",))
+        self._post(fields={
+            "temperature": "37.1", "systolic_blood_pressure": "120",
+            "diastolic_blood_pressure": "80", "pulse": "72", "oxygen_saturation": "97",
+        })
+        return HealthRecord.objects.get(facility_user=self.facility_user, target_date=self.target_date), HealthMeasurementRecord.objects.get()
+
+    def _adopt(self, record, measurement, group):
+        from .services.health_records import adopt_health_measurement, issue_health_adoption_token
+        token = issue_health_adoption_token(actor_id=self.staff.pk, health_record=record, measurement=measurement, group=group)
+        return adopt_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                                        measurement_id=measurement.pk, group=group, token=token)
+
+    def test_four_groups_adopt_independently_then_derive_overall_confirmed(self):
+        record, measurement = self._adoption_setup()
+        self._adopt(record, measurement, "temperature")
+        record.refresh_from_db()
+        measurement.refresh_from_db()
+        self.assertEqual(record.confirmation_status, HealthRecord.ConfirmationStatus.UNCONFIRMED)
+        self.assertEqual(record.confirmed_temperature, Decimal("37.1"))
+        self.assertIsNone(record.confirmed_pulse)
+        record.refresh_from_db()
+        measurement.refresh_from_db()
+        self._adopt(record, measurement, "blood_pressure")
+        record.refresh_from_db()
+        self.assertEqual((record.confirmed_systolic_blood_pressure, record.confirmed_diastolic_blood_pressure), (120, 80))
+        self.assertEqual(record.confirmed_blood_pressure_source_id, measurement.pk)
+        record.refresh_from_db()
+        measurement.refresh_from_db()
+        self._adopt(record, measurement, "pulse")
+        record.refresh_from_db()
+        measurement.refresh_from_db()
+        self._adopt(record, measurement, "oxygen_saturation")
+        record.refresh_from_db()
+        measurement.refresh_from_db()
+        self.assertEqual(record.confirmation_status, HealthRecord.ConfirmationStatus.CONFIRMED)
+        self.assertEqual(record.confirmed_by_id, self.staff.pk)
+        self.assertIsNotNone(record.confirmed_at)
+        self.assertTrue(measurement.adopted_history)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.16", operation_type="確認").count(), 4)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.17", operation_type="確認").count(), 1)
+        self.assertEqual({h.change_details["after"]["group"] for h in OperationHistory.objects.filter(target_entity="No.16", operation_type="確認")},
+                         {"temperature", "blood_pressure", "pulse", "oxygen_saturation"})
+
+    def test_adoption_rejects_other_parent_and_stale_resubmission_without_partial_changes(self):
+        from .services.health_records import HealthRecordOperationError, issue_health_adoption_token, adopt_health_measurement
+        record, measurement = self._adoption_setup()
+        other_user = FacilityUser.objects.create(full_name="別対象", name_kana="ベツタイショウ", care_level=FacilityUser.CareLevel.CARE_1, start_date=self.target_date)
+        other_record = HealthRecord.objects.create(facility_user=other_user, target_date=self.target_date)
+        token = issue_health_adoption_token(actor_id=self.staff.pk, health_record=record, measurement=measurement, group="temperature")
+        with self.assertRaises(HealthRecordOperationError):
+            adopt_health_measurement(SimpleNamespace(user=self.staff), health_record_id=other_record.pk,
+                                     measurement_id=measurement.pk, group="temperature", token=token)
+        self.assertIsNone(record.confirmed_temperature)
+        self._adopt(record, measurement, "temperature")
+        with self.assertRaises(HealthRecordOperationError):
+            adopt_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                                     measurement_id=measurement.pk, group="temperature", token=token)
+        measurement.refresh_from_db()
+        self.assertTrue(measurement.adopted_history)
+
+    def test_no17_history_label_distinguishes_current_past_and_never_adopted(self):
+        from .services.health_records import measurement_adoption_label
+        record, original = self._adoption_setup()
+        self.assertEqual(measurement_adoption_label(record, original), "未採用")
+        self._adopt(record, original, "temperature")
+        record.refresh_from_db()
+        original.refresh_from_db()
+        self.assertEqual(measurement_adoption_label(record, original), "現在採用中")
+        replacement = HealthMeasurementRecord.objects.create(
+            health_record=record, measured_at=django_timezone.now(), measured_by=self.staff,
+            temperature=Decimal("37.2"),
+        )
+        self._adopt(record, replacement, "temperature")
+        record.refresh_from_db()
+        original.refresh_from_db()
+        self.assertEqual(measurement_adoption_label(record, original), "過去に採用")
+        self.assertEqual(measurement_adoption_label(record, replacement), "現在採用中")
+
+    def test_no29_failure_rolls_back_no16_and_no17_adoption(self):
+        from django.db import DatabaseError
+        from .services import health_records
+        from .services.health_records import HealthRecordOperationError
+        record, measurement = self._adoption_setup()
+        with patch.object(health_records, "_history", side_effect=[None, DatabaseError("audit unavailable")]):
+            with self.assertRaises(HealthRecordOperationError):
+                self._adopt(record, measurement, "temperature")
+        record.refresh_from_db()
+        measurement.refresh_from_db()
+        self.assertIsNone(record.confirmed_temperature)
+        self.assertFalse(measurement.adopted_history)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.16", operation_type="確認").count(), 0)
+
+    def test_bulk_adoption_uses_selected_groups_and_excludes_currently_flagged_values(self):
+        from .services.health_records import (HealthRecordOperationError, bulk_adopt_health_measurements,
+                                               issue_health_adoption_token)
+        record, measurement = self._adoption_setup()
+        SystemSetting.objects.create(setting_code="健康_体温_下限", setting_name="体温下限", setting_category="健康測定",
+                                     setting_value="37.1", value_type="数値", unit="℃", is_active=True)
+        pulse_token = issue_health_adoption_token(actor_id=self.staff.pk, health_record=record, measurement=measurement, group="pulse")
+        with self.assertRaises(HealthRecordOperationError):
+            bulk_adopt_health_measurements(SimpleNamespace(user=self.staff), [
+                (record.pk, measurement.pk, "temperature", issue_health_adoption_token(
+                    actor_id=self.staff.pk, health_record=record, measurement=measurement, group="temperature"))
+            ])
+        # A non-flagged group can still be explicitly selected in the same transaction.
+        count = bulk_adopt_health_measurements(SimpleNamespace(user=self.staff), [
+            (record.pk, measurement.pk, "pulse", pulse_token),
+        ])
+        self.assertEqual(count, 1)
+        record.refresh_from_db()
+        measurement.refresh_from_db()
+        self.assertEqual(record.confirmed_pulse, 72)
+        self.assertIsNone(record.confirmed_temperature)
+        self.assertTrue(measurement.adopted_history)
+
+    def test_bulk_adoption_creates_one_no16_history_per_record_with_all_group_changes(self):
+        from .services.health_records import bulk_adopt_health_measurements, issue_health_adoption_token
+        record, measurement = self._adoption_setup()
+        selections = [
+            (record.pk, measurement.pk, group, issue_health_adoption_token(
+                actor_id=self.staff.pk, health_record=record, measurement=measurement, group=group))
+            for group in ("temperature", "pulse")
+        ]
+        bulk_adopt_health_measurements(SimpleNamespace(user=self.staff), selections)
+        histories = OperationHistory.objects.filter(target_entity="No.16", target_record_id=str(record.pk),
+                                                     operation_type=OperationHistory.OperationType.CONFIRM)
+        self.assertEqual(histories.count(), 1)
+        audit = histories.get().change_details
+        self.assertEqual(set(audit["before"]["groups"]), {"temperature", "pulse"})
+        self.assertEqual(set(audit["after"]["groups"]), {"temperature", "pulse"})
+        self.assertEqual(len(audit["request_nonces"]), 2)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.17", target_record_id=str(measurement.pk),
+                                                          operation_type=OperationHistory.OperationType.CONFIRM).count(), 1)
+
+    def test_bulk_adoption_rejects_replay_of_nonrepresentative_nonce_without_changes(self):
+        from django.core import signing
+        from .services.health_records import (HEALTH_ADOPTION_SALT, HealthRecordOperationError,
+            bulk_adopt_health_measurements, issue_health_adoption_token)
+        record, measurement = self._adoption_setup()
+        temperature_token = issue_health_adoption_token(
+            actor_id=self.staff.pk, health_record=record, measurement=measurement, group="temperature")
+        pulse_token = issue_health_adoption_token(
+            actor_id=self.staff.pk, health_record=record, measurement=measurement, group="pulse")
+        selections = [
+            (record.pk, measurement.pk, "temperature", temperature_token),
+            (record.pk, measurement.pk, "pulse", pulse_token),
+        ]
+        bulk_adopt_health_measurements(SimpleNamespace(user=self.staff), selections)
+        record.refresh_from_db(); measurement.refresh_from_db()
+        no16_before = (
+            record.confirmed_temperature, record.confirmed_systolic_blood_pressure,
+            record.confirmed_diastolic_blood_pressure, record.confirmed_pulse,
+            record.confirmed_oxygen_saturation, record.confirmed_temperature_source_id,
+            record.confirmed_blood_pressure_source_id, record.confirmed_pulse_source_id,
+            record.confirmed_oxygen_saturation_source_id, record.confirmation_status,
+            record.confirmed_by_id, record.confirmed_at,
+        )
+        no17_before = (
+            measurement.measured_at, measurement.measured_by_id, measurement.temperature,
+            measurement.systolic_blood_pressure, measurement.diastolic_blood_pressure,
+            measurement.pulse, measurement.oxygen_saturation, measurement.weight,
+            measurement.height, measurement.adopted_history,
+        )
+        history_count_before = OperationHistory.objects.filter(target_entity__in=("No.16", "No.17")).count()
+        aggregate = OperationHistory.objects.get(target_entity="No.16", target_record_id=str(record.pk),
+                                                 operation_type=OperationHistory.OperationType.CONFIRM)
+        self.assertEqual(aggregate.change_details["request_nonce"],
+                         aggregate.change_details["request_nonces"][0])
+        self.assertEqual(aggregate.change_details["request_nonces"][1],
+                         signing.loads(pulse_token, salt=HEALTH_ADOPTION_SALT)["nonce"])
+
+        with self.assertRaisesMessage(HealthRecordOperationError, "一括確認に含まれる操作がすでに処理されています"):
+            bulk_adopt_health_measurements(SimpleNamespace(user=self.staff), [selections[1]])
+
+        record.refresh_from_db(); measurement.refresh_from_db()
+        no16_after = (
+            record.confirmed_temperature, record.confirmed_systolic_blood_pressure,
+            record.confirmed_diastolic_blood_pressure, record.confirmed_pulse,
+            record.confirmed_oxygen_saturation, record.confirmed_temperature_source_id,
+            record.confirmed_blood_pressure_source_id, record.confirmed_pulse_source_id,
+            record.confirmed_oxygen_saturation_source_id, record.confirmation_status,
+            record.confirmed_by_id, record.confirmed_at,
+        )
+        no17_after = (
+            measurement.measured_at, measurement.measured_by_id, measurement.temperature,
+            measurement.systolic_blood_pressure, measurement.diastolic_blood_pressure,
+            measurement.pulse, measurement.oxygen_saturation, measurement.weight,
+            measurement.height, measurement.adopted_history,
+        )
+        self.assertEqual(no16_after, no16_before)
+        self.assertEqual(no17_after, no17_before)
+        self.assertEqual(OperationHistory.objects.filter(target_entity__in=("No.16", "No.17")).count(),
+                         history_count_before)
+
+    def _operation_token(self, record, measurement, operation):
+        from .services.health_records import issue_health_record_operation_token
+        return issue_health_record_operation_token(actor_id=self.staff.pk, health_record=record,
+                                                  measurement=measurement, operation=operation)
+
+    def test_unadopted_measurement_correction_uses_edit_only_and_audits(self):
+        from .services.health_records import correct_health_measurement
+        self.permission.edit_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("edit_permission", "confirm_permission"))
+        self._post(fields={"temperature": "36.5", "pulse": "70"})
+        record, measurement = HealthRecord.objects.get(), HealthMeasurementRecord.objects.get()
+        measured_at, record_value, record_updated_at = measurement.measured_at, record.confirmed_temperature, record.updated_at
+        record_history_count = OperationHistory.objects.filter(target_entity="No.16").count()
+        correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+            measurement_id=measurement.pk, token=self._operation_token(record, measurement, "correct"),
+            values={"temperature": Decimal("36.8"), "pulse": 70}, reason="")
+        measurement.refresh_from_db(); record.refresh_from_db()
+        self.assertEqual(measurement.temperature, Decimal("36.8"))
+        self.assertEqual(measurement.measured_at, measured_at)
+        self.assertEqual(record.confirmed_temperature, record_value)
+        self.assertEqual(record.updated_at, record_updated_at)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.16").count(), record_history_count)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.17", operation_type="変更").count(), 1)
+
+    def test_correction_rejects_stale_snapshot_and_unpaired_blood_pressure(self):
+        from .services.health_records import HealthRecordOperationError, correct_health_measurement
+        self.permission.edit_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("edit_permission",))
+        self._post()
+        record, measurement = HealthRecord.objects.get(), HealthMeasurementRecord.objects.get()
+        token = self._operation_token(record, measurement, "correct")
+        with self.assertRaises(HealthRecordOperationError):
+            correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                measurement_id=measurement.pk, token=token, values={"systolic_blood_pressure": 120}, reason="")
+        measurement.temperature = Decimal("37.0")
+        measurement.save(update_fields=("temperature", "updated_at"))
+        with self.assertRaises(HealthRecordOperationError):
+            correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                measurement_id=measurement.pk, token=token, values={"temperature": Decimal("36.8")}, reason="")
+        measurement.refresh_from_db()
+        self.assertEqual(measurement.temperature, Decimal("37.0"))
+
+    def test_correction_audit_failure_rolls_back_measurement_and_no16(self):
+        from django.db import DatabaseError
+        from .services import health_records
+        from .services.health_records import HealthRecordOperationError, correct_health_measurement
+        self.permission.edit_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("edit_permission",))
+        self._post()
+        record, measurement = HealthRecord.objects.get(), HealthMeasurementRecord.objects.get()
+        token = self._operation_token(record, measurement, "correct")
+        with patch.object(health_records, "_history", side_effect=DatabaseError("audit unavailable")):
+            with self.assertRaises(HealthRecordOperationError):
+                correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                    measurement_id=measurement.pk, token=token,
+                    values={"temperature": Decimal("38.0")}, reason="訂正")
+        measurement.refresh_from_db(); record.refresh_from_db()
+        self.assertEqual(measurement.temperature, Decimal("36.5"))
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.17", operation_type="変更").count(), 0)
+
+    def test_replacement_rejects_measurement_from_another_no16(self):
+        from .services.health_records import HealthRecordOperationError, change_health_measurement_source
+        record, original = self._adoption_setup()
+        self._adopt(record, original, "temperature")
+        record.refresh_from_db(); original.refresh_from_db()
+        other_user = FacilityUser.objects.create(full_name="別対象", name_kana="ベツタイショウ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.target_date)
+        other_record = HealthRecord.objects.create(facility_user=other_user, target_date=self.target_date)
+        replacement = HealthMeasurementRecord.objects.create(health_record=other_record,
+            measured_at=django_timezone.now(), measured_by=self.staff, temperature=Decimal("38.0"))
+        with self.assertRaises(HealthRecordOperationError):
+            change_health_measurement_source(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                measurement_id=original.pk, group="temperature", action="replace",
+                token=self._operation_token(record, original, "replace"), replacement_id=replacement.pk)
+        record.refresh_from_db()
+        self.assertEqual(record.confirmed_temperature_source_id, original.pk)
+
+    def test_currently_adopted_correction_requires_both_permissions_reason_and_syncs_no16(self):
+        from .services.health_records import HealthRecordOperationError, correct_health_measurement
+        record, measurement = self._adoption_setup()
+        self._adopt(record, measurement, "temperature")
+        record.refresh_from_db(); measurement.refresh_from_db()
+        self.permission.edit_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.confirm_permission = FunctionPermission.PermissionValue.DENY
+        self.permission.save(update_fields=("edit_permission", "confirm_permission"))
+        token = self._operation_token(record, measurement, "correct")
+        values = {"temperature": Decimal("37.5"), "systolic_blood_pressure": 120,
+                  "diastolic_blood_pressure": 80, "pulse": 72, "oxygen_saturation": 97}
+        with self.assertRaises(HealthRecordOperationError):
+            correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                measurement_id=measurement.pk, token=token, values=values, reason="修正")
+        record.refresh_from_db(); measurement.refresh_from_db()
+        self.assertEqual(record.confirmed_temperature, Decimal("37.1"))
+        self.permission.confirm_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("confirm_permission",))
+        with self.assertRaises(HealthRecordOperationError):
+            correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                measurement_id=measurement.pk, token=token,
+                values={"systolic_blood_pressure": 120, "diastolic_blood_pressure": 80, "pulse": 72},
+                reason="採用中の体温を消去")
+        with self.assertRaises(HealthRecordOperationError):
+            correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                measurement_id=measurement.pk, token=token, values=values, reason="")
+        token = self._operation_token(record, measurement, "correct")
+        correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+            measurement_id=measurement.pk, token=token, values=values, reason="測定値誤記")
+        record.refresh_from_db(); measurement.refresh_from_db()
+        self.assertEqual(record.confirmed_temperature, Decimal("37.5"))
+        self.assertTrue(measurement.adopted_history)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.16", operation_type="確認").count(), 2)
+
+    def test_past_adopted_correction_requires_both_permissions_and_keeps_no16_unchanged(self):
+        from .services.health_records import HealthRecordOperationError, correct_health_measurement
+        record, original = self._adoption_setup()
+        self._adopt(record, original, "temperature")
+        record.refresh_from_db(); original.refresh_from_db()
+        replacement = HealthMeasurementRecord.objects.create(health_record=record, measured_at=django_timezone.now(),
+            measured_by=self.staff, temperature=Decimal("37.3"), pulse=72)
+        self._adopt(record, replacement, "temperature")
+        record.refresh_from_db(); original.refresh_from_db()
+        self.permission.edit_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("edit_permission",))
+        before_confirmed = (record.confirmed_temperature, record.confirmed_temperature_source_id, record.updated_at)
+        token = self._operation_token(record, original, "correct")
+        with self.assertRaises(HealthRecordOperationError):
+            correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                measurement_id=original.pk, token=token, values={"temperature": Decimal("36.9")}, reason="")
+        correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+            measurement_id=original.pk, token=token, values={"temperature": Decimal("36.9")}, reason="過去採用値の訂正")
+        record.refresh_from_db(); original.refresh_from_db()
+        self.assertEqual((record.confirmed_temperature, record.confirmed_temperature_source_id, record.updated_at), before_confirmed)
+        self.assertTrue(original.adopted_history)
+
+
+    def test_replace_and_release_update_group_atomically_and_preserve_last_confirmer(self):
+        from .services.health_records import change_health_measurement_source
+        record, original = self._adoption_setup()
+        self._adopt(record, original, "temperature")
+        record.refresh_from_db(); original.refresh_from_db()
+        replacement = HealthMeasurementRecord.objects.create(health_record=record, measured_at=django_timezone.now(),
+            measured_by=self.staff, temperature=Decimal("37.4"))
+        token = self._operation_token(record, original, "replace")
+        change_health_measurement_source(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+            measurement_id=original.pk, group="temperature", action="replace", token=token, replacement_id=replacement.pk)
+        record.refresh_from_db(); replacement.refresh_from_db()
+        self.assertEqual(record.confirmed_temperature_source_id, replacement.pk)
+        self.assertEqual(record.confirmed_temperature, Decimal("37.4"))
+        self.assertTrue(replacement.adopted_history)
+        previous_confirmer, previous_at = record.confirmed_by_id, record.confirmed_at
+        token = self._operation_token(record, replacement, "release")
+        change_health_measurement_source(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+            measurement_id=replacement.pk, group="temperature", action="release", token=token, reason="再測定")
+        record.refresh_from_db(); replacement.refresh_from_db()
+        self.assertIsNone(record.confirmed_temperature_source_id)
+        self.assertIsNone(record.confirmed_temperature)
+        self.assertEqual(record.confirmation_status, HealthRecord.ConfirmationStatus.UNCONFIRMED)
+        self.assertEqual(record.confirmed_by_id, previous_confirmer)
+        self.assertEqual(record.confirmed_at, previous_at)
+        self.assertTrue(replacement.adopted_history)
+        # Blood pressure is replaced and released as one paired group.
+        self._adopt(record, original, "blood_pressure")
+        record.refresh_from_db(); original.refresh_from_db()
+        replacement_bp = HealthMeasurementRecord.objects.create(health_record=record, measured_at=django_timezone.now(),
+            measured_by=self.staff, systolic_blood_pressure=125, diastolic_blood_pressure=82)
+        change_health_measurement_source(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+            measurement_id=original.pk, group="blood_pressure", action="replace",
+            token=self._operation_token(record, original, "replace"), replacement_id=replacement_bp.pk)
+        record.refresh_from_db(); replacement_bp.refresh_from_db()
+        self.assertEqual((record.confirmed_systolic_blood_pressure, record.confirmed_diastolic_blood_pressure), (125, 82))
+        prior_confirmed_at = record.confirmed_at
+        change_health_measurement_source(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+            measurement_id=replacement_bp.pk, group="blood_pressure", action="release",
+            token=self._operation_token(record, replacement_bp, "release"), reason="血圧再測定")
+        record.refresh_from_db()
+        self.assertIsNone(record.confirmed_systolic_blood_pressure)
+        self.assertIsNone(record.confirmed_diastolic_blood_pressure)
+        self.assertEqual(record.confirmed_at, prior_confirmed_at)
+
+    def test_referenced_or_historically_adopted_measurement_cannot_be_deleted(self):
+        from .services.health_records import HealthRecordOperationError, delete_health_measurement
+        self.permission.delete_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("delete_permission",))
+        record, measurement = self._adoption_setup()
+        self._adopt(record, measurement, "temperature")
+        record.refresh_from_db(); measurement.refresh_from_db()
+        token = self._operation_token(record, measurement, "delete_measurement")
+        with self.assertRaises(HealthRecordOperationError):
+            delete_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                measurement_id=measurement.pk, token=token, reason="誤登録")
+        self.assertTrue(HealthMeasurementRecord.objects.filter(pk=measurement.pk).exists())
+
+    def test_unadopted_measurement_delete_requires_reason_and_records_before_state(self):
+        from .services.health_records import HealthRecordOperationError, delete_health_measurement
+        self.permission.delete_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("delete_permission",))
+        self._post()
+        record, measurement = HealthRecord.objects.get(), HealthMeasurementRecord.objects.get()
+        token = self._operation_token(record, measurement, "delete_measurement")
+        with self.assertRaises(HealthRecordOperationError):
+            delete_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                measurement_id=measurement.pk, token=token, reason="")
+        delete_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+            measurement_id=measurement.pk, token=token, reason="誤測定")
+        self.assertFalse(HealthMeasurementRecord.objects.filter(pk=measurement.pk).exists())
+        audit = OperationHistory.objects.get(target_entity="No.17", operation_type="削除")
+        self.assertEqual(audit.change_details["before"]["temperature"], "36.5")
+        self.assertEqual(audit.change_details["reason"], "誤測定")
+
+    def test_empty_no16_can_be_deleted_but_record_with_no17_cannot(self):
+        from .services.health_records import HealthRecordOperationError, delete_empty_health_record
+        self.permission.delete_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("delete_permission",))
+        record = HealthRecord.objects.create(facility_user=self.facility_user, target_date=self.target_date)
+        token = self._operation_token(record, None, "delete_health_record")
+        delete_empty_health_record(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                                   token=token, reason="誤登録")
+        self.assertFalse(HealthRecord.objects.filter(pk=record.pk).exists())
+        audit = OperationHistory.objects.get(target_entity="No.16", operation_type="削除")
+        self.assertEqual(audit.change_details["reason"], "誤登録")
+        self._post()
+        record = HealthRecord.objects.get()
+        token = self._operation_token(record, None, "delete_health_record")
+        with self.assertRaises(HealthRecordOperationError):
+            delete_empty_health_record(SimpleNamespace(user=self.staff), health_record_id=record.pk,
+                                       token=token, reason="誤登録")
+
+    def test_threshold_flags_use_inclusive_edges_pair_blood_pressure_and_current_settings_only(self):
+        from .services.health_records import health_measurement_review_flags
+        record, measurement = self._adoption_setup()
+        thresholds = {
+            "temperature_lower": "37.1", "temperature_upper": "38.0",
+            "systolic_lower": "120", "systolic_upper": "140",
+            "diastolic_lower": "70", "diastolic_upper": "80",
+            "pulse_lower": "60", "pulse_upper": "100", "oxygen_saturation_lower": "97",
+        }
+        self.assertEqual(set(health_measurement_review_flags(measurement, thresholds)),
+                         {"temperature", "blood_pressure", "oxygen_saturation"})
+        self.assertEqual(health_measurement_review_flags(measurement, {}), ())
+        # Re-derivation does not alter the recorded values or No.16 confirmation state.
+        record.refresh_from_db()
+        measurement.refresh_from_db()
+        self.assertIsNone(record.confirmed_temperature)
+        self.assertEqual(measurement.temperature, Decimal("37.1"))
+
+    def test_health_page_offers_explicit_adoption_only_with_confirm_permission(self):
+        self._post(fields={"temperature": "37.1"})
+        measurement = HealthMeasurementRecord.objects.get()
+        record = HealthRecord.objects.get()
+        page_without = self.client.get(self.url)
+        self.assertNotContains(page_without, "採用・再確認")
+        self.permission.confirm_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("confirm_permission",))
+        page_with = self.client.get(self.url)
+        self.assertContains(page_with, "採用・再確認")
+        token = re.search(rb'name="adoption_token" value="([^"]+)"', page_with.content).group(1).decode()
+        post = self.client.post(self.url, {
+            "health_action": "adopt", "target_date": self.target_date.isoformat(),
+            "group": "temperature", "measurement_id": measurement.pk, "adoption_token": token,
+        })
+        self.assertEqual(post.status_code, 302)
+        record.refresh_from_db()
+        self.assertEqual(record.confirmed_temperature, Decimal("37.1"))
+
+
+class HealthMeasurementConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        from .services.health_records import issue_health_measurement_token
+
+        self.role = PermissionRole.objects.create(
+            role_name="健康測定競合テスト職員ロール",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-HLTHCONCUR01",
+            password="Concurrency-Health-Password-2026!",
+            permission_role=self.role,
+            full_name="架空の健康測定競合職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.role,
+            business_function="HEALTH_RECORD",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.ALLOW,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.DENY,
+            publish_permission=FunctionPermission.PermissionValue.DENY,
+            manage_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+        self.target_date = django_timezone.localdate()
+        self.facility_user = FacilityUser.objects.create(
+            full_name="架空の健康測定競合対象者",
+            name_kana="カクウノケンコウソクテイキョウゴウタイショウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.target_date,
+        )
+        self.tokens = [
+            issue_health_measurement_token(
+                actor_id=self.staff.pk, facility_user_id=self.facility_user.pk, target_date=self.target_date
+            )
+            for _ in range(2)
+        ]
+
+    def test_parallel_new_measurements_create_one_no16_and_two_no17_records(self):
+        from threading import Barrier, Thread
+        from .services.health_records import register_health_measurement
+
+        barrier = Barrier(2)
+        errors = []
+
+        def register(token):
+            close_old_connections()
+            try:
+                actor = SystemUser.objects.get(pk=self.staff.pk)
+                barrier.wait(timeout=5)
+                register_health_measurement(
+                    SimpleNamespace(user=actor),
+                    self.facility_user.pk,
+                    self.target_date,
+                    {"measured_at": django_timezone.now(), "temperature": Decimal("36.5")},
+                    token,
+                )
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                close_old_connections()
+
+        workers = [Thread(target=register, args=(token,)) for token in self.tokens]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=15)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(HealthRecord.objects.filter(facility_user=self.facility_user, target_date=self.target_date).count(), 1)
+        self.assertEqual(HealthMeasurementRecord.objects.count(), 2)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.16").count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.17").count(), 2)
+
+    def test_parallel_adoptions_serialize_and_reject_the_stale_confirmation(self):
+        from threading import Barrier, Thread
+        from .services.health_records import (HealthRecordOperationError, adopt_health_measurement,
+                                               issue_health_adoption_token)
+
+        permission = FunctionPermission.objects.get(permission_role=self.role, business_function="HEALTH_RECORD")
+        permission.confirm_permission = FunctionPermission.PermissionValue.ALLOW
+        permission.save(update_fields=("confirm_permission",))
+        record = HealthRecord.objects.create(facility_user=self.facility_user, target_date=self.target_date)
+        measurement = HealthMeasurementRecord.objects.create(
+            health_record=record, measured_at=django_timezone.now(), measured_by=self.staff,
+            temperature=Decimal("36.7"), pulse=70,
+        )
+        tokens = [
+            issue_health_adoption_token(actor_id=self.staff.pk, health_record=record,
+                                        measurement=measurement, group=group)
+            for group in ("temperature", "pulse")
+        ]
+        barrier = Barrier(2)
+        outcomes = []
+
+        def adopt(group, token):
+            close_old_connections()
+            try:
+                actor = SystemUser.objects.get(pk=self.staff.pk)
+                barrier.wait(timeout=5)
+                adopt_health_measurement(SimpleNamespace(user=actor), health_record_id=record.pk,
+                                         measurement_id=measurement.pk, group=group, token=token)
+                outcomes.append("saved")
+            except HealthRecordOperationError:
+                outcomes.append("stale")
+            except Exception as exc:
+                outcomes.append(exc)
+            finally:
+                close_old_connections()
+
+        workers = [Thread(target=adopt, args=(group, token)) for group, token in zip(("temperature", "pulse"), tokens)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=15)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(sorted(outcomes), ["saved", "stale"])
+        record.refresh_from_db()
+        measurement.refresh_from_db()
+        self.assertTrue((record.confirmed_temperature is None) ^ (record.confirmed_pulse is None))
+        self.assertTrue(measurement.adopted_history)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.16", operation_type="確認").count(), 1)
