@@ -10,6 +10,8 @@ from django.utils import timezone
 
 from core.forms import (
     CredentialManagementForm,
+    ActivityMasterForm,
+    ActivityOrderForm,
     FacilityOperationInitialForm,
     HealthMeasurementForm,
     HealthMeasurementCorrectionForm,
@@ -45,7 +47,7 @@ from core.forms import (
     WeeklyPlanReviewForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, WaterRecord, WeeklyPlanVersion
+from core.models import ActivityMaster, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealRecord, OtherRecord
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
@@ -153,6 +155,17 @@ from core.services.insight_records import (
     issue_insight_record_token,
     visible_insights,
 )
+from core.services.activity_master import (
+    ActivityMasterOperationError,
+    active_activities,
+    create_activity,
+    change_activity_status,
+    edit_activity,
+    issue_create_token as issue_activity_create_token,
+    issue_record_token as issue_activity_record_token,
+    issue_order_token as issue_activity_order_token,
+    save_activity_order,
+)
 
 
 WEEKLY_PLAN_REVIEW_SALT = "project-a.weekly-plan-initial-review"
@@ -201,6 +214,9 @@ def _staff_home_links(request):
         "can_access_meal_records": any(
             _can(request, "MEAL_RECORD", operation)
             for operation in ("view", "create", "edit", "delete", "confirm", "publish")
+        ),
+        "can_access_activity_master": any(
+            _can(request, "ACTIVITY_MASTER", operation) for operation in ("view", "create", "edit", "manage")
         ),
         "can_access_insights": bool(
             allowed_insight_categories(request, "view") or allowed_insight_categories(request, "create")
@@ -1738,4 +1754,152 @@ def insight_record_list(request):
         "menu_choices": list(MealMenu.objects.filter(target_date=target_date).order_by("meal_type", "pk")),
         "insight_publish_choices": OtherRecord.PublishStatus.choices,
         "selected_user_id": selected_user_id, "message": message,
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def activity_master_list(request):
+    permissions = {operation: _can(request, "ACTIVITY_MASTER", operation)
+                   for operation in ("view", "create", "edit", "manage")}
+    if not any(permissions.values()):
+        raise PermissionDenied("活動マスタを利用する権限がありません。")
+    message = {"created": "活動を登録しました。", "updated": "活動を変更しました。",
+               "disabled": "活動を無効化しました。", "enabled": "活動を再有効化しました。",
+               "ordered": "活動の表示順を保存しました。"}.get(request.GET.get("result"))
+    form = None
+    if request.method == "POST":
+        if not permissions["create"]:
+            raise PermissionDenied("活動を登録する権限がありません。")
+        form = ActivityMasterForm(request.POST)
+        if not permissions["manage"]:
+            form.fields.pop("is_active", None)
+        if form.is_valid():
+            try:
+                record = create_activity(
+                    request, token=request.POST.get("operation_token", ""),
+                    activity_name=form.cleaned_data["activity_name"],
+                    activity_category=form.cleaned_data["activity_category"],
+                    activity_description=form.cleaned_data["activity_description"],
+                    is_active=form.cleaned_data.get("is_active") or ActivityMaster.Status.ACTIVE,
+                )
+                return redirect(f"{request.path}?result=created&record={record.pk}")
+            except ActivityMasterOperationError as exc:
+                form.add_error(None, str(exc))
+    rows = []
+    if permissions["view"]:
+        qs = ActivityMaster.objects.all()
+        query = request.POST.get("q", "") if request.method == "POST" else request.GET.get("q", "")
+        category = request.GET.get("category", "")
+        status = request.GET.get("status", ActivityMaster.Status.ACTIVE)
+        if query.strip():
+            qs = qs.filter(activity_name__icontains=query.strip())
+        if category in ActivityMaster.Category.values:
+            qs = qs.filter(activity_category=category)
+        if status in ActivityMaster.Status.values:
+            qs = qs.filter(is_active=status)
+        elif status != "all":
+            status = ActivityMaster.Status.ACTIVE
+            qs = qs.filter(is_active=status)
+        rows = list(qs.order_by("sort_order", "pk"))
+        for row in rows:
+            row.edit_token = issue_activity_record_token(actor_id=request.user.pk, record=row, operation="edit") \
+                if permissions["edit"] else None
+            row.status_token = issue_activity_record_token(actor_id=request.user.pk, record=row, operation="status") \
+                if permissions["manage"] else None
+    if form is None and permissions["create"]:
+        form = ActivityMasterForm()
+        if not permissions["manage"]:
+            form.fields.pop("is_active", None)
+    return render(request, "core/activity_master_list.html", {
+        "rows": rows, "form": form, "permissions": permissions,
+        "create_token": issue_activity_create_token(actor_id=request.user.pk) if permissions["create"] else None,
+        "categories": ActivityMaster.Category.choices, "statuses": ActivityMaster.Status.choices,
+        "selected_query": request.GET.get("q", ""),
+        "selected_category": request.GET.get("category", ""),
+        "selected_status": request.GET.get("status", ActivityMaster.Status.ACTIVE),
+        "message": message,
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def activity_master_edit(request, record_id):
+    can_view = _can(request, "ACTIVITY_MASTER", "view")
+    can_edit = _can(request, "ACTIVITY_MASTER", "edit")
+    can_manage = _can(request, "ACTIVITY_MASTER", "manage")
+    if not can_view or not (can_edit or can_manage):
+        raise PermissionDenied("活動の詳細参照・変更権限がありません。")
+    record = get_object_or_404(ActivityMaster, pk=record_id)
+    if request.method == "POST":
+        form = ActivityMasterForm(request.POST)
+        if not can_manage:
+            form.fields.pop("is_active", None)
+        if not can_edit:
+            for field in ("activity_name", "activity_category", "activity_description"):
+                form.fields.pop(field, None)
+        if form.is_valid():
+            try:
+                edit_activity(
+                    request, record_id=record.pk, token=request.POST.get("operation_token", ""),
+                    activity_name=form.cleaned_data.get("activity_name", record.activity_name),
+                    activity_category=form.cleaned_data.get("activity_category", record.activity_category),
+                    activity_description=form.cleaned_data.get("activity_description", record.activity_description),
+                    is_active=form.cleaned_data.get("is_active") if can_manage else None,
+                )
+                return redirect(f"/staff/activity-masters/?result=updated")
+            except ActivityMasterOperationError as exc:
+                form.add_error(None, str(exc))
+        record.refresh_from_db()
+    else:
+        initial = {"activity_name": record.activity_name, "activity_category": record.activity_category,
+                   "activity_description": record.activity_description, "is_active": record.is_active}
+        form = ActivityMasterForm(initial=initial)
+        if not can_manage:
+            form.fields.pop("is_active", None)
+        if not can_edit:
+            for field in ("activity_name", "activity_category", "activity_description"):
+                form.fields.pop(field, None)
+    return render(request, "core/activity_master_edit.html", {
+        "record": record, "form": form, "can_edit": can_edit, "can_manage": can_manage,
+        "operation_token": issue_activity_record_token(actor_id=request.user.pk, record=record, operation="edit"),
+    })
+
+
+@require_POST
+def activity_master_status(request, record_id):
+    if not _can(request, "ACTIVITY_MASTER", "manage"):
+        raise PermissionDenied("活動の有効状態を変更する管理権限がありません。")
+    requested = request.POST.get("is_active")
+    if requested not in ActivityMaster.Status.values:
+        raise PermissionDenied("変更後の有効状態を確認できません。")
+    record = get_object_or_404(ActivityMaster, pk=record_id)
+    try:
+        change_activity_status(request, record_id=record.pk,
+                               token=request.POST.get("operation_token", ""), is_active=requested)
+        result = "enabled" if requested == ActivityMaster.Status.ACTIVE else "disabled"
+    except ActivityMasterOperationError:
+        result = "status_error"
+    return redirect(f"/staff/activity-masters/?result={result}")
+
+
+@require_http_methods(["GET", "POST"])
+def activity_master_order(request):
+    if not (_can(request, "ACTIVITY_MASTER", "view") and _can(request, "ACTIVITY_MASTER", "manage")):
+        raise PermissionDenied("表示順管理には閲覧権限と管理権限が必要です。")
+    records = list(active_activities())
+    message = None
+    token = issue_activity_order_token(actor_id=request.user.pk, records=records)
+    if request.method == "POST":
+        form = ActivityOrderForm(request.POST)
+        if form.is_valid():
+            try:
+                ordered_ids = request.POST.getlist("ordered_ids")
+                save_activity_order(request, token=request.POST.get("operation_token", ""), ordered_ids=ordered_ids)
+                return redirect("/staff/activity-masters/?result=ordered")
+            except ActivityMasterOperationError as exc:
+                message = str(exc)
+        else:
+            message = "表示順を確認してください。"
+    return render(request, "core/activity_master_order.html", {
+        "records": records, "operation_token": token, "message": message,
+        "order_form": ActivityOrderForm(),
     })

@@ -893,6 +893,58 @@ class MealMenu(TimestampedModel):
         ]
 
 
+class ActivityMaster(TimestampedModel):
+    """No.5: reusable activity catalog referenced by future activity plans."""
+
+    id = models.BigAutoField(primary_key=True, verbose_name="活動マスタID")
+
+    class Category(models.TextChoices):
+        EXERCISE = "体操", "体操"
+        CRAFT = "創作", "創作"
+        MUSIC = "音楽", "音楽"
+        BRAIN_TRAINING = "脳トレ", "脳トレ"
+        OUTING = "外出", "外出"
+        SOCIAL = "交流", "交流"
+        EVENT = "イベント", "イベント"
+        OTHER = "その他", "その他"
+
+    class Status(models.TextChoices):
+        ACTIVE = "有効", "有効"
+        INACTIVE = "無効", "無効"
+
+    activity_name = models.TextField(verbose_name="活動名")
+    activity_category = models.CharField(max_length=4, choices=Category, verbose_name="活動区分")
+    activity_description = models.TextField(blank=True, verbose_name="活動説明")
+    is_active = models.CharField(max_length=2, choices=Status, default=Status.ACTIVE, verbose_name="有効状態")
+    sort_order = models.PositiveIntegerField(null=True, blank=True, verbose_name="表示順")
+
+    class Meta:
+        verbose_name = "活動マスタ"
+        verbose_name_plural = "活動マスタ"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(activity_category__in=("体操", "創作", "音楽", "脳トレ", "外出", "交流", "イベント", "その他")),
+                name="core_activity_category_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(is_active__in=("有効", "無効")),
+                name="core_activity_status_values",
+            ),
+            models.CheckConstraint(
+                condition=~Exact(Trim("activity_name"), Value("")),
+                name="core_activity_name_nonblank",
+            ),
+            models.UniqueConstraint(
+                Trim("activity_name"),
+                name="core_activity_name_trimmed_uniq",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        self.activity_name = self.activity_name.strip()
+        return super().save(*args, **kwargs)
+
+
 class MealRecord(TimestampedModel):
     """No.19: facility-user intake record for one No.8 meal menu."""
 

@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>活動の参照・編集 | Project A</title></head>
+<body><main>
+  <p><a href="{% url 'activity-master-list' %}">活動マスタ一覧へ戻る</a></p>
+  <h1>活動の参照・編集</h1>
+  {% if can_edit or can_manage %}<form method="post" id="activity-edit-form" data-dirty="{% if form.errors %}true{% else %}false{% endif %}">{% csrf_token %}<input type="hidden" name="operation_token" value="{{ operation_token }}">{{ form.as_p }}<button type="submit">変更を保存</button></form>{% else %}
+  <dl><dt>活動名</dt><dd>{{ record.activity_name }}</dd><dt>活動区分</dt><dd>{{ record.get_activity_category_display }}</dd><dt>活動説明</dt><dd>{{ record.activity_description|default:"－" }}</dd><dt>有効状態</dt><dd>{{ record.get_is_active_display }}</dd><dt>表示順</dt><dd>{{ record.sort_order|default:"未設定" }}</dd></dl>{% endif %}
+</main>
+<script>
+  const editForm=document.getElementById('activity-edit-form');
+  if(editForm){let dirty=editForm.dataset.dirty==='true';editForm.addEventListener('input',()=>dirty=true);editForm.addEventListener('change',()=>dirty=true);editForm.addEventListener('submit',()=>dirty=false);window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});}
+</script>
+</body></html>

@@ -30,6 +30,10 @@ from core.views import (
     meal_menu_delete,
     meal_record_list,
     insight_record_list,
+    activity_master_list,
+    activity_master_edit,
+    activity_master_status,
+    activity_master_order,
 )
 
 
@@ -46,6 +50,10 @@ urlpatterns = [
     path("staff/meal-menus/<int:meal_menu_id>/delete/", meal_menu_delete, name="meal-menu-delete"),
     path("staff/meal-records/", meal_record_list, name="meal-record-list"),
     path("staff/insights/", insight_record_list, name="insight-record-list"),
+    path("staff/activity-masters/", activity_master_list, name="activity-master-list"),
+    path("staff/activity-masters/<int:record_id>/edit/", activity_master_edit, name="activity-master-edit"),
+    path("staff/activity-masters/<int:record_id>/status/", activity_master_status, name="activity-master-status"),
+    path("staff/activity-masters/order/", activity_master_order, name="activity-master-order"),
     path("staff/logout/", staff_logout, name="staff-logout"),
     path("staff/accounts/", staff_account_list, name="staff-account-list"),
     path("staff/accounts/new/", staff_account_new, name="staff-account-new"),

@@ -22,6 +22,7 @@ from django.test.utils import override_settings
 from django.utils import timezone as django_timezone
 
 from .models import (
+    ActivityMaster,
     BUSINESS_FUNCTION_CODES,
     FacilityUser,
     FunctionPermission,
@@ -695,6 +696,7 @@ class DatabaseConstraintTests(TestCase):
             MealMenu.objects.count(),
             MealRecord.objects.count(),
             OtherRecord.objects.count(),
+            ActivityMaster.objects.count(),
         )
         cls.role = PermissionRole.objects.create(
             role_name="テスト職員",
@@ -738,6 +740,7 @@ class DatabaseConstraintTests(TestCase):
             "core_mealmenu",
             "core_mealrecord",
             "core_otherrecord",
+            "core_activitymaster",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -749,7 +752,7 @@ class DatabaseConstraintTests(TestCase):
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
-        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")
@@ -5911,3 +5914,184 @@ class InsightRecordTests(TestCase):
                     token=self._record_token(record, "delete"), reason="誤登録")
         self.assertTrue(OtherRecord.objects.filter(pk=record.pk).exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity="No.23", operation_type="削除").exists())
+
+
+class ActivityMasterTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.role = PermissionRole.objects.create(
+            role_name="活動マスタテスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.staff = SystemUser.objects.create_user(
+            login_identifier="PA-ACTIVITY0001", password="Activity-Master-Test-Password-1",
+            permission_role=cls.role, full_name="活動マスタ職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        cls.permission = FunctionPermission.objects.create(
+            permission_role=cls.role, business_function="ACTIVITY_MASTER",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.ALLOW,
+            edit_permission=FunctionPermission.PermissionValue.ALLOW,
+            delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.ALLOW,
+        )
+
+    def setUp(self):
+        from types import SimpleNamespace
+        self.request = SimpleNamespace(user=self.staff)
+        self.client.force_login(self.staff)
+
+    def _set_permissions(self, *, view="ALLOW", create="ALLOW", edit="ALLOW", manage="ALLOW"):
+        FunctionPermission.objects.filter(pk=self.permission.pk).update(
+            view_permission=view, create_permission=create, edit_permission=edit, manage_permission=manage,
+        )
+
+    def _create(self, name, *, status="有効", category="体操"):
+        from core.services.activity_master import create_activity, issue_create_token
+        return create_activity(
+            self.request, token=issue_create_token(actor_id=self.staff.pk), activity_name=name,
+            activity_category=category, activity_description="説明", is_active=status,
+        )
+
+    def test_no5_contains_exactly_eight_attributes_and_eight_initial_categories(self):
+        fields = {field.name for field in ActivityMaster._meta.fields}
+        self.assertEqual(fields, {"id", "activity_name", "activity_category", "activity_description",
+                                  "is_active", "sort_order", "created_at", "updated_at"})
+        self.assertEqual(ActivityMaster._meta.pk.verbose_name, "活動マスタID")
+        self.assertEqual(len(ActivityMaster.Category.choices), 8)
+        self.assertFalse(any(field.is_relation for field in ActivityMaster._meta.fields))
+
+    def test_active_create_requires_create_and_places_new_row_first_with_history(self):
+        self._create("既存活動")
+        row = self._create("新しい活動")
+        self.assertEqual(row.sort_order, 0)
+        self.assertEqual(list(ActivityMaster.objects.filter(is_active="有効").order_by("sort_order", "pk").values_list("activity_name", flat=True)),
+                         ["新しい活動", "既存活動"])
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.5", target_record_id=str(row.pk),
+                                                          operation_type="登録").count(), 1)
+
+    def test_inactive_create_requires_both_create_and_manage(self):
+        from core.services.activity_master import ActivityMasterOperationError, create_activity, issue_create_token
+        self._set_permissions(manage="DENY")
+        with self.assertRaises(ActivityMasterOperationError):
+            create_activity(self.request, token=issue_create_token(actor_id=self.staff.pk),
+                            activity_name="無効", activity_category="その他", is_active="無効")
+        self.assertEqual(ActivityMaster.objects.count(), 0)
+        self._set_permissions(manage="ALLOW")
+        row = self._create("無効", status="無効", category="その他")
+        self.assertIsNone(row.sort_order)
+
+    def test_unique_name_is_enforced_across_status_and_categories(self):
+        from core.services.activity_master import ActivityMasterOperationError, create_activity, issue_create_token
+        self._create("同名")
+        with self.assertRaises(ActivityMasterOperationError):
+            create_activity(self.request, token=issue_create_token(actor_id=self.staff.pk),
+                            activity_name="同名", activity_category="音楽", is_active="無効")
+        self.assertEqual(ActivityMaster.objects.count(), 1)
+
+    def test_edit_and_manage_permissions_are_independent_and_combined_changes_require_both(self):
+        from core.services.activity_master import ActivityMasterOperationError, edit_activity, issue_record_token
+        row = self._create("変更対象")
+        token = issue_record_token(actor_id=self.staff.pk, record=row, operation="edit")
+        self._set_permissions(edit="DENY", manage="ALLOW")
+        with self.assertRaises(ActivityMasterOperationError):
+            edit_activity(self.request, record_id=row.pk, token=token, activity_name="編集",
+                           activity_category="体操", activity_description="説明")
+        edit_activity(self.request, record_id=row.pk, token=token, activity_name="変更対象",
+                      activity_category="体操", activity_description="説明", is_active="無効")
+        row.refresh_from_db()
+        self.assertEqual(row.is_active, "無効")
+        self._set_permissions(edit="ALLOW", manage="DENY")
+        token = issue_record_token(actor_id=self.staff.pk, record=row, operation="edit")
+        with self.assertRaises(ActivityMasterOperationError):
+            edit_activity(self.request, record_id=row.pk, token=token, activity_name="編集",
+                          activity_category="体操", activity_description="説明", is_active="有効")
+        self.assertEqual(ActivityMaster.objects.get(pk=row.pk).activity_name, "変更対象")
+
+    def test_disable_and_reenable_keep_record_identity_and_reenable_promotes(self):
+        from core.services.activity_master import change_activity_status, issue_record_token
+        first = self._create("一番目")
+        second = self._create("二番目")
+        token = issue_record_token(actor_id=self.staff.pk, record=second, operation="status")
+        change_activity_status(self.request, record_id=second.pk, token=token, is_active="無効")
+        self.assertTrue(ActivityMaster.objects.filter(pk=second.pk, is_active="無効").exists())
+        second.refresh_from_db()
+        token = issue_record_token(actor_id=self.staff.pk, record=second, operation="status")
+        change_activity_status(self.request, record_id=second.pk, token=token, is_active="有効")
+        self.assertEqual(list(ActivityMaster.objects.filter(is_active="有効").order_by("sort_order", "pk").values_list("pk", flat=True)),
+                         [second.pk, first.pk])
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.5", target_record_id=str(second.pk)).count(), 3)
+
+    def test_null_order_rows_are_last_and_tied_by_primary_key(self):
+        first = self._create("先頭")
+        null_a = ActivityMaster.objects.create(activity_name="末尾A", activity_category="体操", sort_order=None)
+        null_b = ActivityMaster.objects.create(activity_name="末尾B", activity_category="体操", sort_order=None)
+        self.assertEqual(list(ActivityMaster.objects.filter(is_active="有効").order_by("sort_order", "pk").values_list("pk", flat=True)),
+                         [first.pk, null_a.pk, null_b.pk])
+
+    def test_order_save_updates_each_changed_row_and_rejects_stale_or_incomplete_lists(self):
+        from core.services.activity_master import ActivityMasterOperationError, issue_order_token, save_activity_order
+        a, b, c = self._create("順A"), self._create("順B"), self._create("順C")
+        records = list(ActivityMaster.objects.filter(is_active="有効").order_by("sort_order", "pk"))
+        token = issue_order_token(actor_id=self.staff.pk, records=records)
+        stale_token = token
+        before = OperationHistory.objects.filter(target_entity="No.5").count()
+        save_activity_order(self.request, token=token, ordered_ids=[a.pk, b.pk, c.pk])
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.5").count(), before + 2)
+        with self.assertRaises(ActivityMasterOperationError):
+            save_activity_order(self.request, token=stale_token, ordered_ids=[a.pk, b.pk, c.pk])
+        stale = issue_order_token(actor_id=self.staff.pk, records=list(ActivityMaster.objects.filter(is_active="有効").order_by("sort_order", "pk")))
+        with self.assertRaises(ActivityMasterOperationError):
+            save_activity_order(self.request, token=stale, ordered_ids=[a.pk, b.pk])
+
+    def test_order_save_requires_view_and_manage(self):
+        self._set_permissions(manage="DENY")
+        self.assertEqual(self.client.get("/staff/activity-masters/order/").status_code, 403)
+        self._set_permissions(view="DENY", manage="ALLOW")
+        self.assertEqual(self.client.get("/staff/activity-masters/order/").status_code, 403)
+
+    def test_create_only_cannot_view_existing_activities_or_access_details(self):
+        row = self._create("閲覧非許可")
+        self._set_permissions(view="DENY", edit="ALLOW", manage="DENY")
+        response = self.client.get("/staff/activity-masters/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["rows"], [])
+        self.assertEqual(self.client.get(f"/staff/activity-masters/{row.pk}/edit/").status_code, 403)
+        self.assertNotContains(response, "閲覧非許可")
+
+    def test_http_create_defaults_active_and_status_post_requires_manage(self):
+        from core.services.activity_master import issue_create_token
+        payload = {"operation_token": issue_create_token(actor_id=self.staff.pk),
+                   "activity_name": "画面登録", "activity_category": "交流", "activity_description": ""}
+        response = self.client.post("/staff/activity-masters/", payload)
+        self.assertEqual(response.status_code, 302, response.content.decode())
+        row = ActivityMaster.objects.get(activity_name="画面登録")
+        self.assertEqual(row.is_active, "有効")
+        self._set_permissions(manage="DENY")
+        status_token = __import__("core.services.activity_master", fromlist=["issue_record_token"]).issue_record_token(
+            actor_id=self.staff.pk, record=row, operation="status")
+        self.assertEqual(self.client.post(f"/staff/activity-masters/{row.pk}/status/", {
+            "operation_token": status_token, "is_active": "無効",
+        }).status_code, 403)
+        row.refresh_from_db()
+        self.assertEqual(row.is_active, "有効")
+
+    def test_audit_failure_rolls_back_creation(self):
+        from core.services.activity_master import create_activity, issue_create_token
+        with patch("core.services.activity_master.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                create_activity(self.request, token=issue_create_token(actor_id=self.staff.pk),
+                                activity_name="監査失敗", activity_category="体操")
+        self.assertFalse(ActivityMaster.objects.filter(activity_name="監査失敗").exists())
+
+    def test_double_submission_token_cannot_create_duplicate(self):
+        from core.services.activity_master import ActivityMasterOperationError, create_activity, issue_create_token
+        token = issue_create_token(actor_id=self.staff.pk)
+        create_activity(self.request, token=token, activity_name="二重送信", activity_category="音楽")
+        with self.assertRaises(ActivityMasterOperationError):
+            create_activity(self.request, token=token, activity_name="二重送信", activity_category="音楽")
+        self.assertEqual(ActivityMaster.objects.filter(activity_name="二重送信").count(), 1)

@@ -26,6 +26,7 @@
       {% if can_access_meal_menus %}<p><a href="{% url 'meal-menu-list' %}">食事メニュー管理</a></p>{% endif %}
       {% if can_access_meal_records %}<p><a href="{% url 'meal-record-list' %}">食事記録</a></p>{% endif %}
       {% if can_access_insights %}<p><a href="{% url 'insight-record-list' %}">気づき記録</a></p>{% endif %}
+      {% if can_access_activity_master %}<p><a href="{% url 'activity-master-list' %}">活動マスタ管理</a></p>{% endif %}
     </nav>
     <form method="post" action="{% url 'staff-logout' %}">
       {% csrf_token %}

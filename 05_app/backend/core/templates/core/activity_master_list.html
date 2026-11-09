@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>活動マスタ管理 | Project A</title></head>
+<body>
+<main>
+  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
+  <h1>活動マスタ管理</h1>
+  {% if message %}<p role="status">{{ message }}</p>{% endif %}
+  {% if permissions.view %}
+  <form method="get">
+    <label>活動名 <input type="search" name="q" value="{{ selected_query }}"></label>
+    <label>活動区分 <select name="category"><option value="">すべて</option>{% for value,label in categories %}<option value="{{ value }}"{% if selected_category == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+    <label>有効状態 <select name="status"><option value="有効"{% if selected_status == '有効' %} selected{% endif %}>有効</option><option value="無効"{% if selected_status == '無効' %} selected{% endif %}>無効</option><option value="all"{% if selected_status == 'all' %} selected{% endif %}>すべて</option></select></label>
+    <button type="submit">検索・絞り込み</button>
+  </form>
+  <h2>登録済み活動</h2>
+  {% if rows %}<table><thead><tr><th>活動名</th><th>活動区分</th><th>説明</th><th>有効状態</th><th>操作</th></tr></thead><tbody>
+  {% for row in rows %}<tr><td>{{ row.activity_name }}</td><td>{{ row.get_activity_category_display }}</td><td>{{ row.activity_description|default:"－" }}</td><td>{{ row.get_is_active_display }}</td><td>
+    {% if row.edit_token %}<a href="{% url 'activity-master-edit' row.pk %}">参照・編集</a>{% endif %}
+    {% if row.status_token %}<form method="post" action="{% url 'activity-master-status' row.pk %}" onsubmit="return confirm('有効状態を変更します。よろしいですか？');">{% csrf_token %}<input type="hidden" name="operation_token" value="{{ row.status_token }}"><input type="hidden" name="is_active" value="{% if row.is_active == '有効' %}無効{% else %}有効{% endif %}"><button type="submit">{% if row.is_active == '有効' %}無効化{% else %}再有効化{% endif %}</button></form>{% endif %}
+  </td></tr>{% endfor %}</tbody></table>{% else %}<p>条件に一致する活動はありません。</p>{% endif %}
+  {% if permissions.manage %}<p><a href="{% url 'activity-master-order' %}">活動の表示順管理</a></p>{% endif %}
+  {% elif permissions.create %}<p>登録済み活動の参照には閲覧権限が必要です。</p>{% endif %}
+  {% if permissions.create %}<h2>活動を新規登録</h2>
+  <p>活動区分は初期候補8種類から選択します。表示順は一覧へ入力せず、新しい有効活動は先頭に配置します。</p>
+  <form method="post" id="activity-create-form" data-dirty="{% if form.errors %}true{% else %}false{% endif %}">{% csrf_token %}<input type="hidden" name="operation_token" value="{{ create_token }}">{{ form.as_p }}<button type="submit">登録</button></form>{% endif %}
+</main>
+<script>
+  const createForm=document.getElementById('activity-create-form');
+  if(createForm){let dirty=createForm.dataset.dirty==='true';createForm.addEventListener('input',()=>dirty=true);createForm.addEventListener('change',()=>dirty=true);createForm.addEventListener('submit',()=>dirty=false);window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});}
+</script>
+</body>
+</html>

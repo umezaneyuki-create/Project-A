@@ -3,7 +3,7 @@
 from django import forms
 from django.core.validators import RegexValidator
 
-from core.models import FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, WeeklyPlanVersion
+from core.models import ActivityMaster, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, WeeklyPlanVersion
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
 
 
@@ -460,3 +460,14 @@ class InsightPublicationForm(forms.Form):
 class InsightDeleteForm(forms.Form):
     reason = forms.CharField(label="誤登録理由", strip=True, widget=forms.Textarea(attrs={"rows": 2}))
     confirm_delete = forms.BooleanField(label="この1件の誤登録を削除することを確認しました", required=True)
+
+
+class ActivityMasterForm(forms.Form):
+    activity_name = forms.CharField(label="活動名", strip=True)
+    activity_category = forms.ChoiceField(label="活動区分", choices=ActivityMaster.Category.choices)
+    activity_description = forms.CharField(label="活動説明", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 3}))
+    is_active = forms.ChoiceField(label="有効状態", choices=ActivityMaster.Status.choices, initial=ActivityMaster.Status.ACTIVE, required=False)
+
+
+class ActivityOrderForm(forms.Form):
+    ordered_ids = forms.CharField(widget=forms.HiddenInput)
