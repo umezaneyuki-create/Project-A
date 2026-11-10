@@ -83,6 +83,13 @@ SESSION_SAVE_EVERY_REQUEST = False
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 
+# Photo files are held outside static/public URL routing and are served only
+# through the permission-checked photo image view. Deployments may point this
+# path at a dedicated private volume.
+PROJECT_A_PRIVATE_PHOTO_ROOT = Path(
+    os.environ.get("PROJECT_A_PRIVATE_PHOTO_ROOT", BASE_DIR / "private_photos")
+)
+
 # Credential email settings are intentionally empty until a deployment supplies
 # encrypted SMTP details and facility-specific message content through env vars.
 EMAIL_BACKEND = "django.core.mail.backends.smtp.EmailBackend"

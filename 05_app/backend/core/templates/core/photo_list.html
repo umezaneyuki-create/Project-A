@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>写真管理 | Project A</title>
+</head>
+<body>
+  <main>
+    <p><a href="{% url 'today-facility-users' %}">本日の利用者一覧へ戻る</a></p>
+    <h1>写真管理</h1>
+    {% if message %}<p role="status">{{ message }}</p>{% endif %}
+    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+
+    {% if permissions.create %}
+      <section aria-labelledby="photo-create-heading">
+        <h2 id="photo-create-heading">一般写真を登録</h2>
+        <p>登録した写真は職員向けの非公開領域に保存されます。</p>
+        <form method="post" enctype="multipart/form-data">
+          {% csrf_token %}
+          <input type="hidden" name="action" value="create">
+          <input type="hidden" name="operation_token" value="{{ create_token }}">
+          {{ create_form.non_field_errors }}
+          {% for field in create_form %}<p>{{ field.label_tag }} {{ field }} {{ field.errors }}</p>{% endfor %}
+          <button type="submit">写真を登録</button>
+        </form>
+      </section>
+    {% endif %}
+
+    {% if permissions.view %}
+      <section aria-labelledby="photo-list-heading">
+        <h2 id="photo-list-heading">登録済み写真</h2>
+        {% if photos %}
+          {% for item in photos %}
+            <article id="photo-{{ item.record.pk }}">
+              <h3>写真 {{ item.record.pk }}（{{ item.record.photo_category }}）</h3>
+              <p>登録職員：{{ item.record.recorder.full_name }}</p>
+              <p>撮影日時：{% if item.record.captured_at %}{{ item.record.captured_at|date:"Y-m-d H:i" }}{% else %}未登録{% endif %}</p>
+              <p>登録日時：{{ item.record.created_at|date:"Y-m-d H:i" }}</p>
+              <img src="{{ item.image_url }}" alt="写真 {{ item.record.pk }}" style="max-width: min(100%, 36rem); height: auto">
+              <p>内部コメント：{{ item.record.comment|default:"（なし）" }}</p>
+              <p>関連利用者：</p>
+              {% if item.tags %}
+                <ul>
+                  {% for tag in item.tags %}
+                    <li>{{ tag.facility_user.full_name }}
+                      {% if permissions.edit %}
+                        <form method="post">
+                          {% csrf_token %}
+                          <input type="hidden" name="action" value="tag_remove">
+                          <input type="hidden" name="photo_id" value="{{ item.record.pk }}">
+                          <input type="hidden" name="tag_id" value="{{ tag.relation.pk }}">
+                          <input type="hidden" name="operation_token" value="{{ tag.token }}">
+                          <button type="submit">この利用者タグを解除</button>
+                        </form>
+                      {% endif %}
+                    </li>
+                  {% endfor %}
+                </ul>
+              {% else %}<p>タグなし</p>{% endif %}
+              {% if permissions.edit %}
+                <form method="post">
+                  {% csrf_token %}
+                  <input type="hidden" name="action" value="comment">
+                  <input type="hidden" name="photo_id" value="{{ item.record.pk }}">
+                  <input type="hidden" name="operation_token" value="{{ item.comment_token }}">
+                  <label>内部コメント {{ item.comment_form.comment }}</label>
+                  <button type="submit">コメントを保存</button>
+                </form>
+                <form method="post">
+                  {% csrf_token %}
+                  <input type="hidden" name="action" value="tag_add">
+                  <input type="hidden" name="photo_id" value="{{ item.record.pk }}">
+                  <input type="hidden" name="operation_token" value="{{ item.tag_add_token }}">
+                  {{ tag_form.facility_user.label_tag }} {{ tag_form.facility_user }}
+                  <button type="submit">利用者タグを追加</button>
+                </form>
+              {% endif %}
+              {% if permissions.delete %}
+                <details>
+                  <summary>この写真を例外削除</summary>
+                  <p>対象写真：{{ item.record.pk }}／関連利用者：{{ item.tags|length }}名</p>
+                  <form method="post">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="delete">
+                    <input type="hidden" name="photo_id" value="{{ item.record.pk }}">
+                    <input type="hidden" name="operation_token" value="{{ item.delete_token }}">
+                    {{ delete_form.reason.label_tag }} {{ delete_form.reason }}
+                    {{ delete_form.confirm_delete }} {{ delete_form.confirm_delete.label_tag }}
+                    <button type="submit">写真1件を削除</button>
+                  </form>
+                </details>
+              {% endif %}
+            </article>
+          {% endfor %}
+        {% else %}<p>参照可能な写真はありません。</p>{% endif %}
+      </section>
+    {% else %}
+      <p>写真一覧の参照権限がないため、登録済み写真は表示されません。</p>
+    {% endif %}
+  </main>
+</body>
+</html>

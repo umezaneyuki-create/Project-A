@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>来所予定・出欠管理 | Project A</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #20252b; background: #f4f6f8; }
+    body { margin: 0; padding: 1rem; }
+    main { max-width: 80rem; margin: auto; }
+    header, .toolbar, .actions { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
+    header { justify-content: space-between; }
+    section { margin: 1rem 0; padding: 1rem; background: white; border: 1px solid #c8d0d7; border-radius: .5rem; }
+    nav a, button, .button { display: inline-block; border: 1px solid #8795a1; border-radius: .35rem; background: white; color: #17212b; padding: .5rem .8rem; font: inherit; text-decoration: none; cursor: pointer; }
+    input, select, textarea { box-sizing: border-box; min-height: 2.4rem; padding: .35rem; font: inherit; }
+    label { display: block; margin: .65rem 0 .2rem; font-weight: 650; }
+    textarea { width: 100%; }
+    table { width: 100%; border-collapse: collapse; background: white; }
+    th, td { border-bottom: 1px solid #d8dee3; padding: .55rem; text-align: left; vertical-align: top; }
+    .message { min-height: 1.5rem; color: #175c36; }
+    .errors { color: #a21d24; }
+    .review { color: #8b4b00; font-weight: 700; }
+    .muted { color: #56636e; }
+    @media (max-width: 700px) { table { font-size: .9rem; } th, td { padding: .35rem; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>来所予定・出欠管理</h1>
+    <a href="{% url 'staff-home' %}">職員ページへ戻る</a>
+  </header>
+  <p class="message" role="status">{{ message }}</p>
+  <nav class="toolbar" aria-label="対象日">
+    <a href="?date={{ previous_date|date:'Y-m-d' }}">前日</a>
+    <a href="?date={{ today|date:'Y-m-d' }}">今日</a>
+    <a href="?date={{ next_date|date:'Y-m-d' }}">翌日</a>
+    <form method="get">
+      <label for="date">対象日</label>
+      <input id="date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}">
+      <button type="submit">表示</button>
+    </form>
+  </nav>
+  <h2>{{ target_date|date:'Y年m月d日（D）' }}{% if target_date == today %}（本日）{% endif %}</h2>
+  {% if target_date == today %}<p class="muted">本日の画面を表示すると、当日分の未実行再判定を確認します。</p>{% endif %}
+  <section aria-labelledby="attendance-title">
+    <h2 id="attendance-title">通所予定一覧</h2>
+    <p>基本利用：{{ basic_count }}名／追加利用：{{ additional_count }}名／入浴希望あり：{{ bathing_count }}名</p>
+    <table>
+      <thead><tr><th>利用者</th><th>来所状態</th><th>入浴希望</th><th>確認事項</th><th>有効な変更</th></tr></thead>
+      <tbody>
+      {% for visit in visits %}
+        {% if visit.status != '予定欠席' and visit.status != '当日欠席' %}
+        <tr>
+          <td>{{ visit.facility_user.full_name }}</td>
+          <td>{{ visit.status }}</td>
+          <td>{{ visit.bathing_preference }}</td>
+          <td>{% if visit.review_required %}<span class="review">要確認：{{ visit.review_reason }}</span>{% elif visit.holiday_unconfirmed %}<span class="muted">祝日情報未確認</span>{% endif %}</td>
+          <td>
+            {% for change in visit.changes %}
+              {{ change.get_change_category_display }}
+              {% if can_delete and not is_past and change.change_category != '当日欠席' and change.change_category != '予定欠席' %}
+                {% if change.change_category != '追加利用' or target_date > today %}
+                <form method="post" class="actions">{% csrf_token %}
+                  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+                  <input type="hidden" name="action" value="cancel"><input type="hidden" name="change_id" value="{{ change.pk }}">
+                  <label for="cancel-{{ change.pk }}">取消理由</label><input id="cancel-{{ change.pk }}" name="cancel_reason" required>
+                  <button type="submit">この変更を取り消す</button>
+                </form>
+                {% endif %}
+              {% endif %}
+              {% if not forloop.last %}<br>{% endif %}
+            {% empty %}－{% endfor %}
+          </td>
+        </tr>
+        {% endif %}
+      {% empty %}<tr><td colspan="5">対象となる利用者はいません。</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </section>
+  <section aria-labelledby="absence-title">
+    <h2 id="absence-title">欠席一覧</h2>
+    <p>予定欠席：{{ scheduled_absence_count }}名／当日欠席：{{ same_day_absence_count }}名</p>
+    <table>
+      <thead><tr><th>利用者</th><th>欠席区分</th><th>理由</th><th>操作</th></tr></thead>
+      <tbody>
+      {% for visit in visits %}
+        {% if visit.status == '予定欠席' or visit.status == '当日欠席' %}
+        <tr>
+          <td>{{ visit.facility_user.full_name }}</td><td>{{ visit.status }}</td>
+          <td>{% for change in visit.changes %}{% if change.change_category == '予定欠席' or change.change_category == '当日欠席' %}{{ change.reason }}{% endif %}{% endfor %}</td>
+          <td>
+            {% if can_delete and not is_past %}
+              {% for change in visit.changes %}{% if change.change_category == '予定欠席' or change.change_category == '当日欠席' %}
+              <form method="post" class="actions">{% csrf_token %}
+                <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+                <input type="hidden" name="action" value="cancel"><input type="hidden" name="change_id" value="{{ change.pk }}">
+                <label for="reason-{{ change.pk }}">取消理由</label><input id="reason-{{ change.pk }}" name="cancel_reason" required>
+                <button type="submit">欠席を取り消す</button>
+              </form>{% endif %}{% endfor %}
+            {% else %}－{% endif %}
+          </td>
+        </tr>
+        {% endif %}
+      {% empty %}<tr><td colspan="4">欠席者はいません。</td></tr>{% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% if can_create and not is_past %}
+  <section aria-labelledby="register-title">
+    <h2 id="register-title">利用予定変更を登録</h2>
+    <p class="muted">追加利用・欠席・入浴希望変更を登録します。過去日の登録はできません。</p>
+    <form method="post">
+      {% csrf_token %}<input type="hidden" name="action" value="create">{{ form.target_date }}
+      {% if form.non_field_errors %}<div class="errors">{{ form.non_field_errors }}</div>{% endif %}
+      {% for field in form %}
+        {% if field.name != 'target_date' %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.errors %}<div class="errors">{{ field.errors }}</div>{% endif %}{% endif %}
+      {% endfor %}
+      <button type="submit">内容を確認して登録</button>
+    </form>
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>

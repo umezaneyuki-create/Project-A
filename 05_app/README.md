@@ -82,3 +82,9 @@ Invoke-WebRequest -Uri 'http://127.0.0.1:8000/' -SkipHttpErrorCheck | Select-Obj
 ```powershell
 .\.venv\Scripts\python.exe -m pip freeze
 ```
+
+## 非公開写真保存
+
+写真ファイルは`backend/private_photos/`に保存し、Git管理対象外です。配置先を変更する場合は`PROJECT_A_PRIVATE_PHOTO_ROOT`環境変数で非公開の専用領域を指定します。Djangoの`MEDIA_URL`等による直接配信は設定せず、職員認証と`PHOTO_MANAGE`閲覧権限を確認する写真取得URLだけを使用します。
+
+開発時の画像確認は職員アカウントでサインインし、A-1の［写真］または職員ページの［写真管理］から行います。例外削除後の物理ファイル消去方法・時期は未確定のため、DB参照が削除されても画像ファイルは非公開保存領域に残る場合があります。

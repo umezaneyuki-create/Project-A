@@ -1,9 +1,11 @@
 """Forms for the staff credential setup flow."""
 
 from django import forms
+from django.core.validators import FileExtensionValidator
 from django.core.validators import RegexValidator
+from django.utils import timezone
 
-from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, SystemUser, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, SystemUser, VisitPlanChange, WeeklyPlanVersion
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
 
 
@@ -130,6 +132,53 @@ class ReasonForm(forms.Form):
     expected_updated_at = forms.CharField(widget=forms.HiddenInput(), required=True)
     reason = forms.CharField(label="理由", max_length=300, strip=True, required=False)
     confirm_change = forms.BooleanField(label="対象と変更内容を確認しました", required=True)
+
+
+class VisitPlanChangeForm(forms.Form):
+    facility_user_id = forms.ModelChoiceField(queryset=FacilityUser.objects.none(), label="利用者")
+    target_date = forms.DateField(widget=forms.HiddenInput())
+    change_category = forms.ChoiceField(label="変更内容", choices=VisitPlanChange.ChangeCategory.choices)
+    bathing_preference = forms.ChoiceField(
+        label="入浴希望", choices=(("", "選択してください"), *VisitPlanChange.BathingPreference.choices), required=False
+    )
+    applicant_type = forms.ChoiceField(
+        label="申請者区分",
+        choices=tuple((value, label) for value, label in VisitPlanChange.ApplicantType.choices
+                      if value != VisitPlanChange.ApplicantType.FACILITY_CORRECTION),
+    )
+    applicant_name = forms.CharField(label="申請者名", max_length=200, strip=True)
+    reason = forms.CharField(label="理由", max_length=1000, strip=True, widget=forms.Textarea)
+    supplement = forms.CharField(label="補足", max_length=2000, strip=True, required=False, widget=forms.Textarea)
+
+    def __init__(self, *args, **kwargs):
+        target_date = kwargs.pop("target_date", None)
+        super().__init__(*args, **kwargs)
+        if target_date is not None:
+            if target_date == timezone.localdate():
+                allowed = (VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                           VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+                           VisitPlanChange.ChangeCategory.CONTENT_CHANGE)
+            elif target_date > timezone.localdate():
+                allowed = (VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                           VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE,
+                           VisitPlanChange.ChangeCategory.CONTENT_CHANGE)
+            else:
+                allowed = ()
+            self.fields["change_category"].choices = tuple(
+                choice for choice in VisitPlanChange.ChangeCategory.choices if choice[0] in allowed
+            )
+
+    def clean(self):
+        cleaned = super().clean()
+        category = cleaned.get("change_category")
+        bathing = cleaned.get("bathing_preference")
+        if category in (VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                        VisitPlanChange.ChangeCategory.CONTENT_CHANGE) and not bathing:
+            self.add_error("bathing_preference", "入浴希望を選択してください。")
+        if category in (VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE,
+                        VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE) and bathing:
+            self.add_error("bathing_preference", "欠席では入浴希望を入力できません。")
+        return cleaned
 
 
 class StaffRoleListForm(forms.Form):
@@ -584,3 +633,56 @@ class ActivityObservationPublicationForm(forms.Form):
 class ActivityObservationDeleteForm(forms.Form):
     reason = forms.CharField(label="誤登録理由", strip=True, widget=forms.Textarea(attrs={"rows": 2}))
     confirm_delete = forms.BooleanField(label="この1件の誤登録を削除することを確認しました", required=True)
+
+
+class PhotoCreateForm(forms.Form):
+    photo_file = forms.FileField(
+        label="写真（JPEG・PNG、10MB以下）",
+        validators=[FileExtensionValidator(allowed_extensions=("jpg", "jpeg", "png"))],
+    )
+    facility_users = forms.ModelMultipleChoiceField(
+        label="関連利用者（任意）", queryset=FacilityUser.objects.none(), required=False,
+        widget=forms.CheckboxSelectMultiple,
+    )
+    comment = forms.CharField(label="内部コメント（任意）", required=False, strip=True,
+                              widget=forms.Textarea(attrs={"rows": 2}))
+    captured_at = forms.DateTimeField(
+        label="撮影日時（任意）", required=False,
+        input_formats=("%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"),
+        widget=forms.DateTimeInput(attrs={"type": "datetime-local"}, format="%Y-%m-%dT%H:%M"),
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["facility_users"].queryset = FacilityUser.objects.order_by("name_kana", "full_name", "pk")
+
+    def clean_photo_file(self):
+        uploaded = self.cleaned_data["photo_file"]
+        if uploaded.size > 10 * 1024 * 1024:
+            raise forms.ValidationError("写真は10MB以下のファイルを選択してください。")
+        return uploaded
+
+
+class PhotoCommentForm(forms.Form):
+    comment = forms.CharField(label="内部コメント", required=False, strip=True,
+                              widget=forms.Textarea(attrs={"rows": 2}))
+
+
+class PhotoTagForm(forms.Form):
+    facility_user = forms.ModelChoiceField(label="利用者", queryset=FacilityUser.objects.none())
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["facility_user"].queryset = FacilityUser.objects.order_by("name_kana", "full_name", "pk")
+
+
+class PhotoDeleteForm(forms.Form):
+    reason = forms.CharField(label="誤登録理由", max_length=300, strip=True, required=True,
+                             widget=forms.Textarea(attrs={"rows": 2}))
+    confirm_delete = forms.BooleanField(label="対象写真と関連利用者への影響を確認しました", required=True)
+
+    def clean_reason(self):
+        reason = self.cleaned_data["reason"].strip()
+        if not reason:
+            raise forms.ValidationError("削除理由を入力してください。")
+        return reason

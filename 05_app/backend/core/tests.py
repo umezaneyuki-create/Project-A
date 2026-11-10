@@ -15,6 +15,7 @@ from uuid import uuid4
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, close_old_connections, connection, models, transaction
 from django.db.models import BigAutoField, OneToOneField, ProtectedError
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
@@ -37,12 +38,15 @@ from .models import (
     MealRecord,
     OtherRecord,
     OperationHistory,
+    Photo,
+    PhotoFacilityUserRelation,
     PermissionRole,
     SystemLog,
     FacilityCalendar,
     FacilityOperationVersion,
     SystemSetting,
     WaterRecord,
+    VisitPlanChange,
     WeeklyPlanVersion,
 )
 
@@ -678,6 +682,465 @@ class FacilityUserManagementFlowTests(TestCase):
         self.assertEqual(FacilityUser.objects.count(), 0)
 
 
+class VisitScheduleTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.today = django_timezone.localdate()
+        cls.role = PermissionRole.objects.create(
+            role_name="来所予定テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.staff = SystemUser.objects.create_user(
+            login_identifier="PA-VISIT0000001", password="Visit-Schedule-Test-Password-1",
+            permission_role=cls.role, full_name="来所予定職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        for code in ("VISIT_CHANGE", "BASIC_WEEKLY_PLAN"):
+            FunctionPermission.objects.create(
+                permission_role=cls.role, business_function=code,
+                view_permission=FunctionPermission.PermissionValue.ALLOW,
+                create_permission=FunctionPermission.PermissionValue.ALLOW,
+                edit_permission=FunctionPermission.PermissionValue.ALLOW,
+                delete_permission=FunctionPermission.PermissionValue.ALLOW,
+                confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                manage_permission=FunctionPermission.PermissionValue.ALLOW,
+            )
+        cls.facility_user = FacilityUser.objects.create(
+            full_name="来所対象利用者", name_kana="ライショタイショウ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=cls.today - timedelta(days=30),
+        )
+        FacilityOperationVersion.objects.create(
+            effective_date=cls.today - timedelta(days=30),
+            sunday=FacilityOperationVersion.DayValue.OPEN,
+            monday=FacilityOperationVersion.DayValue.OPEN,
+            tuesday=FacilityOperationVersion.DayValue.OPEN,
+            wednesday=FacilityOperationVersion.DayValue.OPEN,
+            thursday=FacilityOperationVersion.DayValue.OPEN,
+            friday=FacilityOperationVersion.DayValue.OPEN,
+            saturday=FacilityOperationVersion.DayValue.OPEN,
+            holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_CLOSED,
+        )
+
+    def setUp(self):
+        self.request = SimpleNamespace(user=self.staff)
+
+    def _weekly(self, effective_date, *, attendance=WeeklyPlanVersion.DayValue.YES,
+                bathing=WeeklyPlanVersion.DayValue.YES, weekday=None):
+        from core.services.facility_operations import WEEKLY_FIELDS
+        values = {field: attendance for field in WEEKLY_FIELDS if field.startswith("attendance_")}
+        values.update({field: bathing for field in WEEKLY_FIELDS if field.startswith("bathing_")})
+        if weekday is not None:
+            short = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[weekday.weekday()]
+            values[f"attendance_{short}"] = attendance
+            values[f"bathing_{short}"] = bathing
+        return {"effective_date": effective_date, **values}
+
+    def _change(self, target_date, category, *, bathing=None):
+        return VisitPlanChange.objects.create(
+            facility_user=self.facility_user, target_date=target_date,
+            change_category=category, bathing_preference=bathing,
+            applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+            applicant_name="申請者", reason="利用予定の申請", is_active=True,
+        )
+
+    def test_no9_has_only_the_twelve_approved_attributes_and_partial_unique_active_rule(self):
+        fields = {field.name for field in VisitPlanChange._meta.local_fields}
+        self.assertEqual(fields, {
+            "id", "facility_user", "target_date", "change_category", "bathing_preference",
+            "applicant_type", "applicant_name", "reason", "supplement", "is_active",
+            "created_at", "updated_at",
+        })
+        self._change(self.today, VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            self._change(self.today, VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE)
+        self.assertFalse(any(field.name in {"daily_state", "processed", "confirmed"} for field in VisitPlanChange._meta.local_fields))
+
+    def test_no37_weekday_change_deactivates_only_the_approved_scheduled_absence(self):
+        from core.services.facility_operations import register_weekly_plan
+        target = self.today + timedelta(days=2)
+        old = self._weekly(self.today - timedelta(days=1), weekday=target)
+        register_weekly_plan(self.request, self.facility_user, old)
+        absence = self._change(target, VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE)
+        other = self._change(target, VisitPlanChange.ChangeCategory.CONTENT_CHANGE,
+                             bathing=VisitPlanChange.BathingPreference.NO)
+        new = self._weekly(target, weekday=target, attendance=WeeklyPlanVersion.DayValue.NO)
+        register_weekly_plan(self.request, self.facility_user, new)
+        absence.refresh_from_db()
+        other.refresh_from_db()
+        self.assertFalse(absence.is_active)
+        self.assertTrue(other.is_active)
+        history = OperationHistory.objects.get(target_entity="No.9", target_record_id=str(absence.pk))
+        self.assertEqual(history.operation_type, OperationHistory.OperationType.STATUS_CHANGE)
+        self.assertEqual(history.actor_type, OperationHistory.ActorType.SYSTEM)
+        self.assertIsNone(history.actor_id)
+
+    def test_no37_additional_use_matching_bath_is_deactivated_but_mismatch_is_retained_for_review(self):
+        from core.services.facility_operations import register_weekly_plan
+        target = self.today + timedelta(days=3)
+        register_weekly_plan(self.request, self.facility_user, self._weekly(
+            self.today - timedelta(days=1), attendance=WeeklyPlanVersion.DayValue.NO,
+            bathing=WeeklyPlanVersion.DayValue.NO,
+        ))
+        matched = self._change(target, VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                               bathing=VisitPlanChange.BathingPreference.YES)
+        mismatch_target = target + timedelta(days=1)
+        mismatch = self._change(mismatch_target, VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                                bathing=VisitPlanChange.BathingPreference.NO)
+        new_values = self._weekly(target, attendance=WeeklyPlanVersion.DayValue.YES,
+                                  bathing=WeeklyPlanVersion.DayValue.YES)
+        register_weekly_plan(self.request, self.facility_user, new_values)
+        matched.refresh_from_db()
+        mismatch.refresh_from_db()
+        self.assertFalse(matched.is_active)
+        self.assertTrue(mismatch.is_active)
+        from core.services.visit_schedule import derive_daily_visit
+        derived = derive_daily_visit(self.facility_user, mismatch_target)
+        self.assertTrue(derived.review_required)
+        self.assertIn("入浴希望", derived.review_reason)
+        self.assertEqual(VisitPlanChange.objects.filter(
+            target_date=target, change_category=VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+            is_active=False,
+        ).count(), 1)
+
+    def test_no37_keeps_additional_when_weekday_stays_no_and_preserves_same_day_absence(self):
+        from core.services.facility_operations import register_weekly_plan
+        from core.services.visit_schedule import recheck_target_day
+
+        tomorrow = self.today + timedelta(days=1)
+        today_key = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[self.today.weekday()]
+        prior_values = self._weekly(self.today - timedelta(days=1),
+                                    attendance=WeeklyPlanVersion.DayValue.NO,
+                                    bathing=WeeklyPlanVersion.DayValue.NO)
+        prior_values[f"attendance_{today_key}"] = WeeklyPlanVersion.DayValue.YES
+        register_weekly_plan(self.request, self.facility_user, prior_values)
+
+        scheduled_absence = self._change(self.today, VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE)
+        same_day_absence = self._change(self.today, VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE)
+        additional_use = self._change(tomorrow, VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                                      bathing=VisitPlanChange.BathingPreference.NO)
+        register_weekly_plan(self.request, self.facility_user, self._weekly(
+            self.today, attendance=WeeklyPlanVersion.DayValue.NO,
+            bathing=WeeklyPlanVersion.DayValue.NO,
+        ))
+
+        scheduled_absence.refresh_from_db()
+        same_day_absence.refresh_from_db()
+        additional_use.refresh_from_db()
+        self.assertFalse(scheduled_absence.is_active)  # ○→－ scheduled absence rule
+        self.assertTrue(same_day_absence.is_active)  # weekday change must not cancel same-day absence
+        self.assertTrue(additional_use.is_active)  # basic attendance remains － on the target weekday
+        self.assertEqual(recheck_target_day(), 0)
+
+    def test_today_recheck_is_idempotent_and_refuses_historical_target(self):
+        from core.services.visit_schedule import VisitScheduleOperationError, recheck_target_day
+        old_values = self._weekly(self.today - timedelta(days=1), attendance=WeeklyPlanVersion.DayValue.NO)
+        WeeklyPlanVersion.objects.create(facility_user=self.facility_user, **{
+            key: value for key, value in old_values.items() if key != "effective_date"
+        }, effective_date=old_values["effective_date"])
+        current_values = self._weekly(self.today, attendance=WeeklyPlanVersion.DayValue.YES)
+        WeeklyPlanVersion.objects.create(facility_user=self.facility_user, **{
+            key: value for key, value in current_values.items() if key != "effective_date"
+        }, effective_date=current_values["effective_date"])
+        change = self._change(self.today, VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                              bathing=VisitPlanChange.BathingPreference.YES)
+        self.assertEqual(recheck_target_day(), 1)
+        self.assertEqual(recheck_target_day(), 0)
+        change.refresh_from_db()
+        self.assertFalse(change.is_active)
+        self.assertEqual(OperationHistory.objects.filter(
+            target_entity="No.9", target_record_id=str(change.pk),
+        ).count(), 1)
+        with self.assertRaises(VisitScheduleOperationError):
+            recheck_target_day(self.today - timedelta(days=1))
+
+    def test_today_recheck_retains_bathing_mismatch_and_adds_no_history(self):
+        from core.services.visit_schedule import derive_daily_visit, recheck_target_day
+
+        prior = self._weekly(self.today - timedelta(days=1),
+                             attendance=WeeklyPlanVersion.DayValue.NO,
+                             bathing=WeeklyPlanVersion.DayValue.NO)
+        current = self._weekly(self.today, attendance=WeeklyPlanVersion.DayValue.YES,
+                               bathing=WeeklyPlanVersion.DayValue.YES)
+        for values in (prior, current):
+            fields = {key: value for key, value in values.items() if key != "effective_date"}
+            WeeklyPlanVersion.objects.create(
+                facility_user=self.facility_user, effective_date=values["effective_date"], **fields,
+            )
+        change = self._change(self.today, VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                              bathing=VisitPlanChange.BathingPreference.NO)
+
+        self.assertEqual(recheck_target_day(), 0)
+        change.refresh_from_db()
+        daily = derive_daily_visit(self.facility_user, self.today)
+        self.assertTrue(change.is_active)
+        self.assertTrue(daily.review_required)
+        self.assertIn("入浴希望", daily.review_reason)
+        self.assertFalse(OperationHistory.objects.filter(
+            target_entity="No.9", target_record_id=str(change.pk),
+        ).exists())
+
+    def test_today_recheck_does_not_change_historical_no9_or_its_history(self):
+        from core.services.visit_schedule import _write_history, recheck_target_day
+
+        yesterday = self.today - timedelta(days=1)
+        prior = self._weekly(yesterday, attendance=WeeklyPlanVersion.DayValue.YES,
+                             bathing=WeeklyPlanVersion.DayValue.YES)
+        current = self._weekly(self.today, attendance=WeeklyPlanVersion.DayValue.NO,
+                               bathing=WeeklyPlanVersion.DayValue.NO)
+        for values in (prior, current):
+            fields = {key: value for key, value in values.items() if key != "effective_date"}
+            WeeklyPlanVersion.objects.create(
+                facility_user=self.facility_user, effective_date=values["effective_date"], **fields,
+            )
+        historical = self._change(yesterday, VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE)
+        _write_history(change=historical, operation=OperationHistory.OperationType.CREATE,
+                       before=None, after={"is_active": True})
+        history_before = list(OperationHistory.objects.filter(
+            target_entity="No.9", target_record_id=str(historical.pk),
+        ).values_list("pk", "operation_type", "change_details"))
+        current_day = self._change(self.today, VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE)
+
+        self.assertEqual(recheck_target_day(), 1)
+        historical.refresh_from_db()
+        current_day.refresh_from_db()
+        self.assertTrue(historical.is_active)
+        self.assertFalse(current_day.is_active)
+        self.assertEqual(list(OperationHistory.objects.filter(
+            target_entity="No.9", target_record_id=str(historical.pk),
+        ).values_list("pk", "operation_type", "change_details")), history_before)
+
+    def test_no37_no9_and_no29_roll_back_together_when_auto_history_fails(self):
+        from core.services.facility_operations import register_weekly_plan
+        target = self.today + timedelta(days=1)
+        old = self._weekly(self.today - timedelta(days=2), weekday=target)
+        register_weekly_plan(self.request, self.facility_user, old)
+        absence = self._change(target, VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE)
+        new = self._weekly(target, weekday=target, attendance=WeeklyPlanVersion.DayValue.NO)
+        before_versions = WeeklyPlanVersion.objects.filter(facility_user=self.facility_user).count()
+        before_no37_history = OperationHistory.objects.filter(target_entity="No.37").count()
+        with patch("core.services.visit_schedule._write_history", side_effect=RuntimeError("audit unavailable")):
+            with self.assertRaises(RuntimeError):
+                register_weekly_plan(self.request, self.facility_user, new)
+        self.assertEqual(WeeklyPlanVersion.objects.filter(facility_user=self.facility_user).count(), before_versions)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.37").count(), before_no37_history)
+        absence.refresh_from_db()
+        self.assertTrue(absence.is_active)
+        self.assertFalse(OperationHistory.objects.filter(
+            target_entity="No.9", target_record_id=str(absence.pk),
+        ).exists())
+
+    def test_no9_registration_cancel_and_audit_share_facility_user_lock_and_atomic_writes(self):
+        from core.services.visit_schedule import cancel_visit_change, create_visit_change
+        target = self.today
+        weekly_values = self._weekly(target, attendance=WeeklyPlanVersion.DayValue.NO)
+        WeeklyPlanVersion.objects.create(facility_user=self.facility_user, **{
+            key: value for key, value in weekly_values.items() if key != "effective_date"
+        }, effective_date=target)
+        extra = create_visit_change(
+            self.request, facility_user_id=self.facility_user.pk, target_date=target,
+            category=VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+            applicant_type=VisitPlanChange.ApplicantType.FAMILY, applicant_name="申請者",
+            reason="追加利用", bathing_preference=VisitPlanChange.BathingPreference.NO,
+        )
+        absence = create_visit_change(
+            self.request, facility_user_id=self.facility_user.pk, target_date=target,
+            category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+            applicant_type=VisitPlanChange.ApplicantType.FAMILY, applicant_name="申請者",
+            reason="当日欠席",
+        )
+        from core.services.visit_schedule import derive_daily_visit
+        self.assertEqual(derive_daily_visit(self.facility_user, target).status, "当日欠席")
+        extra.refresh_from_db()
+        self.assertTrue(extra.is_active)
+        with self.assertRaises(Exception):
+            create_visit_change(
+                self.request, facility_user_id=self.facility_user.pk, target_date=target,
+                category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+                applicant_type=VisitPlanChange.ApplicantType.FAMILY, applicant_name="申請者",
+                reason="重複",
+            )
+        cancel_visit_change(self.request, change_id=absence.pk, reason="取消訂正")
+        absence.refresh_from_db()
+        self.assertFalse(absence.is_active)
+        self.assertEqual(OperationHistory.objects.filter(
+            target_entity="No.9", target_record_id=str(absence.pk),
+        ).count(), 2)
+
+    def test_unauthorized_a3_access_does_not_start_catchup(self):
+        self.client.force_login(self.staff)
+        FunctionPermission.objects.filter(permission_role=self.role, business_function="VISIT_CHANGE").update(
+            view_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        with patch("core.views.recheck_target_day") as recheck:
+            response = self.client.get("/staff/visit-schedule/", {"date": self.today.isoformat()})
+        self.assertEqual(response.status_code, 403)
+        recheck.assert_not_called()
+
+
+class VisitScheduleConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def test_concurrent_daily_rechecks_commit_one_no9_transition_and_one_no29_row(self):
+        today = django_timezone.localdate()
+        role = PermissionRole.objects.create(
+            role_name="来所並行テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        user = FacilityUser.objects.create(
+            full_name="並行対象", name_kana="ヘイコウタイショウ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=today - timedelta(days=20),
+        )
+        yesterday = today - timedelta(days=1)
+        old_values = {"facility_user": user, "effective_date": yesterday,
+                      **{field: "－" for field in (
+                          "attendance_sun", "attendance_mon", "attendance_tue", "attendance_wed",
+                          "attendance_thu", "attendance_fri", "attendance_sat", "bathing_sun",
+                          "bathing_mon", "bathing_tue", "bathing_wed", "bathing_thu", "bathing_fri",
+                          "bathing_sat",
+                      )}}
+        WeeklyPlanVersion.objects.create(**old_values)
+        day = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[today.weekday()]
+        WeeklyPlanVersion.objects.create(
+            facility_user=user, effective_date=today,
+            **{**{field: "－" for field in (
+                "attendance_sun", "attendance_mon", "attendance_tue", "attendance_wed",
+                "attendance_thu", "attendance_fri", "attendance_sat", "bathing_sun", "bathing_mon",
+                "bathing_tue", "bathing_wed", "bathing_thu", "bathing_fri", "bathing_sat",
+            )}, f"attendance_{day}": "○", f"bathing_{day}": "○"},
+        )
+        change = VisitPlanChange.objects.create(
+            facility_user=user, target_date=today,
+            change_category=VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+            bathing_preference=VisitPlanChange.BathingPreference.YES,
+            applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+            applicant_name="申請者", reason="並行再判定",
+        )
+        barrier = threading.Barrier(2)
+        outcomes = []
+        outcome_lock = threading.Lock()
+
+        def run():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                from core.services.visit_schedule import recheck_target_day
+                result = recheck_target_day()
+                item = ("ok", result)
+            except Exception as exc:
+                item = ("error", type(exc).__name__)
+            finally:
+                close_old_connections()
+            with outcome_lock:
+                outcomes.append(item)
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(outcomes.count(("ok", 1)) + outcomes.count(("ok", 0)), 2)
+        change.refresh_from_db()
+        self.assertFalse(change.is_active)
+        self.assertEqual(OperationHistory.objects.filter(
+            target_entity="No.9", target_record_id=str(change.pk),
+        ).count(), 1)
+
+    def test_concurrent_no9_cancel_and_daily_recheck_commit_one_transition_and_history(self):
+        from core.services.visit_schedule import (
+            VisitScheduleOperationError, cancel_visit_change, recheck_target_day,
+        )
+
+        today = django_timezone.localdate()
+        yesterday = today - timedelta(days=1)
+        day = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[today.weekday()]
+        role = PermissionRole.objects.create(
+            role_name="取消再判定競合テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        staff = SystemUser.objects.create_user(
+            login_identifier="PA-VSTCONC00001", permission_role=role, full_name="競合職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=role, business_function="VISIT_CHANGE",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+            delete_permission="ALLOW", confirm_permission="NOT_APPLICABLE",
+            publish_permission="NOT_APPLICABLE", manage_permission="ALLOW",
+        )
+        user = FacilityUser.objects.create(
+            full_name="取消競合対象", name_kana="トリケシキョウゴウ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=today - timedelta(days=30),
+        )
+        yes_values = {field: WeeklyPlanVersion.DayValue.YES for field in (
+            "attendance_sun", "attendance_mon", "attendance_tue", "attendance_wed",
+            "attendance_thu", "attendance_fri", "attendance_sat", "bathing_sun",
+            "bathing_mon", "bathing_tue", "bathing_wed", "bathing_thu", "bathing_fri",
+            "bathing_sat",
+        )}
+        no_values = {field: WeeklyPlanVersion.DayValue.NO for field in yes_values}
+        WeeklyPlanVersion.objects.create(facility_user=user, effective_date=yesterday, **yes_values)
+        WeeklyPlanVersion.objects.create(facility_user=user, effective_date=today, **no_values)
+        change = VisitPlanChange.objects.create(
+            facility_user=user, target_date=today,
+            change_category=VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE,
+            applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+            applicant_name="申請者", reason="取消と当日再判定の競合",
+        )
+        barrier = threading.Barrier(2)
+        outcomes = []
+        outcomes_lock = threading.Lock()
+
+        def cancel():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=staff.pk))
+                barrier.wait(timeout=10)
+                cancel_visit_change(request, change_id=change.pk, reason="職員取消")
+                outcome = "cancelled"
+            except VisitScheduleOperationError:
+                outcome = "cancel_rejected_after_recheck"
+            except Exception as exc:
+                outcome = f"unexpected_cancel:{type(exc).__name__}"
+            finally:
+                close_old_connections()
+            with outcomes_lock:
+                outcomes.append(outcome)
+
+        def recheck():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                outcome = f"rechecked:{recheck_target_day()}"
+            except Exception as exc:
+                outcome = f"unexpected_recheck:{type(exc).__name__}"
+            finally:
+                close_old_connections()
+            with outcomes_lock:
+                outcomes.append(outcome)
+
+        threads = [threading.Thread(target=cancel), threading.Thread(target=recheck)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(len(outcomes), 2)
+        self.assertFalse(any(value.startswith("unexpected_") for value in outcomes), outcomes)
+        self.assertEqual(outcomes.count("cancelled") + outcomes.count("rechecked:1"), 1)
+        change.refresh_from_db()
+        self.assertFalse(change.is_active)
+        histories = OperationHistory.objects.filter(
+            target_entity="No.9", target_record_id=str(change.pk),
+        )
+        self.assertEqual(histories.count(), 1)
+
+
 class DatabaseConstraintTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -703,6 +1166,9 @@ class DatabaseConstraintTests(TestCase):
             ActivityPlan.objects.count(),
             ActivityRecord.objects.count(),
             ActivityObservationRecord.objects.count(),
+            Photo.objects.count(),
+            PhotoFacilityUserRelation.objects.count(),
+            VisitPlanChange.objects.count(),
         )
         cls.role = PermissionRole.objects.create(
             role_name="テスト職員",
@@ -750,6 +1216,9 @@ class DatabaseConstraintTests(TestCase):
             "core_activityplan",
             "core_activityrecord",
             "core_activityobservationrecord",
+            "core_photo",
+            "core_photofacilityuserrelation",
+            "core_visitplanchange",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -761,7 +1230,7 @@ class DatabaseConstraintTests(TestCase):
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
-        self.assertEqual(self.initial_model_row_counts, (0,) * 21)
+        self.assertEqual(self.initial_model_row_counts, (0,) * 24)
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")
@@ -6978,3 +7447,351 @@ class ActivityPlanRegressionAdditionalTests(ActivityPlanRegressionTests):
         response = self.client.post("/staff/activity-plans/", delete_payload)
         self.assertEqual(response.status_code, 302)
         self.assertFalse(ActivityPlan.objects.filter(pk=row.pk).exists())
+
+
+class PhotoManagementTests(TestCase):
+    def setUp(self):
+        import tempfile
+        from django.test import RequestFactory
+        from core.photo_storage import private_photo_storage
+
+        self._temp = tempfile.TemporaryDirectory(prefix="project-a-photo-test-")
+        self._old_storage_location = private_photo_storage.location
+        private_photo_storage.location = self._temp.name
+        self.addCleanup(self._temp.cleanup)
+        self.addCleanup(setattr, private_photo_storage, "location", self._old_storage_location)
+        self.role = PermissionRole.objects.create(
+            role_name="写真機能テスト職員", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-PHOTO0000001", full_name="架空の写真職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR, permission_role=self.role,
+        )
+        self.photo_permission = FunctionPermission.objects.create(
+            permission_role=self.role, business_function="PHOTO_MANAGE",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+            delete_permission="ALLOW", confirm_permission="NOT_APPLICABLE",
+            publish_permission="NOT_APPLICABLE", manage_permission="NOT_APPLICABLE",
+        )
+        self.publish_permission = FunctionPermission.objects.create(
+            permission_role=self.role, business_function="PHOTO_PUBLISH",
+            view_permission="NOT_APPLICABLE", create_permission="NOT_APPLICABLE",
+            edit_permission="NOT_APPLICABLE", delete_permission="NOT_APPLICABLE",
+            confirm_permission="NOT_APPLICABLE", publish_permission="ALLOW",
+            manage_permission="NOT_APPLICABLE",
+        )
+        self.user_a = FacilityUser.objects.create(
+            full_name="架空の写真対象A", name_kana="カクウノシャシンタイショウエー",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=date(2020, 1, 1),
+        )
+        self.user_b = FacilityUser.objects.create(
+            full_name="架空の写真対象B", name_kana="カクウノシャシンタイショウビー",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=date(2020, 1, 1),
+        )
+        self.request = RequestFactory().post("/staff/photos/")
+        self.request.user = self.staff
+
+    def _upload(self, *, name="test.png", content=None):
+        from io import BytesIO
+        from PIL import Image
+        if content is None:
+            image = Image.new("RGB", (3, 2), "red")
+            stream = BytesIO()
+            image.save(stream, format="PNG" if name.lower().endswith("png") else "JPEG")
+            content = stream.getvalue()
+        return SimpleUploadedFile(name, content, content_type="image/png")
+
+    def _create(self, *, users=(), token=None, upload=None, comment="内部のみ"):
+        from core.services.photos import create_photo, issue_photo_create_token
+        return create_photo(
+            self.request, token=token or issue_photo_create_token(actor_id=self.staff.pk),
+            uploaded=upload or self._upload(), facility_users=list(users), comment=comment,
+        )
+
+    def _operation_token(self, photo, operation, tag_id=None):
+        from core.services.photos import issue_photo_token
+        return issue_photo_token(actor_id=self.staff.pk, photo=photo, operation=operation, tag_id=tag_id)
+
+    def test_t01_t02_t03_register_private_photo_with_zero_one_or_multiple_tags(self):
+        photo = self._create()
+        self.assertEqual(photo.recorder_id, self.staff.pk)
+        self.assertEqual(photo.photo_category, "一般写真")
+        self.assertEqual(photo.facility_user_relations.count(), 0)
+        with photo.file_reference.open("rb") as stored:
+            self.assertTrue(stored.read().startswith(b"\x89PNG"))
+        tagged = self._create(users=(self.user_a, self.user_b), comment="利用者2名")
+        self.assertEqual(set(tagged.facility_user_relations.values_list("facility_user_id", flat=True)),
+                         {self.user_a.pk, self.user_b.pk})
+        self.assertEqual(tagged.recorder_id, self.staff.pk)
+        self.assertIsNotNone(tagged.created_at)
+
+    def test_model_has_approved_attributes_and_database_prevents_duplicate_tag(self):
+        self.assertEqual({field.name for field in Photo._meta.local_fields}, {
+            "id", "recorder", "photo_category", "file_reference", "comment", "captured_at", "created_at",
+        })
+        self.assertEqual({field.name for field in PhotoFacilityUserRelation._meta.local_fields},
+                         {"id", "photo", "facility_user"})
+        photo = self._create(users=(self.user_a,))
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            PhotoFacilityUserRelation.objects.create(photo=photo, facility_user=self.user_a)
+
+    def test_t04_duplicate_tag_is_rejected_by_service(self):
+        from core.services.photos import PhotoOperationError, add_photo_tag
+        photo = self._create(users=(self.user_a,))
+        with self.assertRaises(PhotoOperationError):
+            add_photo_tag(self.request, photo_id=photo.pk,
+                          token=self._operation_token(photo, "tag_add"), facility_user_id=self.user_a.pk)
+        self.assertEqual(photo.facility_user_relations.count(), 1)
+
+    def test_t05_tag_removal_only_removes_selected_relation(self):
+        from core.services.photos import remove_photo_tag
+        photo = self._create(users=(self.user_a, self.user_b))
+        first = photo.facility_user_relations.get(facility_user=self.user_a)
+        remove_photo_tag(self.request, photo_id=photo.pk, tag_id=first.pk,
+                         token=self._operation_token(photo, "tag_remove", first.pk))
+        photo.refresh_from_db()
+        self.assertTrue(Photo.objects.filter(pk=photo.pk).exists())
+        self.assertEqual(list(photo.facility_user_relations.values_list("facility_user_id", flat=True)),
+                         [self.user_b.pk])
+
+    def test_t06_only_comment_is_editable_and_forbidden_attributes_reject_whole_request(self):
+        from core.services.photos import PhotoOperationError, edit_photo_comment
+        photo = self._create()
+        original_file = photo.file_reference.name
+        self.request.POST = {"photo_id": str(photo.pk), "comment": "改訂",
+                             "created_at": photo.created_at.isoformat()}
+        with self.assertRaises(PhotoOperationError):
+            edit_photo_comment(self.request, photo_id=photo.pk,
+                               token=self._operation_token(photo, "comment"), comment="改訂")
+        photo.refresh_from_db()
+        self.assertEqual(photo.comment, "内部のみ")
+        self.assertEqual(photo.file_reference.name, original_file)
+        self.request.POST = {"photo_id": str(photo.pk), "comment": "変更後"}
+        edit_photo_comment(self.request, photo_id=photo.pk,
+                           token=self._operation_token(photo, "comment"), comment="変更後")
+        photo.refresh_from_db()
+        self.assertEqual(photo.comment, "変更後")
+
+    def test_t07_each_operation_permission_is_checked_independently(self):
+        from core.services.photos import (
+            PhotoOperationError, create_photo, delete_photo, edit_photo_comment,
+            get_photo_for_image, issue_photo_create_token,
+        )
+        FunctionPermission.objects.filter(pk=self.photo_permission.pk).update(
+            view_permission="DENY", create_permission="ALLOW", edit_permission="DENY", delete_permission="DENY",
+        )
+        photo = self._create()
+        self.assertTrue(Photo.objects.filter(pk=photo.pk).exists())
+        with self.assertRaises(PhotoOperationError):
+            get_photo_for_image(self.request, photo_id=photo.pk)
+        FunctionPermission.objects.filter(pk=self.photo_permission.pk).update(
+            view_permission="ALLOW", create_permission="DENY", edit_permission="DENY", delete_permission="DENY",
+        )
+        with self.assertRaises(PhotoOperationError):
+            create_photo(self.request, token=issue_photo_create_token(actor_id=self.staff.pk),
+                         uploaded=self._upload(), facility_users=())
+        FunctionPermission.objects.filter(pk=self.photo_permission.pk).update(
+            view_permission="DENY", create_permission="DENY", edit_permission="ALLOW", delete_permission="DENY",
+        )
+        edit_photo_comment(self.request, photo_id=photo.pk,
+                           token=self._operation_token(photo, "comment"), comment="編集権限のみ")
+        photo.refresh_from_db()
+        with self.assertRaises(PhotoOperationError):
+            delete_photo(self.request, photo_id=photo.pk,
+                         token=self._operation_token(photo, "delete"), reason="削除権限なし")
+        FunctionPermission.objects.filter(pk=self.photo_permission.pk).update(
+            view_permission="DENY", create_permission="DENY", edit_permission="DENY", delete_permission="ALLOW",
+        )
+        delete_photo(self.request, photo_id=photo.pk,
+                     token=self._operation_token(photo, "delete"), reason="削除権限のみ")
+
+    def test_t08_authenticated_view_permission_controls_direct_image_endpoint_and_family_is_denied(self):
+        from django.core.exceptions import PermissionDenied
+        from django.test import RequestFactory
+        from core.views import photo_image
+        photo = self._create()
+        anonymous_request = RequestFactory().get(f"/staff/photos/{photo.pk}/image/")
+        with self.assertRaises(PermissionDenied):
+            photo_image(anonymous_request, photo.pk)
+        family_role = PermissionRole.objects.create(
+            role_name="写真機能テスト家族", target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON,
+            status=PermissionRole.Status.ENABLED,
+        )
+        family = SystemUser.objects.create_user(
+            login_identifier="PA-PHOTO0000002", full_name="架空の家族",
+            account_type=SystemUser.AccountType.FAMILY, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR, permission_role=family_role,
+            facility_user=self.user_a,
+        )
+        request = RequestFactory().get(f"/staff/photos/{photo.pk}/image/")
+        request.user = family
+        with self.assertRaises(PermissionDenied):
+            photo_image(request, photo.pk)
+        staff_request = RequestFactory().get(f"/staff/photos/{photo.pk}/image/")
+        staff_request.user = self.staff
+        response = photo_image(staff_request, photo.pk)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store, max-age=0")
+        self.assertEqual(response["X-Content-Type-Options"], "nosniff")
+        response.file_to_stream.close()
+
+    def test_t09_no_publication_attribute_or_direct_media_route_exists(self):
+        from django.urls import resolve, Resolver404
+        self.assertNotIn("publish_status", {field.name for field in Photo._meta.local_fields})
+        self.assertNotIn("updated_at", {field.name for field in Photo._meta.local_fields})
+        with self.assertRaises(Resolver404):
+            resolve("/media/photos/test.png")
+
+    def test_t10_non_images_corrupt_images_and_oversize_files_are_rejected(self):
+        from core.services.photos import PhotoOperationError
+        for filename, body in (("bad.jpg", b"not an image"),
+                               ("renamed.png", b"not an image"),
+                               ("large.png", b"x" * (10 * 1024 * 1024 + 1))):
+            with self.subTest(filename=filename), self.assertRaises(PhotoOperationError):
+                self._create(upload=self._upload(name=filename, content=body))
+        self.assertEqual(Photo.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.24").count(), 0)
+
+    def test_t11_delete_requires_reason_removes_only_target_and_leaves_unservable_private_orphan(self):
+        from core.services.photos import PhotoOperationError, delete_photo
+        from django.test import RequestFactory
+        from django.http import Http404
+        from core.views import photo_image
+        photo = self._create(users=(self.user_a, self.user_b))
+        file_path = photo.file_reference.path
+        with self.assertRaises(PhotoOperationError):
+            delete_photo(self.request, photo_id=photo.pk,
+                         token=self._operation_token(photo, "delete"), reason="  ")
+        delete_photo(self.request, photo_id=photo.pk,
+                     token=self._operation_token(photo, "delete"), reason="撮影対象誤り")
+        self.assertFalse(Photo.objects.filter(pk=photo.pk).exists())
+        self.assertFalse(PhotoFacilityUserRelation.objects.filter(photo_id=photo.pk).exists())
+        from pathlib import Path
+        self.assertTrue(Path(file_path).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.24", target_record_id=str(photo.pk),
+                                                         operation_type="削除").count(), 1)
+        request = RequestFactory().get(f"/staff/photos/{photo.pk}/image/")
+        request.user = self.staff
+        with self.assertRaises(Http404):
+            photo_image(request, photo.pk)
+
+    def test_t12_same_create_token_replay_is_rejected_and_storage_failure_is_atomic(self):
+        from core.services.photos import PhotoOperationError, create_photo, issue_photo_create_token
+        from core.photo_storage import private_photo_storage
+        token = issue_photo_create_token(actor_id=self.staff.pk)
+        self._create(token=token)
+        with self.assertRaises(PhotoOperationError):
+            create_photo(self.request, token=token, uploaded=self._upload(), facility_users=())
+        self.assertEqual(Photo.objects.count(), 1)
+        with patch.object(private_photo_storage, "save", side_effect=OSError("test storage failure")):
+            with self.assertRaises(PhotoOperationError):
+                self._create()
+        self.assertEqual(Photo.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.24", operation_type="登録").count(), 1)
+
+    def test_t13_registration_comment_tag_and_deletion_are_audited(self):
+        from core.services.photos import add_photo_tag, edit_photo_comment, remove_photo_tag
+        photo = self._create()
+        add_photo_tag(self.request, photo_id=photo.pk,
+                      token=self._operation_token(photo, "tag_add"), facility_user_id=self.user_a.pk)
+        photo.refresh_from_db()
+        edit_photo_comment(self.request, photo_id=photo.pk,
+                           token=self._operation_token(photo, "comment"), comment="確認済み")
+        photo.refresh_from_db()
+        relation = PhotoFacilityUserRelation.objects.get(photo=photo)
+        remove_photo_tag(self.request, photo_id=photo.pk, tag_id=relation.pk,
+                         token=self._operation_token(photo, "tag_remove", relation.pk))
+        self.assertTrue(OperationHistory.objects.filter(target_entity="No.24", operation_type="登録",
+                                                        actor=self.staff).exists())
+        self.assertTrue(OperationHistory.objects.filter(target_entity="No.24", operation_type="変更",
+                                                        actor=self.staff).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.25", actor=self.staff).count(), 2)
+
+    def test_a1_photo_shortcut_requires_create_permission(self):
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/today/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, '<a href="/staff/photos/">写真</a>', html=True)
+        FunctionPermission.objects.filter(pk=self.photo_permission.pk).update(create_permission="DENY")
+        response = self.client.get("/staff/today/")
+        self.assertNotContains(response, '<a href="/staff/photos/">写真</a>', html=True)
+
+
+@unittest.skipUnless(connection.vendor == "postgresql", "PostgreSQL advisory locks are required")
+class PhotoConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        import tempfile
+        from django.test import RequestFactory
+        from core.photo_storage import private_photo_storage
+
+        self._temp = tempfile.TemporaryDirectory(prefix="project-a-photo-concurrency-")
+        self._old_storage_location = private_photo_storage.location
+        private_photo_storage.location = self._temp.name
+        self.addCleanup(self._temp.cleanup)
+        self.addCleanup(setattr, private_photo_storage, "location", self._old_storage_location)
+        self.role = PermissionRole.objects.create(
+            role_name="写真並行テスト職員", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-PHOTOCONCUR1", full_name="並行写真職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR, permission_role=self.role,
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.role, business_function="PHOTO_MANAGE",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+            delete_permission="ALLOW", confirm_permission="NOT_APPLICABLE",
+            publish_permission="NOT_APPLICABLE", manage_permission="NOT_APPLICABLE",
+        )
+        self.request_factory = RequestFactory()
+
+    def test_same_photo_registration_token_racing_on_independent_connections_commits_once(self):
+        from io import BytesIO
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from core.services.photos import PhotoOperationError, create_photo, issue_photo_create_token
+
+        image = Image.new("RGB", (2, 2), "blue")
+        stream = BytesIO()
+        image.save(stream, format="PNG")
+        image_bytes = stream.getvalue()
+        token = issue_photo_create_token(actor_id=self.staff.pk)
+        barrier = threading.Barrier(2)
+        outcomes = []
+        lock = threading.Lock()
+
+        def submit():
+            close_old_connections()
+            request = self.request_factory.post("/staff/photos/")
+            request.user = SystemUser.objects.get(pk=self.staff.pk)
+            try:
+                barrier.wait(timeout=10)
+                photo = create_photo(
+                    request, token=token,
+                    uploaded=SimpleUploadedFile("race.png", image_bytes, content_type="image/png"),
+                    facility_users=(),
+                )
+                result = ("created", photo.pk)
+            except PhotoOperationError:
+                result = ("rejected", None)
+            except Exception as exc:
+                result = (f"unexpected:{type(exc).__name__}:{exc}", None)
+            finally:
+                close_old_connections()
+            with lock:
+                outcomes.append(result)
+
+        threads = [threading.Thread(target=submit) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(sorted(result for result, _ in outcomes), ["created", "rejected"])
+        self.assertEqual(Photo.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.24", operation_type="登録").count(), 1)

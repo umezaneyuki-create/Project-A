@@ -87,6 +87,10 @@ def register_weekly_plan(request, facility_user, values, *, initial_only=False):
             obj = WeeklyPlanVersion.objects.create(facility_user=facility_user, effective_date=effective_date, **payload)
             _write_history(entity="No.37", record_id=obj.pk, operation=OperationHistory.OperationType.CREATE,
                            before=None, after={"facility_user_id": facility_user.pk, "effective_date": effective_date.isoformat(), **payload}, actor=actor)
+            # No.37 confirmation, affected No.9 transitions, and their No.29 rows
+            # share this transaction and the already-held No.4 row lock.
+            from core.services.visit_schedule import recheck_after_weekly_plan_registration
+            recheck_after_weekly_plan_registration(facility_user, obj)
             return obj
     except IntegrityError as exc:
         raise FacilityOperationError("同じ利用者・適用開始日の登録済み設定版が存在します。") from exc

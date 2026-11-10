@@ -1,5 +1,6 @@
 /.env
 /backend/.venv/
+/backend/private_photos/
 /backend/__pycache__/
 /backend/**/__pycache__/
 /backend/*.py[cod]

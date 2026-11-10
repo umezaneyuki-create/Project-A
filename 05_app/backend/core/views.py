@@ -6,10 +6,13 @@ import calendar
 from django.core.paginator import Paginator
 from django.core import signing
 from django.http import JsonResponse
+from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.db.models import Q
 from django.views.decorators.http import require_http_methods, require_POST
 from django.utils import timezone
+from django.utils.http import content_disposition_header
 
 from core.forms import (
     CredentialManagementForm,
@@ -24,6 +27,10 @@ from core.forms import (
     ActivityObservationEditForm,
     ActivityObservationPublicationForm,
     ActivityObservationDeleteForm,
+    PhotoCreateForm,
+    PhotoCommentForm,
+    PhotoTagForm,
+    PhotoDeleteForm,
     FacilityOperationInitialForm,
     HealthMeasurementForm,
     HealthMeasurementCorrectionForm,
@@ -39,6 +46,7 @@ from core.forms import (
     InsightContentForm,
     InsightPublicationForm,
     InsightDeleteForm,
+    VisitPlanChangeForm,
     HealthThresholdForm,
     FacilityUserCreateForm,
     FacilityUserListForm,
@@ -59,8 +67,9 @@ from core.forms import (
     WeeklyPlanReviewForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, WaterRecord, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealRecord, OtherRecord
+from core.models import Photo
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
     DuplicateStaffCandidates,
@@ -87,7 +96,26 @@ from core.services.credential_issuance import (
     prepare_staff_credentials_for_in_person,
 )
 from core.services.staff_permissions import has_staff_permission
+from core.services.visit_schedule import (
+    VisitScheduleOperationError,
+    cancel_visit_change,
+    create_visit_change,
+    derive_daily_visit,
+    log_recheck_failure,
+    recheck_target_day,
+)
 from core.services.session_authentication import logout_staff
+from core.services.photos import (
+    PhotoOperationError,
+    add_photo_tag,
+    create_photo,
+    delete_photo,
+    edit_photo_comment,
+    get_photo_for_image,
+    issue_photo_create_token,
+    issue_photo_token,
+    remove_photo_tag,
+)
 from core.services.facility_operations import (
     FacilityOperationError,
     WATER_CUP_ML_CODE,
@@ -260,6 +288,7 @@ def _staff_home_links(request):
         "can_access_activity_plans": any(
             _can(request, "ACTIVITY_PLAN", operation) for operation in ("view", "create", "edit", "delete")
         ),
+        "can_access_visit_schedule": _can(request, "VISIT_CHANGE", "view"),
         "can_access_insights": bool(
             allowed_insight_categories(request, "view") or allowed_insight_categories(request, "create")
         ),
@@ -268,6 +297,8 @@ def _staff_home_links(request):
             for operation in ("view", "create", "edit", "delete")
         ) or (_can(request, "ACTIVITY_OBSERVATION", "view")
               and _can(request, "ACTIVITY_OBSERVATION", "publish")),
+        "can_access_photos": any(_can(request, "PHOTO_MANAGE", operation)
+                                  for operation in ("view", "create", "edit", "delete")),
     }
 
 
@@ -693,6 +724,7 @@ def today_facility_users(request):
             for operation in ("view", "create", "edit", "delete")
         ) or (_can(request, "ACTIVITY_OBSERVATION", "view")
               and _can(request, "ACTIVITY_OBSERVATION", "publish")),
+        "can_access_photo_create": _can(request, "PHOTO_MANAGE", "create"),
         "result_message": result_messages.get(request.GET.get("result")),
         "setting_message": "水分1杯の換算量が未設定または無効です。初回登録または設定確認を行ってください。" if cup_ml is None else None,
     })
@@ -2574,4 +2606,230 @@ def activity_observation_list(request):
         "observation_rows": observation_rows, "selected_record": selected_record, "modal": modal,
         "edit_form": edit_form, "delete_form": delete_form, "publication_form": publication_form,
         "operation_token": operation_token,
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def photo_list(request):
+    permissions = {operation: _can(request, "PHOTO_MANAGE", operation)
+                   for operation in ("view", "create", "edit", "delete")}
+    if not any(permissions.values()):
+        raise PermissionDenied("写真を利用する権限がありません。")
+    message = {"created": "写真を登録しました。", "updated": "内部コメントを変更しました。",
+               "tagged": "利用者を関連付けました。", "untagged": "利用者タグを解除しました。",
+               "deleted": "写真を削除しました。"}.get(request.GET.get("result"))
+    error = None
+    create_form = PhotoCreateForm() if permissions["create"] else None
+    comment_form = PhotoCommentForm()
+    tag_form = PhotoTagForm()
+    delete_form = PhotoDeleteForm()
+    if request.method == "POST":
+        action = request.POST.get("action", "")
+        if action == "create":
+            if not permissions["create"]:
+                raise PermissionDenied("写真を登録する権限がありません。")
+            create_form = PhotoCreateForm(request.POST, request.FILES)
+            if create_form.is_valid():
+                try:
+                    photo = create_photo(
+                        request, token=request.POST.get("operation_token", ""),
+                        uploaded=create_form.cleaned_data["photo_file"],
+                        facility_users=create_form.cleaned_data["facility_users"],
+                        comment=create_form.cleaned_data["comment"],
+                        captured_at=create_form.cleaned_data["captured_at"],
+                    )
+                    return redirect(f"{request.path}?result=created&photo={photo.pk}")
+                except PhotoOperationError as exc:
+                    create_form.add_error(None, str(exc))
+            else:
+                create_form.add_error(None, "写真ファイルと入力内容を確認してください。")
+        else:
+            try:
+                photo_id = int(request.POST.get("photo_id", ""))
+                if action == "comment":
+                    if not permissions["edit"]:
+                        raise PermissionDenied("内部コメントを変更する権限がありません。")
+                    comment_form = PhotoCommentForm(request.POST)
+                    if not comment_form.is_valid():
+                        raise PhotoOperationError("内部コメントを確認してください。")
+                    edit_photo_comment(request, photo_id=photo_id,
+                                       token=request.POST.get("operation_token", ""),
+                                       comment=comment_form.cleaned_data["comment"])
+                    return redirect(f"{request.path}?result=updated&photo={photo_id}")
+                if action == "tag_add":
+                    if not permissions["edit"]:
+                        raise PermissionDenied("利用者タグを変更する権限がありません。")
+                    tag_form = PhotoTagForm(request.POST)
+                    if not tag_form.is_valid():
+                        raise PhotoOperationError("関連利用者を選択してください。")
+                    add_photo_tag(request, photo_id=photo_id,
+                                  token=request.POST.get("operation_token", ""),
+                                  facility_user_id=tag_form.cleaned_data["facility_user"].pk)
+                    return redirect(f"{request.path}?result=tagged&photo={photo_id}")
+                if action == "tag_remove":
+                    if not permissions["edit"]:
+                        raise PermissionDenied("利用者タグを変更する権限がありません。")
+                    remove_photo_tag(request, photo_id=photo_id, tag_id=request.POST.get("tag_id"),
+                                     token=request.POST.get("operation_token", ""))
+                    return redirect(f"{request.path}?result=untagged&photo={photo_id}")
+                if action == "delete":
+                    if not permissions["delete"]:
+                        raise PermissionDenied("写真を削除する権限がありません。")
+                    delete_form = PhotoDeleteForm(request.POST)
+                    if not delete_form.is_valid():
+                        raise PhotoOperationError("理由を入力し、削除対象と関連利用者への影響を確認してください。")
+                    delete_photo(request, photo_id=photo_id,
+                                 token=request.POST.get("operation_token", ""),
+                                 reason=delete_form.cleaned_data["reason"])
+                    return redirect(f"{request.path}?result=deleted")
+                raise PermissionDenied("操作内容を確認できません。")
+            except PhotoOperationError as exc:
+                error = str(exc)
+            except (TypeError, ValueError, Photo.DoesNotExist):
+                error = "対象写真を確認できません。"
+
+    photos = []
+    if permissions["view"]:
+        for photo in Photo.objects.select_related("recorder").prefetch_related(
+            "facility_user_relations__facility_user"
+        ).order_by("-created_at", "-pk"):
+            tags = list(photo.facility_user_relations.all())
+            photos.append({
+                "record": photo,
+                "image_url": reverse("photo-image", args=(photo.pk,)),
+                "comment_form": PhotoCommentForm(initial={"comment": photo.comment}),
+                "comment_token": issue_photo_token(actor_id=request.user.pk, photo=photo, operation="comment")
+                if permissions["edit"] else None,
+                "tag_add_token": issue_photo_token(actor_id=request.user.pk, photo=photo, operation="tag_add")
+                if permissions["edit"] else None,
+                "delete_token": issue_photo_token(actor_id=request.user.pk, photo=photo, operation="delete")
+                if permissions["delete"] else None,
+                "tags": [{"relation": relation,
+                          "token": issue_photo_token(actor_id=request.user.pk, photo=photo,
+                                                     operation="tag_remove", tag_id=relation.pk)}
+                         for relation in tags] if permissions["edit"] else tags,
+            })
+
+    return render(request, "core/photo_list.html", {
+        "permissions": permissions,
+        "photos": photos,
+        "create_form": create_form,
+        "create_token": issue_photo_create_token(actor_id=request.user.pk) if permissions["create"] else None,
+        "comment_form": comment_form,
+        "tag_form": tag_form,
+        "delete_form": delete_form,
+        "error": error,
+        "message": message,
+        "selected_photo_id": request.GET.get("photo"),
+    })
+
+
+@require_http_methods(["GET"])
+def photo_image(request, photo_id):
+    if not getattr(getattr(request, "user", None), "is_authenticated", False):
+        raise PermissionDenied("写真を参照する権限がありません。")
+    try:
+        photo = get_photo_for_image(request, photo_id=photo_id)
+        response = FileResponse(photo.file_reference.open("rb"), content_type=(
+            "image/png" if photo.file_reference.name.lower().endswith(".png") else "image/jpeg"
+        ))
+    except PhotoOperationError as exc:
+        if not _can(request, "PHOTO_MANAGE", "view"):
+            raise PermissionDenied("写真を参照する権限がありません。") from exc
+        raise Http404("写真がありません。") from exc
+    except (OSError, ValueError) as exc:
+        raise Http404("写真ファイルがありません。") from exc
+    response["Cache-Control"] = "private, no-store, max-age=0"
+    response["Pragma"] = "no-cache"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Cross-Origin-Resource-Policy"] = "same-origin"
+    response["Content-Disposition"] = content_disposition_header(False, f"photo-{photo.pk}")
+    return response
+
+
+@require_http_methods(["GET", "POST"])
+def visit_schedule(request):
+    """A-3 daily visit/absence view; only authorized views can trigger catch-up."""
+    _require_screen_permission(request, "VISIT_CHANGE", "view")
+    today = timezone.localdate()
+    raw_date = request.POST.get("target_date") if request.method == "POST" else request.GET.get("date")
+    try:
+        target_date = date.fromisoformat(raw_date) if raw_date else today
+    except (TypeError, ValueError):
+        target_date = today
+        message = "対象日を読み取れなかったため、本日を表示しています。"
+    else:
+        message = ""
+
+    facility_users = FacilityUser.objects.all().order_by("name_kana", "pk")
+    form = VisitPlanChangeForm(target_date=target_date)
+    form.fields["facility_user_id"].queryset = facility_users
+    form.fields["target_date"].initial = target_date
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "create":
+            form = VisitPlanChangeForm(request.POST, target_date=target_date)
+            form.fields["facility_user_id"].queryset = facility_users
+            if form.is_valid():
+                values = form.cleaned_data
+                try:
+                    create_visit_change(
+                        request,
+                        facility_user_id=values["facility_user_id"].pk,
+                        target_date=values["target_date"],
+                        category=values["change_category"],
+                        applicant_type=values["applicant_type"],
+                        applicant_name=values["applicant_name"],
+                        reason=values["reason"],
+                        supplement=values["supplement"],
+                        bathing_preference=values["bathing_preference"] or None,
+                    )
+                    return redirect(f"{reverse('visit-schedule')}?date={target_date.isoformat()}")
+                except VisitScheduleOperationError as exc:
+                    form.add_error(None, str(exc))
+        elif action == "cancel":
+            if not _can(request, "VISIT_CHANGE", "delete"):
+                raise PermissionDenied("利用予定変更を取り消す権限がありません。")
+            try:
+                cancel_visit_change(
+                    request,
+                    change_id=int(request.POST.get("change_id", "")),
+                    reason=request.POST.get("cancel_reason", ""),
+                )
+                return redirect(f"{reverse('visit-schedule')}?date={target_date.isoformat()}")
+            except (VisitScheduleOperationError, TypeError, ValueError) as exc:
+                message = str(exc) if isinstance(exc, VisitScheduleOperationError) else "対象の利用予定変更を確認してください。"
+        else:
+            message = "操作内容を確認してください。"
+
+    if target_date == today:
+        try:
+            recheck_target_day()
+        except Exception as exc:
+            message = message or "本日の予定再判定を完了できませんでした。画面を再読み込みしてください。"
+            try:
+                log_recheck_failure(exc, target_date=today)
+            except Exception:
+                pass
+
+    visits = [derive_daily_visit(user, target_date) for user in facility_users]
+    visits = [visit for visit in visits if visit.status != "対象外" or visit.review_required]
+    attendance_visits = [visit for visit in visits if visit.status in {"基本利用", "追加利用"}]
+    absence_visits = [visit for visit in visits if visit.status in {"予定欠席", "当日欠席"}]
+    return render(request, "core/visit_schedule.html", {
+        "target_date": target_date,
+        "today": today,
+        "previous_date": target_date - timedelta(days=1),
+        "next_date": target_date + timedelta(days=1),
+        "visits": visits,
+        "basic_count": sum(visit.status == "基本利用" for visit in attendance_visits),
+        "additional_count": sum(visit.status == "追加利用" for visit in attendance_visits),
+        "bathing_count": sum(visit.bathing_preference == VisitPlanChange.BathingPreference.YES for visit in attendance_visits),
+        "scheduled_absence_count": sum(visit.status == "予定欠席" for visit in absence_visits),
+        "same_day_absence_count": sum(visit.status == "当日欠席" for visit in absence_visits),
+        "form": form,
+        "can_create": _can(request, "VISIT_CHANGE", "create"),
+        "can_delete": _can(request, "VISIT_CHANGE", "delete"),
+        "message": message,
+        "is_past": target_date < today,
     })

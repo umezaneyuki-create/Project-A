@@ -13,7 +13,7 @@
     {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
     {% if setting_message %}<p role="status">{{ setting_message }}</p>{% endif %}
     <nav aria-label="日中業務">
-      <span>健康</span> · <span>水分＋</span> · {% if can_access_insights %}<a href="{% url 'insight-record-list' %}">気づき</a>{% else %}<span>気づき</span>{% endif %} · <span>写真</span>
+      <span>健康</span> · <span>水分＋</span> · {% if can_access_insights %}<a href="{% url 'insight-record-list' %}">気づき</a>{% else %}<span>気づき</span>{% endif %} · {% if can_access_photo_create %}<a href="{% url 'photo-list' %}">写真</a>{% else %}<span>写真</span>{% endif %}
     </nav>
     {% if can_access_activity_records %}<p><a href="{% url 'activity-record-list' %}">活動記録の登録・参照</a></p>{% endif %}
     {% if can_access_activity_observations %}<p><a href="{% url 'activity-observation-list' %}">活動観察記録</a></p>{% endif %}

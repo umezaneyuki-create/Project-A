@@ -7,6 +7,7 @@ from django.db.models.lookups import Exact
 from django.utils import timezone
 
 from .managers import SystemUserManager
+from .photo_storage import private_photo_storage
 
 
 BUSINESS_FUNCTION_CODES = (
@@ -559,6 +560,71 @@ class WeeklyPlanVersion(models.Model):
         ]
 
 
+class VisitPlanChange(TimestampedModel):
+    """No.9: date-specific visit changes; daily attendance is always derived."""
+
+    class ChangeCategory(models.TextChoices):
+        ADDITIONAL_USE = "追加利用", "追加利用"
+        SCHEDULED_ABSENCE = "予定欠席", "予定欠席"
+        SAME_DAY_ABSENCE = "当日欠席", "当日欠席"
+        CONTENT_CHANGE = "利用内容変更", "利用内容変更"
+
+    class BathingPreference(models.TextChoices):
+        YES = "希望あり", "希望あり"
+        NO = "希望なし", "希望なし"
+
+    class ApplicantType(models.TextChoices):
+        FAMILY = "家族", "家族"
+        PERSON = "本人", "本人"
+        CARE_MANAGER = "ケアマネ等", "ケアマネ等"
+        FACILITY_CORRECTION = "施設内訂正", "施設内訂正"
+
+    facility_user = models.ForeignKey(
+        FacilityUser, on_delete=models.PROTECT, related_name="visit_plan_changes", verbose_name="施設利用者ID"
+    )
+    target_date = models.DateField(verbose_name="対象日")
+    change_category = models.CharField(max_length=8, choices=ChangeCategory, verbose_name="変更区分")
+    bathing_preference = models.CharField(
+        max_length=4, choices=BathingPreference, null=True, blank=True, verbose_name="入浴希望"
+    )
+    applicant_type = models.CharField(max_length=6, choices=ApplicantType, verbose_name="申請者区分")
+    applicant_name = models.TextField(blank=True, default="", verbose_name="申請者名")
+    reason = models.TextField(verbose_name="理由")
+    supplement = models.TextField(blank=True, default="", verbose_name="補足")
+    is_active = models.BooleanField(default=True, verbose_name="有効状態")
+
+    class Meta:
+        verbose_name = "利用予定変更履歴"
+        verbose_name_plural = "利用予定変更履歴"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(change_category__in=("追加利用", "予定欠席", "当日欠席", "利用内容変更")),
+                name="core_visit_change_category_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(applicant_type__in=("家族", "本人", "ケアマネ等", "施設内訂正")),
+                name="core_visit_applicant_type_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(bathing_preference__isnull=True)
+                | Q(bathing_preference__in=("希望あり", "希望なし")),
+                name="core_visit_bathing_preference_values",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(change_category__in=("追加利用", "利用内容変更"), bathing_preference__isnull=False)
+                    | Q(change_category__in=("予定欠席", "当日欠席"), bathing_preference__isnull=True)
+                ),
+                name="core_visit_bathing_preference_required",
+            ),
+            models.UniqueConstraint(
+                fields=("facility_user", "target_date", "change_category"),
+                condition=Q(is_active=True),
+                name="core_visit_active_user_day_category_uniq",
+            ),
+        ]
+
+
 class FacilityOperationVersion(models.Model):
     """No.38: versioned facility operating-week settings."""
 
@@ -1060,6 +1126,60 @@ class ActivityObservationRecord(models.Model):
             models.CheckConstraint(
                 condition=~Exact(Trim("content"), Value("")),
                 name="core_activity_observation_content_nonblank",
+            ),
+        ]
+
+
+class Photo(models.Model):
+    """No.24: one private photo file and its immutable capture metadata."""
+
+    class Category(models.TextChoices):
+        GENERAL = "一般写真", "一般写真"
+        BATHING_SKIN = "入浴・皮膚状態写真", "入浴・皮膚状態写真"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="写真ID")
+    recorder = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, related_name="photos", verbose_name="撮影・登録職員ID"
+    )
+    # No.18 is intentionally deferred to work unit 19, where its physical FK
+    # model and bathing-record flow will be introduced.
+    photo_category = models.CharField(max_length=20, choices=Category, verbose_name="写真区分")
+    file_reference = models.FileField(
+        max_length=255, upload_to="photos/%Y/%m/", storage=private_photo_storage,
+        verbose_name="ファイル参照先",
+    )
+    comment = models.TextField(blank=True, default="", verbose_name="コメント")
+    captured_at = models.DateTimeField(null=True, blank=True, verbose_name="撮影日時")
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="作成日時")
+
+    class Meta:
+        verbose_name = "写真"
+        verbose_name_plural = "写真"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(photo_category__in=("一般写真", "入浴・皮膚状態写真")),
+                name="core_photo_category_values",
+            ),
+        ]
+
+
+class PhotoFacilityUserRelation(models.Model):
+    """No.25: one tag between a private photo and a facility user."""
+
+    id = models.BigAutoField(primary_key=True, verbose_name="写真施設利用者関連ID")
+    photo = models.ForeignKey(
+        Photo, on_delete=models.PROTECT, related_name="facility_user_relations", verbose_name="写真ID"
+    )
+    facility_user = models.ForeignKey(
+        FacilityUser, on_delete=models.PROTECT, related_name="photo_relations", verbose_name="施設利用者ID"
+    )
+
+    class Meta:
+        verbose_name = "写真－施設利用者関連"
+        verbose_name_plural = "写真－施設利用者関連"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("photo", "facility_user"), name="core_photo_user_relation_uniq"
             ),
         ]
 
