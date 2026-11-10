@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>活動記録 | Project A</title>
+</head>
+<body>
+  <main>
+    <p><a href="{% url 'today-facility-users' %}">本日の利用者へ戻る</a></p>
+    <h1>活動記録</h1>
+    <form method="get">
+      <label for="date">対象日</label>
+      <input id="date" name="date" type="date" value="{{ target_date|date:'Y-m-d' }}">
+      <button type="submit">表示</button>
+    </form>
+    {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
+    {% if form_error %}<p role="alert">{{ form_error }}</p>{% endif %}
+
+    {% if permissions.create and not confirmation and modal != 'edit' and modal != 'delete' %}
+    <section aria-labelledby="create-title">
+      <h2 id="create-title">活動実績を登録</h2>
+      <p>対象日 {{ target_date|date:"Y年n月j日" }}。参加状態を選び、対象者を確認してから登録します。</p>
+      <form method="post">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="prepare_batch">
+        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+        {{ form.as_p }}
+        <p>全員一括または複数選択で対象者を指定できます。初期状態では誰も選択されず、選択していない利用者には作成されません。</p>
+        <button type="button" id="select-all-users">対象者全員を選択</button>
+        <button type="button" id="clear-users">選択を解除</button>
+        <button type="submit">対象を確認する</button>
+      </form>
+    </section>
+    {% endif %}
+
+    {% if confirmation %}
+    <section aria-labelledby="confirm-title">
+      <h2 id="confirm-title">登録前の確認</h2>
+      <p>活動：{% if confirmation.planned %}予定活動 · {{ confirmation.activity.activity_master.activity_name }}{% else %}予定外活動 · {{ confirmation.activity.activity_name }}{% endif %}</p>
+      <p>参加状態：{{ confirmation.attendance }} · 登録件数：{{ confirmation.count }}件</p>
+      <ul>{% for user in confirmation.users %}<li>{{ user.full_name }}</li>{% endfor %}</ul>
+      {% if confirmation.supplement %}<p>活動内容補足：{{ confirmation.supplement }}</p>{% endif %}
+      <form method="post">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="confirm_batch">
+        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+        <input type="hidden" name="batch_token" value="{{ confirmation.token }}">
+        <button type="submit">この内容で登録する</button>
+      </form>
+      <p><a href="{% url 'activity-record-list' %}?date={{ target_date|date:'Y-m-d' }}">戻って内容を変更する</a></p>
+    </section>
+    {% endif %}
+
+    {% if permissions.view %}
+    <section aria-labelledby="records-title">
+      <h2 id="records-title">{{ target_date|date:"Y年n月j日" }}の活動記録</h2>
+      {% if records %}<ul>
+      {% for record in records %}
+        <li>
+          <strong>{{ record.facility_user.full_name }}</strong> ·
+          {% if record.activity_plan %}予定活動：{{ record.activity_plan.activity_master.activity_name }}{% else %}予定外活動：{{ record.activity_master.activity_name }}{% endif %} ·
+          {{ record.attendance }}{% if record.supplement %} · {{ record.supplement }}{% endif %} ·
+          登録 {{ record.recorder.full_name }} / {{ record.created_at|date:"Y-m-d H:i" }}
+          {% if permissions.edit %}<a href="?date={{ target_date|date:'Y-m-d' }}&record_id={{ record.pk }}&edit=1">編集</a>{% endif %}
+          {% if permissions.delete %}<a href="?date={{ target_date|date:'Y-m-d' }}&record_id={{ record.pk }}&delete=1">誤登録を削除</a>{% endif %}
+          {% if can_add_observation %}<a href="{% url 'activity-observation-list' %}?activity_record_id={{ record.pk }}">観察記録を追加</a>{% endif %}
+        </li>
+      {% endfor %}</ul>{% else %}<p>この日の活動記録はありません。</p>{% endif %}
+    </section>
+    {% endif %}
+
+    {% if selected_record and modal == 'edit' and permissions.edit %}
+    <section aria-labelledby="edit-title">
+      <h2 id="edit-title">活動記録を編集</h2>
+      <p>{{ selected_record.facility_user.full_name }} · {% if selected_record.activity_plan %}{{ selected_record.activity_plan.activity_master.activity_name }}{% else %}{{ selected_record.activity_master.activity_name }}{% endif %}</p>
+      <form method="post">
+        {% csrf_token %}<input type="hidden" name="action" value="edit">
+        <input type="hidden" name="record_id" value="{{ selected_record.pk }}">
+        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+        <input type="hidden" name="operation_token" value="{{ edit_token }}">
+        {{ form.as_p }}<button type="submit">変更を保存</button>
+      </form>
+    </section>
+    {% endif %}
+
+    {% if selected_record and modal == 'delete' and permissions.delete %}
+    <section aria-labelledby="delete-title">
+      <h2 id="delete-title">誤登録の個別削除</h2>
+      <p>{{ selected_record.facility_user.full_name }} · {% if selected_record.activity_plan %}{{ selected_record.activity_plan.activity_master.activity_name }}{% else %}{{ selected_record.activity_master.activity_name }}{% endif %} · {{ selected_record.attendance }}</p>
+      {% if delete_warning %}<p role="alert">{{ delete_warning }}</p>{% endif %}
+      <form method="post">
+        {% csrf_token %}<input type="hidden" name="action" value="delete">
+        <input type="hidden" name="record_id" value="{{ selected_record.pk }}">
+        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+        <input type="hidden" name="operation_token" value="{{ delete_token }}">
+        {{ form.as_p }}<button type="submit">この1件を削除する</button>
+      </form>
+    </section>
+    {% endif %}
+  </main>
+  <script>
+    const userChoices = document.querySelectorAll('input[name="facility_users"]');
+    document.getElementById("select-all-users")?.addEventListener("click", () => userChoices.forEach(choice => { choice.checked = true; }));
+    document.getElementById("clear-users")?.addEventListener("click", () => userChoices.forEach(choice => { choice.checked = false; }));
+  </script>
+</body>
+</html>

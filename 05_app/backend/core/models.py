@@ -945,6 +945,125 @@ class ActivityMaster(TimestampedModel):
         return super().save(*args, **kwargs)
 
 
+class ActivityPlan(TimestampedModel):
+    """No.6: a scheduled activity using the shared No.5 catalog."""
+
+    id = models.BigAutoField(primary_key=True, verbose_name="活動予定ID")
+    activity_master = models.ForeignKey(
+        ActivityMaster, on_delete=models.PROTECT, related_name="activity_plans", verbose_name="活動マスタID"
+    )
+    target_date = models.DateField(verbose_name="実施予定日")
+    start_time = models.TimeField(null=True, blank=True, verbose_name="開始予定時刻")
+    end_time = models.TimeField(null=True, blank=True, verbose_name="終了予定時刻")
+    plan_description = models.TextField(blank=True, verbose_name="予定内容・説明")
+    place = models.TextField(default="施設内", verbose_name="実施場所")
+    assigned_staff = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="assigned_activity_plans", verbose_name="担当職員ID"
+    )
+    notes = models.TextField(blank=True, verbose_name="備考")
+
+    class Meta:
+        verbose_name = "活動予定"
+        verbose_name_plural = "活動予定"
+        constraints = [
+            models.CheckConstraint(
+                condition=(Q(start_time__isnull=True, end_time__isnull=True)
+                           | Q(start_time__isnull=False, end_time__isnull=False, end_time__gt=F("start_time"))),
+                name="core_activity_plan_time_pair",
+            ),
+            models.CheckConstraint(
+                condition=~Exact(Trim("place"), Value("")), name="core_activity_plan_place_nonblank"
+            ),
+        ]
+
+
+class ActivityRecord(TimestampedModel):
+    """No.21: one facility user's participation in a planned or ad-hoc activity."""
+
+    class Attendance(models.TextChoices):
+        PARTICIPATED = "参加", "参加"
+        ABSENT = "不参加", "不参加"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="活動記録ID")
+    facility_user = models.ForeignKey(
+        FacilityUser, on_delete=models.PROTECT, related_name="activity_records", verbose_name="施設利用者ID"
+    )
+    activity_plan = models.ForeignKey(
+        ActivityPlan, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="activity_records", verbose_name="活動予定ID"
+    )
+    activity_master = models.ForeignKey(
+        ActivityMaster, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="unplanned_activity_records", verbose_name="活動マスタID"
+    )
+    recorder = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, related_name="activity_records", verbose_name="登録職員ID"
+    )
+    attendance = models.CharField(max_length=4, choices=Attendance, verbose_name="参加状態")
+    supplement = models.TextField(blank=True, verbose_name="活動内容補足")
+
+    class Meta:
+        verbose_name = "活動記録"
+        verbose_name_plural = "活動記録"
+        constraints = [
+            models.CheckConstraint(
+                condition=(Q(activity_plan__isnull=False, activity_master__isnull=True)
+                           | Q(activity_plan__isnull=True, activity_master__isnull=False)),
+                name="core_activity_record_activity_xor",
+            ),
+            models.CheckConstraint(
+                condition=Q(attendance__in=("参加", "不参加")), name="core_activity_record_attendance_values"
+            ),
+            models.UniqueConstraint(
+                fields=("facility_user", "activity_plan"), condition=Q(activity_plan__isnull=False),
+                name="core_activity_record_plan_user_uniq",
+            ),
+        ]
+
+
+class ActivityObservationRecord(models.Model):
+    """No.22: one observation record belonging to a No.21 activity record."""
+
+    class RecordCategory(models.TextChoices):
+        REACTION = "様子・反応", "様子・反応"
+        SPECIAL = "特記事項", "特記事項"
+
+    class PublishStatus(models.TextChoices):
+        PUBLISHED = "公開", "公開"
+        PRIVATE = "非公開", "非公開"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="活動観察記録ID")
+    activity_record = models.ForeignKey(
+        ActivityRecord, on_delete=models.PROTECT, related_name="observation_records", verbose_name="活動記録ID"
+    )
+    recorder = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, related_name="activity_observation_records", verbose_name="記録職員ID"
+    )
+    record_category = models.CharField(max_length=8, choices=RecordCategory, verbose_name="記録区分")
+    content = models.TextField(verbose_name="記録内容")
+    publish_status = models.CharField(max_length=3, choices=PublishStatus, verbose_name="公開状態")
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="作成日時")
+
+    class Meta:
+        verbose_name = "活動観察記録"
+        verbose_name_plural = "活動観察記録"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(record_category__in=("様子・反応", "特記事項")),
+                name="core_activity_observation_category_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(publish_status__in=("公開", "非公開")),
+                name="core_activity_observation_publish_values",
+            ),
+            models.CheckConstraint(
+                condition=~Exact(Trim("content"), Value("")),
+                name="core_activity_observation_content_nonblank",
+            ),
+        ]
+
+
 class MealRecord(TimestampedModel):
     """No.19: facility-user intake record for one No.8 meal menu."""
 

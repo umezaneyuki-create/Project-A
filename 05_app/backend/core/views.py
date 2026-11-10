@@ -1,10 +1,13 @@
 """Small public views for the current staff credential setup flow."""
 
 from django.core.exceptions import PermissionDenied
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
+import calendar
 from django.core.paginator import Paginator
 from django.core import signing
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.db.models import Q
 from django.views.decorators.http import require_http_methods, require_POST
 from django.utils import timezone
 
@@ -12,6 +15,15 @@ from core.forms import (
     CredentialManagementForm,
     ActivityMasterForm,
     ActivityOrderForm,
+    ActivityPlanForm,
+    ActivityRecordCreateForm,
+    ActivityRecordEditForm,
+    ActivityRecordDeleteForm,
+    ActivityObservationSelectionForm,
+    ActivityObservationCreateForm,
+    ActivityObservationEditForm,
+    ActivityObservationPublicationForm,
+    ActivityObservationDeleteForm,
     FacilityOperationInitialForm,
     HealthMeasurementForm,
     HealthMeasurementCorrectionForm,
@@ -47,7 +59,7 @@ from core.forms import (
     WeeklyPlanReviewForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import ActivityMaster, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, WaterRecord, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealRecord, OtherRecord
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
@@ -166,6 +178,33 @@ from core.services.activity_master import (
     issue_order_token as issue_activity_order_token,
     save_activity_order,
 )
+from core.services.activity_plans import (
+    ActivityPlanOperationError,
+    create_activity_plan,
+    delete_activity_plan,
+    issue_create_token as issue_activity_plan_create_token,
+    issue_record_token as issue_activity_plan_record_token,
+    update_activity_plan,
+)
+from core.services.activity_records import (
+    ActivityRecordOperationError,
+    create_activity_records,
+    delete_activity_record,
+    issue_batch_token as issue_activity_batch_token,
+    issue_record_token as issue_activity_data_token,
+    preview_activity_record_delete,
+    update_activity_record,
+)
+from core.services.activity_observations import (
+    ActivityObservationOperationError,
+    change_observation_publication,
+    create_observation,
+    delete_observation,
+    issue_create_token as issue_activity_observation_create_token,
+    issue_record_token as issue_activity_observation_token,
+    limited_parent_candidates,
+    update_observation,
+)
 
 
 WEEKLY_PLAN_REVIEW_SALT = "project-a.weekly-plan-initial-review"
@@ -218,9 +257,17 @@ def _staff_home_links(request):
         "can_access_activity_master": any(
             _can(request, "ACTIVITY_MASTER", operation) for operation in ("view", "create", "edit", "manage")
         ),
+        "can_access_activity_plans": any(
+            _can(request, "ACTIVITY_PLAN", operation) for operation in ("view", "create", "edit", "delete")
+        ),
         "can_access_insights": bool(
             allowed_insight_categories(request, "view") or allowed_insight_categories(request, "create")
         ),
+        "can_access_activity_observations": any(
+            _can(request, "ACTIVITY_OBSERVATION", operation)
+            for operation in ("view", "create", "edit", "delete")
+        ) or (_can(request, "ACTIVITY_OBSERVATION", "view")
+              and _can(request, "ACTIVITY_OBSERVATION", "publish")),
     }
 
 
@@ -639,6 +686,13 @@ def today_facility_users(request):
         "can_create_health": _can(request, "HEALTH_RECORD", "create"),
         "can_access_insights": bool(allowed_insight_categories(request, "view") or
                                      allowed_insight_categories(request, "create")),
+        "can_access_activity_records": any(_can(request, "ACTIVITY_RECORD", op)
+                                            for op in ("view", "create", "edit", "delete")),
+        "can_access_activity_observations": any(
+            _can(request, "ACTIVITY_OBSERVATION", operation)
+            for operation in ("view", "create", "edit", "delete")
+        ) or (_can(request, "ACTIVITY_OBSERVATION", "view")
+              and _can(request, "ACTIVITY_OBSERVATION", "publish")),
         "result_message": result_messages.get(request.GET.get("result")),
         "setting_message": "水分1杯の換算量が未設定または無効です。初回登録または設定確認を行ってください。" if cup_ml is None else None,
     })
@@ -1902,4 +1956,622 @@ def activity_master_order(request):
     return render(request, "core/activity_master_order.html", {
         "records": records, "operation_token": token, "message": message,
         "order_form": ActivityOrderForm(),
+    })
+
+
+def _activity_plan_period(anchor, mode):
+    if mode == "day":
+        return anchor, anchor
+    if mode == "week":
+        first = anchor - timedelta(days=anchor.weekday())
+        return first, first + timedelta(days=6)
+    last_day = calendar.monthrange(anchor.year, anchor.month)[1]
+    return anchor.replace(day=1), anchor.replace(day=last_day)
+
+
+def _activity_plan_shift(anchor, mode, amount):
+    if mode == "day":
+        return anchor + timedelta(days=amount)
+    if mode == "week":
+        return anchor + timedelta(days=7 * amount)
+    month = anchor.month - 1 + amount
+    year = anchor.year + month // 12
+    month = month % 12 + 1
+    day = min(anchor.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+def _activity_birthday_map(start, end):
+    from core.services.facility_user_management import derive_facility_user_status
+
+    result = {}
+    for person in FacilityUser.objects.exclude(date_of_birth__isnull=True).order_by("name_kana", "pk"):
+        if derive_facility_user_status(person) not in ("利用中", "休止"):
+            continue
+        for offset in range((end - start).days + 1):
+            day = start + timedelta(days=offset)
+            if (person.date_of_birth.month, person.date_of_birth.day) == (day.month, day.day):
+                result.setdefault(day.isoformat(), []).append(person.full_name)
+    return result
+
+
+@require_http_methods(["GET", "POST"])
+def activity_plan_calendar(request):
+    permissions = {operation: _can(request, "ACTIVITY_PLAN", operation)
+                   for operation in ("view", "create", "edit", "delete")}
+    if not any(permissions.values()):
+        raise PermissionDenied("活動予定を利用する権限がありません。")
+    mode = request.POST.get("mode", request.GET.get("mode", "week"))
+    if mode not in ("day", "week", "month"):
+        mode = "week"
+    raw_anchor = request.POST.get("anchor", request.GET.get("date", ""))
+    try:
+        anchor = date.fromisoformat(raw_anchor) if raw_anchor else timezone.localdate()
+    except ValueError:
+        anchor = timezone.localdate()
+    start, end = _activity_plan_period(anchor, mode)
+    message = {"created": "活動予定を登録しました。", "updated": "活動予定を更新しました。",
+               "deleted": "活動予定を削除しました。"}.get(request.GET.get("result"))
+    if message == "活動予定を更新しました。" and request.GET.get("changed_date"):
+        try:
+            changed_date = date.fromisoformat(request.GET["changed_date"])
+            message += f" {changed_date:%m月%d日}に変更しました。"
+        except ValueError:
+            pass
+    form = None
+    modal = None
+    selected_plan = None
+    form_error = None
+    category_options = ActivityMaster.Category.choices
+    query_plan_id = request.POST.get("plan_id") if request.method == "POST" else request.GET.get("plan_id")
+
+    if request.method == "POST":
+        intent = request.POST.get("intent")
+        if intent == "create":
+            _require_screen_permission(request, "ACTIVITY_PLAN", "create")
+            form = ActivityPlanForm(request.POST)
+            modal = "form"
+            if form.is_valid():
+                values = form.cleaned_data
+                try:
+                    record = create_activity_plan(
+                        request, token=request.POST.get("operation_token", ""),
+                        activity_master_id=values["activity_master"].pk, target_date=values["target_date"],
+                        start_time=values["start_time"], end_time=values["end_time"],
+                        plan_description=values["plan_description"], place=values["place"],
+                        assigned_staff_id=values["assigned_staff"].pk if values["assigned_staff"] else None,
+                        notes=values["notes"],
+                    )
+                    return redirect(f"{request.path}?mode={mode}&date={anchor.isoformat()}&result=created&plan_id={record.pk}")
+                except ActivityPlanOperationError as exc:
+                    form.add_error(None, str(exc))
+            elif form.errors:
+                form.add_error(None, "入力内容を確認してください。")
+        elif intent in ("edit", "delete") and query_plan_id:
+            operation = intent
+            _require_screen_permission(request, "ACTIVITY_PLAN", operation)
+            selected_plan = get_object_or_404(ActivityPlan.objects.select_related("activity_master", "assigned_staff"), pk=query_plan_id)
+            if intent == "delete":
+                if request.POST.get("confirm_delete") != "yes":
+                    form_error = "削除確認を完了してください。"
+                    modal = "detail"
+                else:
+                    try:
+                        delete_activity_plan(request, record_id=selected_plan.pk,
+                                             token=request.POST.get("operation_token", ""))
+                        return redirect(f"{request.path}?mode={mode}&date={anchor.isoformat()}&result=deleted")
+                    except ActivityPlanOperationError as exc:
+                        form_error = str(exc)
+                        modal = "detail"
+            else:
+                initial = {
+                    "target_date": selected_plan.target_date,
+                    "activity_category": selected_plan.activity_master.activity_category,
+                    "activity_master": selected_plan.activity_master_id,
+                    "start_time": selected_plan.start_time,
+                    "end_time": selected_plan.end_time,
+                    "plan_description": selected_plan.plan_description,
+                    "place": selected_plan.place,
+                    "assigned_staff": selected_plan.assigned_staff_id,
+                    "notes": selected_plan.notes,
+                }
+                form = ActivityPlanForm(request.POST, preserve_activity_id=selected_plan.activity_master_id,
+                                        preserve_staff_id=selected_plan.assigned_staff_id)
+                modal = "form"
+                if form.is_valid():
+                    values = form.cleaned_data
+                    try:
+                        record = update_activity_plan(
+                            request, record_id=selected_plan.pk,
+                            token=request.POST.get("operation_token", ""),
+                            activity_master_id=values["activity_master"].pk, target_date=values["target_date"],
+                            start_time=values["start_time"], end_time=values["end_time"],
+                            plan_description=values["plan_description"], place=values["place"],
+                            assigned_staff_id=values["assigned_staff"].pk if values["assigned_staff"] else None,
+                            notes=values["notes"],
+                        )
+                        changed_date = (f"&changed_date={record.target_date.isoformat()}"
+                                        if record.target_date != selected_plan.target_date else "")
+                        return redirect(f"{request.path}?mode={mode}&date={anchor.isoformat()}&result=updated{changed_date}&plan_id={record.pk}")
+                    except ActivityPlanOperationError as exc:
+                        form.add_error(None, str(exc))
+                        if "画面表示後に予定が変更" in str(exc):
+                            selected_plan.refresh_from_db()
+                            form = None
+                            modal = "detail"
+                else:
+                    form.add_error(None, "入力内容を確認してください。")
+            if form is not None and not form.is_bound:
+                form = ActivityPlanForm(initial=initial, preserve_activity_id=selected_plan.activity_master_id,
+                                        preserve_staff_id=selected_plan.assigned_staff_id)
+        else:
+            raise PermissionDenied("操作内容を確認できません。")
+    elif request.GET.get("add") == "1":
+        _require_screen_permission(request, "ACTIVITY_PLAN", "create")
+        form = ActivityPlanForm(initial={
+            "target_date": request.GET.get("target_date") or anchor,
+            "start_time": request.GET.get("start", ""),
+            "end_time": request.GET.get("end", ""),
+            "place": "施設内",
+        })
+        modal = "form"
+    elif query_plan_id:
+        if not (permissions["view"] or permissions["edit"] or permissions["delete"]):
+            raise PermissionDenied("活動予定の参照権限がありません。")
+        selected_plan = get_object_or_404(ActivityPlan.objects.select_related("activity_master", "assigned_staff"), pk=query_plan_id)
+        modal = "form" if request.GET.get("edit") == "1" else "detail"
+        if modal == "form":
+            _require_screen_permission(request, "ACTIVITY_PLAN", "edit")
+            form = ActivityPlanForm(initial={
+                "target_date": selected_plan.target_date,
+                "activity_category": selected_plan.activity_master.activity_category,
+                "activity_master": selected_plan.activity_master_id,
+                "start_time": selected_plan.start_time,
+                "end_time": selected_plan.end_time,
+                "plan_description": selected_plan.plan_description,
+                "place": selected_plan.place,
+                "assigned_staff": selected_plan.assigned_staff_id,
+                "notes": selected_plan.notes,
+            }, preserve_activity_id=selected_plan.activity_master_id,
+                preserve_staff_id=selected_plan.assigned_staff_id)
+
+    if mode == "month":
+        grid_start = start - timedelta(days=start.weekday())
+        grid_end = end + timedelta(days=(6 - end.weekday()))
+    else:
+        grid_start, grid_end = start, end
+    days = []
+    birthdays = _activity_birthday_map(grid_start, grid_end) if permissions["view"] else {}
+    plans = ActivityPlan.objects.filter(target_date__range=(start, end)).select_related(
+        "activity_master", "assigned_staff"
+    ).order_by("target_date", "start_time", "activity_master__sort_order", "pk") if permissions["view"] else []
+    by_day = {}
+    for plan in plans:
+        by_day.setdefault(plan.target_date.isoformat(), []).append(plan)
+    period_length = (grid_end - grid_start).days + 1
+    for offset in range(period_length):
+        day = grid_start + timedelta(days=offset)
+        rows = by_day.get(day.isoformat(), [])
+        month_rows = sorted(rows, key=lambda item: (item.start_time is None, item.start_time or time.min, item.pk))
+        hour_rows = []
+        for hour in range(24):
+            hour_plans = [item for item in rows if item.start_time and item.start_time.hour == hour]
+            visible_limit = 1 if mode == "week" else (
+                len(hour_plans) if request.GET.get("list") == "1" else 3
+            )
+            hour_rows.append({
+                "hour": hour, "next_hour": f"{hour + 1:02d}:00", "plans": hour_plans[:visible_limit],
+                "hidden_count": max(0, len(hour_plans) - visible_limit),
+            })
+        days.append({
+            "date": day, "in_period": start <= day <= end,
+            "plans": rows, "timed": [item for item in rows if item.start_time],
+            "month_plans": month_rows[:3], "month_hidden_count": max(0, len(rows) - 3),
+            "untimed": [item for item in rows if not item.start_time],
+            "birthdays": birthdays.get(day.isoformat(), []), "hour_rows": hour_rows,
+        })
+    if mode == "day":
+        day_rows = days[0]
+        days = [day_rows]
+    label = f"{anchor:%Y年%m月}" if mode == "month" else (
+        f"{start:%Y/%m/%d}〜{end:%m/%d}" if mode == "week" else f"{anchor:%Y年%m月%d日}"
+    )
+    return render(request, "core/activity_plan_calendar.html", {
+        "mode": mode, "anchor": anchor, "start": start, "end": end, "days": days,
+        "label": label, "permissions": permissions, "message": message, "form": form,
+        "modal": modal, "selected_plan": selected_plan, "form_error": form_error,
+        "today": timezone.localdate(),
+        "create_token": issue_activity_plan_create_token(actor_id=request.user.pk) if permissions["create"] else None,
+        "edit_token": issue_activity_plan_record_token(actor_id=request.user.pk, record=selected_plan, operation="edit")
+            if selected_plan and permissions["edit"] else None,
+        "delete_token": issue_activity_plan_record_token(actor_id=request.user.pk, record=selected_plan, operation="delete")
+            if selected_plan and permissions["delete"] else None,
+        "can_view": permissions["view"],
+        "month_picker": calendar.Calendar(firstweekday=0).monthdatescalendar(anchor.year, anchor.month),
+        "previous_anchor": _activity_plan_shift(anchor, mode, -1),
+        "next_anchor": _activity_plan_shift(anchor, mode, 1), "weekdays": ("月", "火", "水", "木", "金", "土", "日"),
+    })
+
+
+@require_http_methods(["GET"])
+def activity_plan_activity_options(request):
+    if not (_can(request, "ACTIVITY_PLAN", "create") or _can(request, "ACTIVITY_PLAN", "edit")):
+        raise PermissionDenied("活動予定を登録・編集する権限がありません。")
+    category = request.GET.get("category", "")
+    if category not in ActivityMaster.Category.values:
+        return JsonResponse({"activities": []})
+    activities = ActivityMaster.objects.filter(
+        activity_category=category, is_active=ActivityMaster.Status.ACTIVE
+    ).order_by("sort_order", "pk")
+    return JsonResponse({"activities": [{"id": row.pk, "name": row.activity_name} for row in activities]})
+
+
+@require_http_methods(["GET", "POST"])
+def activity_record_list(request):
+    permissions = {op: _can(request, "ACTIVITY_RECORD", op) for op in ("view", "create", "edit", "delete")}
+    if not any(permissions.values()):
+        raise PermissionDenied("活動記録を利用する権限がありません。")
+    today = timezone.localdate()
+    raw_day = request.POST.get("target_date") if request.method == "POST" else request.GET.get("date")
+    try:
+        target_date = date.fromisoformat(raw_day) if raw_day else today
+    except (TypeError, ValueError):
+        target_date = today
+    selected_plan_id = request.POST.get("activity_plan") if request.method == "POST" else request.GET.get("plan_id")
+    if request.POST.get("activity_type") == "planned" or request.GET.get("plan_id"):
+        try:
+            selected_plan = ActivityPlan.objects.select_related("activity_master").get(pk=selected_plan_id)
+            target_date = selected_plan.target_date
+        except (ActivityPlan.DoesNotExist, TypeError, ValueError):
+            selected_plan = None
+    else:
+        selected_plan = None
+    eligible = [user for user in FacilityUser.objects.all().order_by("name_kana", "full_name", "pk")
+                if derive_facility_user_status(user, target_date) == "利用中"]
+    eligible_queryset = FacilityUser.objects.filter(pk__in=[user.pk for user in eligible])
+    form = None
+    form_error = None
+    confirmation = None
+    selected_record = None
+    modal = None
+    delete_warning = None
+    result_message = {
+        "created": "活動記録を登録しました。",
+        "updated": "活動記録を更新しました。",
+        "deleted": "活動記録を削除しました。",
+    }.get(request.GET.get("result"))
+
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "confirm_batch":
+            if not permissions["create"]:
+                raise PermissionDenied("活動記録を作成する権限がありません。")
+            try:
+                made = create_activity_records(request, token=request.POST.get("batch_token", ""))
+                return redirect(f"{request.path}?date={target_date.isoformat()}&result=created")
+            except ActivityRecordOperationError as exc:
+                form_error = str(exc)
+                modal = "create"
+        elif action in ("edit", "delete"):
+            if not permissions[action]:
+                raise PermissionDenied("活動記録の操作権限がありません。")
+            if not permissions["view"]:
+                raise PermissionDenied("活動記録を閲覧する権限がありません。")
+            try:
+                selected_record = ActivityRecord.objects.select_related(
+                    "facility_user", "activity_plan__activity_master", "activity_master", "recorder"
+                ).get(pk=request.POST.get("record_id"))
+                if action == "edit":
+                    edit_form = ActivityRecordEditForm(request.POST)
+                    if edit_form.is_valid():
+                        update_activity_record(request, record_id=selected_record.pk,
+                            token=request.POST.get("operation_token", ""),
+                            attendance=edit_form.cleaned_data["attendance"],
+                            supplement=edit_form.cleaned_data["supplement"])
+                        return redirect(f"{request.path}?date={target_date.isoformat()}&result=updated")
+                    form_error = "参加状態・活動内容補足を確認してください。"
+                    modal = "edit"
+                    form = edit_form
+                else:
+                    delete_form = ActivityRecordDeleteForm(request.POST)
+                    if delete_form.is_valid():
+                        delete_activity_record(request, record_id=selected_record.pk,
+                            token=request.POST.get("operation_token", ""),
+                            reason=delete_form.cleaned_data["reason"])
+                        return redirect(f"{request.path}?date={target_date.isoformat()}&result=deleted")
+                    form_error = "理由を入力し、1件の誤登録削除を確認してください。"
+                    modal = "delete"
+                    form = delete_form
+            except (ActivityRecord.DoesNotExist, ActivityRecordOperationError, ValueError) as exc:
+                form_error = str(exc) if isinstance(exc, ActivityRecordOperationError) else "操作を完了できません。記録を再読み込みしてください。"
+                modal = action
+        elif action == "prepare_batch":
+            if not permissions["create"]:
+                raise PermissionDenied("活動記録を作成する権限がありません。")
+            form = ActivityRecordCreateForm(request.POST, eligible_users=eligible_queryset)
+            if form.is_valid():
+                values = form.cleaned_data
+                planned = values["activity_type"] == "planned"
+                activity = values["activity_plan"] if planned else values["activity_master"]
+                token = issue_activity_batch_token(actor_id=request.user.pk,
+                    facility_user_ids=[user.pk for user in values["facility_users"]], planned=planned,
+                    activity_id=activity.pk, attendance=values["attendance"], supplement=values["supplement"])
+                confirmation = {
+                    "token": token, "users": list(values["facility_users"]),
+                    "activity": activity, "planned": planned, "attendance": values["attendance"],
+                    "supplement": values["supplement"], "count": len(values["facility_users"]),
+                }
+            else:
+                form_error = "入力内容と対象利用者を確認してください。"
+                modal = "create"
+        else:
+            raise PermissionDenied("操作内容を確認できません。")
+    elif request.GET.get("record_id"):
+        if not permissions["view"]:
+            raise PermissionDenied("活動記録を閲覧する権限がありません。")
+        try:
+            selected_record = ActivityRecord.objects.select_related(
+                "facility_user", "activity_plan__activity_master", "activity_master", "recorder"
+            ).get(pk=request.GET["record_id"])
+        except (ActivityRecord.DoesNotExist, ValueError):
+            raise PermissionDenied("活動記録を確認できません。")
+        modal = "edit" if request.GET.get("edit") == "1" else "delete" if request.GET.get("delete") == "1" else "detail"
+        if modal == "edit":
+            form = ActivityRecordEditForm(initial={"attendance": selected_record.attendance, "supplement": selected_record.supplement})
+        elif modal == "delete":
+            form = ActivityRecordDeleteForm()
+            try:
+                delete_warning = preview_activity_record_delete(selected_record)
+            except ActivityRecordOperationError as exc:
+                form_error = str(exc)
+
+    if form is None and permissions["create"] and not confirmation:
+        form = ActivityRecordCreateForm(eligible_users=eligible_queryset)
+    records = []
+    if permissions["view"]:
+        start = timezone.make_aware(datetime.combine(target_date, time.min), timezone.get_current_timezone())
+        end = timezone.make_aware(datetime.combine(target_date + timedelta(days=1), time.min), timezone.get_current_timezone())
+        records = list(ActivityRecord.objects.filter(
+            Q(activity_plan__target_date=target_date)
+            | Q(activity_plan__isnull=True, created_at__gte=start, created_at__lt=end)
+        ).select_related("facility_user", "activity_plan__activity_master", "activity_master", "recorder")
+            .order_by("facility_user__name_kana", "facility_user__full_name", "pk"))
+    if selected_record is None and modal in ("edit", "delete") and request.GET.get("record_id"):
+        try:
+            selected_record = ActivityRecord.objects.select_related(
+                "facility_user", "activity_plan__activity_master", "activity_master", "recorder"
+            ).get(pk=request.GET["record_id"])
+        except (ActivityRecord.DoesNotExist, ValueError):
+            selected_record = None
+    return render(request, "core/activity_record_list.html", {
+        "permissions": permissions, "target_date": target_date, "today": today,
+        "eligible_users": eligible, "records": records, "form": form,
+        "selected_record": selected_record, "modal": modal, "confirmation": confirmation,
+        "form_error": form_error, "result_message": result_message,
+        "delete_warning": delete_warning,
+        "create_token": None,
+        "edit_token": issue_activity_data_token(actor_id=request.user.pk, record=selected_record, operation="edit")
+            if selected_record and permissions["edit"] else None,
+        "delete_token": issue_activity_data_token(actor_id=request.user.pk, record=selected_record, operation="delete")
+            if selected_record and permissions["delete"] else None,
+        "can_add_observation": permissions["view"] and _can(request, "ACTIVITY_OBSERVATION", "create"),
+    })
+
+
+def _activity_observation_parent_summary(parent):
+    return {
+        "id": parent.pk,
+        "facility_user_name": parent.facility_user.full_name,
+        "target_date": parent.activity_plan.target_date if parent.activity_plan_id else timezone.localdate(parent.created_at),
+        "activity_name": parent.activity_plan.activity_master.activity_name if parent.activity_plan_id else parent.activity_master.activity_name,
+        "activity_type": "予定" if parent.activity_plan_id else "予定外",
+        "registered_at": parent.created_at,
+    }
+
+
+def _activity_observation_queryset():
+    return ActivityObservationRecord.objects.select_related(
+        "activity_record__facility_user", "activity_record__activity_plan__activity_master",
+        "activity_record__activity_master", "recorder",
+    )
+
+
+@require_http_methods(["GET", "POST"])
+def activity_observation_list(request):
+    permissions = {op: _can(request, "ACTIVITY_OBSERVATION", op)
+                   for op in ("view", "create", "edit", "delete", "publish")}
+    permissions["publish"] = permissions["view"] and permissions["publish"]
+    if not any(permissions.values()):
+        raise PermissionDenied("活動観察記録を利用する権限がありません。")
+    can_view_activity_records = _can(request, "ACTIVITY_RECORD", "view")
+    today = timezone.localdate()
+    raw_date = request.POST.get("target_date") if request.method == "POST" else request.GET.get("date")
+    try:
+        target_date = date.fromisoformat(raw_date) if raw_date else today
+    except (TypeError, ValueError):
+        raise PermissionDenied("対象日を確認できません。")
+
+    result_message = {"created": "活動観察記録を登録しました。", "updated": "活動観察記録を訂正しました。",
+                      "deleted": "活動観察記録を削除しました。", "published": "公開状態を変更しました。"}.get(
+                          request.GET.get("result"))
+    error = None
+    modal = ""
+    confirmation = None
+    selection_form = ActivityObservationSelectionForm(initial={"target_date": target_date}) if permissions["create"] else None
+    create_form = None
+    parent_candidates = []
+    limited_selection = None
+    selected_parent = None
+    selected_record = None
+    edit_form = delete_form = publication_form = None
+    operation_token = None
+
+    if request.method == "GET" and permissions["create"]:
+        direct_parent_id = request.GET.get("activity_record_id")
+        if direct_parent_id and can_view_activity_records:
+            try:
+                parent = ActivityRecord.objects.select_related(
+                    "facility_user", "activity_plan__activity_master", "activity_master",
+                ).get(pk=direct_parent_id)
+                selected_parent = _activity_observation_parent_summary(parent)
+                create_form = ActivityObservationCreateForm()
+            except (ActivityRecord.DoesNotExist, TypeError, ValueError):
+                error = "活動記録を確認できません。"
+        elif request.GET.get("facility_user") or request.GET.get("target_date"):
+            selection_form = ActivityObservationSelectionForm(request.GET)
+            if selection_form.is_valid():
+                user, chosen_date = selection_form.cleaned_data["facility_user"], selection_form.cleaned_data["target_date"]
+                limited_selection = {"facility_user_id": user.pk, "target_date": chosen_date}
+                parent_candidates = limited_parent_candidates(
+                    facility_user_id=user.pk, target_date=chosen_date,
+                )
+                if parent_candidates:
+                    create_form = ActivityObservationCreateForm()
+                else:
+                    error = "指定した利用者・対象日に活動記録がありません。"
+
+    if request.method == "POST":
+        action = request.POST.get("action", "")
+        if request.POST.getlist("record_ids"):
+            raise PermissionDenied("活動観察記録は1件ずつ操作してください。")
+        try:
+            if action == "prepare_create":
+                if not permissions["create"]:
+                    raise PermissionDenied("活動観察記録を作成する権限がありません。")
+                create_form = ActivityObservationCreateForm(request.POST)
+                parent_id = request.POST.get("activity_record_id", "")
+                if can_view_activity_records:
+                    parent = ActivityRecord.objects.select_related(
+                        "facility_user", "activity_plan__activity_master", "activity_master",
+                    ).get(pk=parent_id)
+                    selected_parent = _activity_observation_parent_summary(parent)
+                else:
+                    user_id = int(request.POST.get("limited_facility_user_id", ""))
+                    chosen_date = date.fromisoformat(request.POST.get("limited_target_date", ""))
+                    parent_candidates = limited_parent_candidates(facility_user_id=user_id, target_date=chosen_date)
+                    selected_parent = next((row for row in parent_candidates if str(row["id"]) == str(parent_id)), None)
+                    if selected_parent is None:
+                        raise ActivityObservationOperationError("選択対象の活動記録を確認できません。")
+                    limited_selection = {"facility_user_id": user_id, "target_date": chosen_date}
+                    parent = ActivityRecord.objects.get(pk=parent_id)
+                if create_form.is_valid():
+                    confirmation = {
+                        "token": issue_activity_observation_create_token(
+                            actor_id=request.user.pk, activity_record_id=parent.pk,
+                            record_category=create_form.cleaned_data["record_category"],
+                            content=create_form.cleaned_data["content"],
+                            limited_selection=((limited_selection["facility_user_id"], limited_selection["target_date"])
+                                               if limited_selection else None),
+                        ),
+                        "parent": selected_parent,
+                        "record_category": create_form.cleaned_data["record_category"],
+                        "content": create_form.cleaned_data["content"],
+                    }
+                    modal = "confirm_create"
+                else:
+                    error, modal = "記録区分と記録内容を確認してください。", "create"
+            elif action == "confirm_create":
+                if not permissions["create"]:
+                    raise PermissionDenied("活動観察記録を作成する権限がありません。")
+                create_observation(request, token=request.POST.get("operation_token", ""))
+                return redirect(f"{request.path}?result=created")
+            elif action in ("edit", "delete", "publish"):
+                record_id = request.POST.get("record_id")
+                if action == "edit" and not permissions["edit"]:
+                    raise PermissionDenied("活動観察記録を訂正する権限がありません。")
+                if action == "edit" and any(
+                    field in request.POST for field in ("activity_record_id", "recorder_id", "created_at")
+                ):
+                    raise PermissionDenied("変更できない属性を含む訂正要求です。画面を再読み込みしてください。")
+                if action == "delete" and not permissions["delete"]:
+                    raise PermissionDenied("活動観察記録を削除する権限がありません。")
+                if action == "publish" and not permissions["publish"]:
+                    raise PermissionDenied("閲覧権限と公開権限が必要です。")
+                selected_record = _activity_observation_queryset().get(pk=record_id)
+                operation_token = request.POST.get("operation_token", "")
+                if action == "edit":
+                    edit_form = ActivityObservationEditForm(request.POST)
+                    if edit_form.is_valid():
+                        update_observation(request, record_id=selected_record.pk, token=operation_token,
+                                           record_category=edit_form.cleaned_data["record_category"],
+                                           content=edit_form.cleaned_data["content"], reason=edit_form.cleaned_data["reason"])
+                        return redirect(f"{request.path}?date={target_date.isoformat()}&result=updated")
+                    error, modal = "訂正内容と理由を確認してください。", "edit"
+                elif action == "delete":
+                    delete_form = ActivityObservationDeleteForm(request.POST)
+                    if delete_form.is_valid():
+                        delete_observation(request, record_id=selected_record.pk, token=operation_token,
+                                           reason=delete_form.cleaned_data["reason"])
+                        return redirect(f"{request.path}?date={target_date.isoformat()}&result=deleted")
+                    error, modal = "理由を入力し、この1件の削除を確認してください。", "delete"
+                else:
+                    publication_form = ActivityObservationPublicationForm(request.POST)
+                    if publication_form.is_valid():
+                        change_observation_publication(request, record_id=selected_record.pk, token=operation_token,
+                                                       publish_status=publication_form.cleaned_data["publish_status"])
+                        return redirect(f"{request.path}?date={target_date.isoformat()}&result=published")
+                    error, modal = "公開状態を確認してください。", "publish"
+            else:
+                raise PermissionDenied("操作内容を確認できません。")
+        except (ActivityObservationOperationError, ActivityRecord.DoesNotExist,
+                ActivityObservationRecord.DoesNotExist, TypeError, ValueError) as exc:
+            error = str(exc) if isinstance(exc, ActivityObservationOperationError) else "対象記録を確認できません。"
+            modal = modal or action
+            if request.POST.get("record_id"):
+                try:
+                    selected_record = _activity_observation_queryset().get(pk=request.POST["record_id"])
+                    operation_token = request.POST.get("operation_token", "")
+                except (ActivityObservationRecord.DoesNotExist, TypeError, ValueError):
+                    selected_record = None
+
+    if request.method == "GET" and request.GET.get("record_id"):
+        record_id, modal = request.GET.get("record_id"), request.GET.get("operation", "detail")
+        allowed = {"detail": permissions["view"], "edit": permissions["edit"],
+                   "delete": permissions["delete"], "publish": permissions["publish"]}.get(modal, False)
+        if not allowed:
+            raise PermissionDenied("対象の活動観察記録を操作する権限がありません。")
+        try:
+            selected_record = _activity_observation_queryset().get(pk=record_id)
+        except (ActivityObservationRecord.DoesNotExist, TypeError, ValueError):
+            raise PermissionDenied("対象の活動観察記録を確認できません。")
+        if modal == "edit":
+            edit_form = ActivityObservationEditForm(initial={"record_category": selected_record.record_category,
+                                                             "content": selected_record.content})
+            operation_token = issue_activity_observation_token(actor_id=request.user.pk, record=selected_record, operation="edit")
+        elif modal == "delete":
+            delete_form = ActivityObservationDeleteForm()
+            operation_token = issue_activity_observation_token(actor_id=request.user.pk, record=selected_record, operation="delete")
+        elif modal == "publish":
+            next_status = (ActivityObservationRecord.PublishStatus.PRIVATE
+                           if selected_record.publish_status == ActivityObservationRecord.PublishStatus.PUBLISHED
+                           else ActivityObservationRecord.PublishStatus.PUBLISHED)
+            publication_form = ActivityObservationPublicationForm(initial={"publish_status": next_status})
+            operation_token = issue_activity_observation_token(actor_id=request.user.pk, record=selected_record, operation="publish")
+
+    observation_rows = []
+    if permissions["view"]:
+        start = timezone.make_aware(datetime.combine(target_date, time.min), timezone.get_current_timezone())
+        end = timezone.make_aware(datetime.combine(target_date + timedelta(days=1), time.min), timezone.get_current_timezone())
+        records = _activity_observation_queryset().filter(
+            Q(activity_record__activity_plan__target_date=target_date)
+            | Q(activity_record__activity_plan__isnull=True,
+                activity_record__created_at__gte=start, activity_record__created_at__lt=end)
+        ).order_by("activity_record__created_at", "pk")
+        for record in records:
+            observation_rows.append({
+                "record": record,
+                "edit_token": issue_activity_observation_token(actor_id=request.user.pk, record=record, operation="edit") if permissions["edit"] else None,
+                "delete_token": issue_activity_observation_token(actor_id=request.user.pk, record=record, operation="delete") if permissions["delete"] else None,
+                "publish_token": issue_activity_observation_token(actor_id=request.user.pk, record=record, operation="publish") if permissions["publish"] else None,
+            })
+
+    return render(request, "core/activity_observation_list.html", {
+        "permissions": permissions, "can_view_activity_records": can_view_activity_records,
+        "target_date": target_date, "today": today, "result_message": result_message,
+        "error": error, "selection_form": selection_form, "create_form": create_form,
+        "parent_candidates": parent_candidates, "limited_selection": limited_selection,
+        "selected_parent": selected_parent, "confirmation": confirmation,
+        "observation_rows": observation_rows, "selected_record": selected_record, "modal": modal,
+        "edit_form": edit_form, "delete_form": delete_form, "publication_form": publication_form,
+        "operation_token": operation_token,
     })

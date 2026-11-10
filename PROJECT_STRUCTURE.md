@@ -70,7 +70,10 @@ C:\Project A\
 │           │   ├── 0006_health_records.py
 │           │   ├── 0007_mealmenusource_mealmenu.py
 │           │   ├── 0008_mealrecord.py
-│           │   └── 0009_otherrecord.py
+│           │   ├── 0009_otherrecord.py
+│           │   ├── 0010_activitymaster.py
+│           │   ├── 0011_activityplan.py
+│           │   └── 0012_activityrecord.py
 │           ├── management/
 │           │   ├── __init__.py
 │           │   └── commands/
@@ -80,6 +83,9 @@ C:\Project A\
 │           │       └── recover_initial_admin_credentials.py
 │           ├── services/
 │           │   ├── __init__.py
+│           │   ├── activity_master.py
+│           │   ├── activity_plans.py
+│           │   ├── activity_records.py
 │           │   ├── credential_issuance.py
 │           │   ├── login_attempts.py
 │           │   ├── session_authentication.py
@@ -103,6 +109,7 @@ C:\Project A\
 │                   ├── staff_account_list.html
 │                   ├── facility_operation_settings.html
 │                   ├── staff_login.html
+│                   ├── activity_record_list.html
 │                   ├── staff_role_detail.html
 │                   ├── staff_role_list.html
 │                   ├── water_cup_setting.html
@@ -114,7 +121,11 @@ C:\Project A\
 │                   ├── meal_menu_edit.html
 │                   ├── meal_record_list.html
 │                   ├── meal_record_create_form.html
-│                   └── insight_record_list.html
+│                   ├── insight_record_list.html
+│                   ├── activity_master_list.html
+│                   ├── activity_master_edit.html
+│                   ├── activity_master_order.html
+│                   └── activity_plan_calendar.html
 │
 ├── 99_chat-archive/                  # 過去チャット・検討記録（複数のMarkdown）
 │   ├── 23〜51_*                      # 要件・データモデル・権限・認証等の作業記録
@@ -145,4 +156,4 @@ C:\Project A\
 
 ## 現行実装の範囲
 
-現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・5・7・8・16・17・19・20・23・29・30・31・32・37・38の物理モデル、初回セットアップ、職員向け共通権限判定・認証・セッション、認証情報の発行・失効、A-4職員管理、施設営業・水分換算・健康基準値設定、施設利用者一覧・登録・詳細、No.37初回曜日設定、No.4利用開始日登録、A-1本日の利用者一覧・水分記録・健康測定、食事メニュー・食事記録・気づき記録、および第16作業単位16-1の活動マスタ（`core/models.py`、`core/services/activity_master.py`、`core/templates/core/activity_master_*.html`）が`05_app/backend/`にあります。第14作業単位、第15作業単位全体はユーザー正式完了承認済みです。16-1は新規13件を含む全280件のPostgreSQL隔離テストに成功し、設計レビュー・正式完了承認待ちです。15-3ではNo.23を追加し、既存240件を含む267件のPostgreSQL隔離テストに成功しました。15-3および第15作業単位全体は2026-11-08にユーザー正式完了承認済みです。No.26状態別削除影響確認は後続工程です。No.37既存版の変更・訂正、No.31管理、No.39／40祝日取込、No.32の他設定、No.4の休止・再開・終了、その他の業務画面・業務機能は後続工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。
+現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・5・6・7・8・16・17・19・20・21・23・29・30・31・32・37・38の物理モデル、初回セットアップ、職員向け共通権限判定・認証・セッション、認証情報の発行・失効、A-4職員管理、施設営業・水分換算・健康基準値設定、施設利用者一覧・登録・詳細、No.37初回曜日設定、No.4利用開始日登録、A-1本日の利用者一覧・水分記録・健康測定、食事メニュー・食事記録・気づき記録、第16作業単位16-1の活動マスタ、16-2の活動予定・A-3カレンダー、16-3の活動記録・A-1専用画面（`core/models.py`、`core/services/activity_master.py`、`core/services/activity_plans.py`、`core/services/activity_records.py`、`core/templates/core/activity_master_*.html`、`core/templates/core/activity_plan_calendar.html`、`core/templates/core/activity_record_list.html`）が`05_app/backend/`にあります。第14作業単位、第15作業単位全体、第16作業単位16-1・16-2はユーザー正式完了承認済みです。16-1は新規13件を含む全280件、16-2は新規11件を含む全291件のPostgreSQL隔離テストに成功しました。16-3はNo.21活動記録を実装し、新規6件を含む全297件のPostgreSQL隔離テストに成功、設計レビュー・ユーザー正式完了承認待ちです。15-3ではNo.23を追加し既存240件を含む267件のテストに成功し、15-3および第15作業単位全体は2026-11-08に正式完了承認済みです。No.26状態別削除影響確認は第22作業単位に引き継ぎます。No.37既存版の変更・訂正、No.31管理、No.39／40祝日取込、No.32の他設定、No.4の休止・再開・終了、その他の業務画面・業務機能は後続工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。

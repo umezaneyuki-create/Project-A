@@ -23,6 +23,9 @@ from django.utils import timezone as django_timezone
 
 from .models import (
     ActivityMaster,
+    ActivityPlan,
+    ActivityRecord,
+    ActivityObservationRecord,
     BUSINESS_FUNCTION_CODES,
     FacilityUser,
     FunctionPermission,
@@ -697,6 +700,9 @@ class DatabaseConstraintTests(TestCase):
             MealRecord.objects.count(),
             OtherRecord.objects.count(),
             ActivityMaster.objects.count(),
+            ActivityPlan.objects.count(),
+            ActivityRecord.objects.count(),
+            ActivityObservationRecord.objects.count(),
         )
         cls.role = PermissionRole.objects.create(
             role_name="テスト職員",
@@ -741,6 +747,9 @@ class DatabaseConstraintTests(TestCase):
             "core_mealrecord",
             "core_otherrecord",
             "core_activitymaster",
+            "core_activityplan",
+            "core_activityrecord",
+            "core_activityobservationrecord",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -752,7 +761,7 @@ class DatabaseConstraintTests(TestCase):
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
-        self.assertEqual(self.initial_model_row_counts, (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        self.assertEqual(self.initial_model_row_counts, (0,) * 21)
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")
@@ -6095,3 +6104,877 @@ class ActivityMasterTests(TestCase):
         with self.assertRaises(ActivityMasterOperationError):
             create_activity(self.request, token=token, activity_name="二重送信", activity_category="音楽")
         self.assertEqual(ActivityMaster.objects.filter(activity_name="二重送信").count(), 1)
+
+
+class ActivityPlanTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.role = PermissionRole.objects.create(
+            role_name="活動予定テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.staff = SystemUser.objects.create_user(
+            login_identifier="PA-ACTPLAN00001", password="Activity-Plan-Test-Password-1",
+            permission_role=cls.role, full_name="活動予定職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        cls.other_staff = SystemUser.objects.create_user(
+            login_identifier="PA-ACTPLAN00002", password="Activity-Plan-Test-Password-2",
+            permission_role=cls.role, full_name="別の活動予定職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        cls.permission = FunctionPermission.objects.create(
+            permission_role=cls.role, business_function="ACTIVITY_PLAN",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.ALLOW,
+            edit_permission=FunctionPermission.PermissionValue.ALLOW,
+            delete_permission=FunctionPermission.PermissionValue.ALLOW,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+
+    def setUp(self):
+        from types import SimpleNamespace
+        self.request = SimpleNamespace(user=self.staff)
+        self.client.force_login(self.staff)
+        self.master_a = ActivityMaster.objects.create(activity_name="体操A", activity_category="体操", sort_order=2)
+        self.master_b = ActivityMaster.objects.create(activity_name="体操B", activity_category="体操", sort_order=1)
+
+    def _create(self, **overrides):
+        from core.services.activity_plans import create_activity_plan, issue_create_token
+        values = {
+            "activity_master_id": self.master_a.pk, "target_date": date(2026, 11, 9),
+            "start_time": None, "end_time": None, "plan_description": "", "place": "施設内",
+            "assigned_staff_id": None, "notes": "",
+        }
+        values.update(overrides)
+        return create_activity_plan(self.request, token=issue_create_token(actor_id=self.staff.pk), **values)
+
+    def test_no6_has_exactly_eleven_attributes_and_correct_foreign_keys(self):
+        fields = {field.name for field in ActivityPlan._meta.fields}
+        self.assertEqual(fields, {
+            "id", "activity_master", "target_date", "start_time", "end_time", "plan_description",
+            "place", "assigned_staff", "notes", "created_at", "updated_at",
+        })
+        self.assertEqual(ActivityPlan._meta.pk.verbose_name, "活動予定ID")
+        self.assertEqual(ActivityPlan._meta.get_field("activity_master").remote_field.on_delete, __import__("django.db.models", fromlist=["PROTECT"]).PROTECT)
+        self.assertEqual(ActivityPlan._meta.get_field("assigned_staff").remote_field.model, SystemUser)
+        self.assertTrue(ActivityPlan._meta.get_field("assigned_staff").null)
+
+    def test_create_allows_undecided_time_and_writes_no6_history(self):
+        row = self._create(plan_description="当日内容", notes="備考")
+        self.assertIsNone(row.start_time)
+        self.assertIsNone(row.end_time)
+        history = OperationHistory.objects.get(target_entity="No.6", target_record_id=str(row.pk))
+        self.assertEqual(history.operation_type, OperationHistory.OperationType.CREATE)
+        self.assertEqual(history.actor_id, self.staff.pk)
+        self.assertEqual(history.change_details["after"]["activity_master_id"], self.master_a.pk)
+
+    def test_time_pair_and_order_are_checked_by_service_and_database(self):
+        from core.services.activity_plans import ActivityPlanOperationError
+        with self.assertRaises(ActivityPlanOperationError):
+            self._create(start_time="09:00", end_time=None)
+        with self.assertRaises(ActivityPlanOperationError):
+            self._create(start_time="10:00", end_time="10:00")
+        with self.assertRaises(ActivityPlanOperationError):
+            self._create(start_time="11:00", end_time="10:00")
+        self.assertEqual(ActivityPlan.objects.count(), 0)
+
+    def test_same_staff_overlap_is_rejected_but_other_staff_and_unassigned_are_allowed(self):
+        self._create(start_time="09:00", end_time="10:00", assigned_staff_id=self.staff.pk)
+        from core.services.activity_plans import ActivityPlanOperationError
+        with self.assertRaises(ActivityPlanOperationError):
+            self._create(start_time="09:30", end_time="10:30", assigned_staff_id=self.staff.pk)
+        other = self._create(start_time="09:30", end_time="10:30", assigned_staff_id=self.other_staff.pk)
+        unassigned = self._create(start_time="09:30", end_time="10:30")
+        self.assertEqual(ActivityPlan.objects.count(), 3)
+        self.assertEqual(other.assigned_staff_id, self.other_staff.pk)
+        self.assertIsNone(unassigned.assigned_staff_id)
+
+    def test_adjacent_time_slots_are_allowed_and_other_date_does_not_overlap(self):
+        self._create(start_time="09:00", end_time="10:00", assigned_staff_id=self.staff.pk)
+        self._create(start_time="10:00", end_time="11:00", assigned_staff_id=self.staff.pk)
+        self._create(start_time="09:30", end_time="10:30", assigned_staff_id=self.staff.pk,
+                     target_date=date(2026, 11, 10))
+        self.assertEqual(ActivityPlan.objects.count(), 3)
+
+    def test_disabled_existing_master_is_preserved_but_cannot_be_selected_for_new_plan(self):
+        from core.services.activity_plans import ActivityPlanOperationError, issue_record_token, update_activity_plan
+        row = self._create()
+        ActivityMaster.objects.filter(pk=self.master_a.pk).update(is_active="無効")
+        updated = update_activity_plan(
+            self.request, record_id=row.pk,
+            token=issue_record_token(actor_id=self.staff.pk, record=row, operation="edit"),
+            activity_master_id=self.master_a.pk, target_date=row.target_date,
+            plan_description="説明を変更", place="施設内", notes="", assigned_staff_id=None,
+        )
+        self.assertEqual(updated.activity_master_id, self.master_a.pk)
+        with self.assertRaises(ActivityPlanOperationError):
+            self._create(activity_master_id=self.master_a.pk)
+        self.assertEqual(ActivityPlan.objects.count(), 1)
+
+    def test_update_stale_token_double_submission_and_delete_history(self):
+        from core.services.activity_plans import (
+            ActivityPlanOperationError, delete_activity_plan, issue_record_token, update_activity_plan,
+        )
+        row = self._create(start_time="09:00", end_time="10:00")
+        stale = issue_record_token(actor_id=self.staff.pk, record=row, operation="edit")
+        current = issue_record_token(actor_id=self.staff.pk, record=row, operation="edit")
+        update_activity_plan(self.request, record_id=row.pk, token=current, activity_master_id=self.master_a.pk,
+                             target_date=row.target_date, start_time="10:00", end_time="11:00",
+                             plan_description="変更", place="施設内", assigned_staff_id=None, notes="備考")
+        with self.assertRaises(ActivityPlanOperationError):
+            update_activity_plan(self.request, record_id=row.pk, token=stale,
+                                 activity_master_id=self.master_a.pk, target_date=row.target_date,
+                                 start_time="10:00", end_time="11:00", place="施設内")
+        row.refresh_from_db()
+        delete_token = issue_record_token(actor_id=self.staff.pk, record=row, operation="delete")
+        delete_activity_plan(self.request, record_id=row.pk, token=delete_token)
+        self.assertFalse(ActivityPlan.objects.filter(pk=row.pk).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.6", target_record_id=str(row.pk)).count(), 3)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.6", target_record_id=str(row.pk)).latest("pk").operation_type,
+                         OperationHistory.OperationType.DELETE)
+
+
+class ActivityRecordTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.role = PermissionRole.objects.create(
+            role_name="活動記録テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.staff = SystemUser.objects.create_user(
+            login_identifier="PA-ACTREC000001", password="Activity-Record-Test-Password-1",
+            permission_role=cls.role, full_name="活動記録職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        cls.permission = FunctionPermission.objects.create(
+            permission_role=cls.role, business_function="ACTIVITY_RECORD",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW", delete_permission="ALLOW",
+            confirm_permission="NOT_APPLICABLE", publish_permission="NOT_APPLICABLE", manage_permission="NOT_APPLICABLE",
+        )
+
+    def setUp(self):
+        self.client.force_login(self.staff)
+        self.request = SimpleNamespace(user=self.staff)
+        self.today = django_timezone.localdate()
+        self.master = ActivityMaster.objects.create(activity_name="体操活動記録", activity_category="体操")
+        self.other_master = ActivityMaster.objects.create(activity_name="その他活動記録", activity_category="その他")
+        self.user_a = FacilityUser.objects.create(
+            full_name="活動対象A", name_kana="かつどうたいしょうえー", care_level="要介護1", start_date=date(2020, 1, 1),
+        )
+        self.user_b = FacilityUser.objects.create(
+            full_name="活動対象B", name_kana="かつどうたいしょうびー", care_level="要介護1", start_date=date(2020, 1, 1),
+        )
+        self.plan = ActivityPlan.objects.create(activity_master=self.master, target_date=self.today, place="施設内")
+
+    def _create(self, *, user_ids=None, planned=True, activity_id=None, attendance="参加", supplement=""):
+        from core.services.activity_records import create_activity_records, issue_batch_token
+        return create_activity_records(self.request, token=issue_batch_token(
+            actor_id=self.staff.pk, facility_user_ids=user_ids or [self.user_a.pk], planned=planned,
+            activity_id=activity_id or self.plan.pk if planned else activity_id or self.master.pk,
+            attendance=attendance, supplement=supplement,
+        ))
+
+    def test_no21_has_exactly_nine_attributes_and_xor_database_constraint(self):
+        self.assertEqual({field.name for field in ActivityRecord._meta.fields}, {
+            "id", "facility_user", "activity_plan", "activity_master", "recorder", "attendance",
+            "supplement", "created_at", "updated_at",
+        })
+        self.assertEqual(ActivityRecord._meta.get_field("facility_user").remote_field.model, FacilityUser)
+        self.assertEqual(ActivityRecord._meta.get_field("activity_plan").remote_field.model, ActivityPlan)
+        self.assertEqual(ActivityRecord._meta.get_field("activity_master").remote_field.model, ActivityMaster)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            ActivityRecord.objects.create(facility_user=self.user_a, recorder=self.staff, attendance="参加")
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            ActivityRecord.objects.create(facility_user=self.user_a, activity_plan=self.plan,
+                activity_master=self.master, recorder=self.staff, attendance="参加")
+
+    def test_batch_planned_records_are_individual_and_protect_no6(self):
+        from core.services.activity_plans import ActivityPlanOperationError, delete_activity_plan, issue_record_token, update_activity_plan
+        from core.services.activity_records import ActivityRecordOperationError
+        rows = self._create(user_ids=[self.user_a.pk, self.user_b.pk], supplement="音楽に合わせた体操")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row.facility_user_id for row in rows}, {self.user_a.pk, self.user_b.pk})
+        self.assertTrue(all(row.activity_plan_id == self.plan.pk and row.activity_master_id is None for row in rows))
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.21", operation_type="登録").count(), 2)
+        token = issue_record_token(actor_id=self.staff.pk, record=self.plan, operation="edit")
+        with self.assertRaises(ActivityPlanOperationError):
+            update_activity_plan(self.request, record_id=self.plan.pk, token=token,
+                activity_master_id=self.master.pk, target_date=self.today, place="別室")
+        with self.assertRaises(ActivityPlanOperationError):
+            delete_activity_plan(self.request, record_id=self.plan.pk,
+                token=issue_record_token(actor_id=self.staff.pk, record=self.plan, operation="delete"))
+        with self.assertRaises(ActivityRecordOperationError):
+            self._create()
+
+    def test_unplanned_today_only_no5_reference_allows_multiple_and_blocks_same_nonce_replay(self):
+        from core.services.activity_records import (
+            ActivityRecordOperationError, create_activity_records, issue_batch_token,
+        )
+
+        first = self._create(
+            planned=False, activity_id=self.other_master.pk, attendance="参加", supplement="園芸"
+        )[0]
+        second = self._create(
+            planned=False, activity_id=self.other_master.pk, attendance="不参加", supplement="折り紙"
+        )[0]
+        same_content_new_operation = self._create(
+            planned=False, activity_id=self.other_master.pk, attendance="不参加", supplement="折り紙"
+        )[0]
+        self.assertEqual(
+            [first.activity_plan_id, second.activity_plan_id, same_content_new_operation.activity_plan_id],
+            [None, None, None],
+        )
+        self.assertEqual(
+            {first.activity_master_id, second.activity_master_id, same_content_new_operation.activity_master_id},
+            {self.other_master.pk},
+        )
+        self.assertEqual(
+            [first.supplement, second.supplement, same_content_new_operation.supplement],
+            ["園芸", "折り紙", "折り紙"],
+        )
+
+        batch_token = issue_batch_token(
+            actor_id=self.staff.pk, facility_user_ids=[self.user_a.pk, self.user_b.pk],
+            planned=False, activity_id=self.other_master.pk, attendance="参加", supplement="園芸",
+        )
+        batch_rows = create_activity_records(self.request, token=batch_token)
+        self.assertEqual({row.facility_user_id for row in batch_rows}, {self.user_a.pk, self.user_b.pk})
+        self.assertEqual(ActivityRecord.objects.count(), 5)
+
+        histories = list(OperationHistory.objects.filter(
+            target_entity="No.21", operation_type=OperationHistory.OperationType.CREATE,
+        ).order_by("pk"))
+        self.assertEqual(len(histories), 5)
+        self.assertEqual(
+            {history.change_details["request_nonce"] for history in histories[-2:]},
+            {histories[-1].change_details["request_nonce"]},
+        )
+        self.assertEqual(
+            {history.target_record_id for history in histories[-2:]},
+            {str(row.pk) for row in batch_rows},
+        )
+
+        with self.assertRaises(ActivityRecordOperationError):
+            create_activity_records(self.request, token=batch_token)
+        self.assertEqual(ActivityRecord.objects.count(), 5)
+        self.assertEqual(OperationHistory.objects.filter(
+            target_entity="No.21", operation_type=OperationHistory.OperationType.CREATE,
+        ).count(), 5)
+
+    def test_edit_only_changes_attendance_and_supplement_and_delete_requires_reason(self):
+        from core.services.activity_records import (
+            ActivityRecordOperationError, delete_activity_record, issue_record_token, update_activity_record,
+        )
+        record = self._create()[0]
+        changed = update_activity_record(self.request, record_id=record.pk,
+            token=issue_record_token(actor_id=self.staff.pk, record=record, operation="edit"),
+            attendance="不参加", supplement="休憩")
+        self.assertEqual(changed.attendance, "不参加")
+        record.refresh_from_db()
+        with self.assertRaises(ActivityRecordOperationError):
+            delete_activity_record(self.request, record_id=record.pk,
+                token=issue_record_token(actor_id=self.staff.pk, record=record, operation="delete"), reason="  ")
+        delete_activity_record(self.request, record_id=record.pk,
+            token=issue_record_token(actor_id=self.staff.pk, record=record, operation="delete"), reason="誤登録")
+        history = OperationHistory.objects.get(target_entity="No.21", target_record_id=str(record.pk), operation_type="削除")
+        self.assertEqual(history.change_details["reason"], "誤登録")
+        self.assertFalse(ActivityRecord.objects.filter(pk=record.pk).exists())
+
+    def test_audit_failure_rolls_back_record_creation_and_independent_create_permission(self):
+        from core.services.activity_records import create_activity_records
+        from core.services.activity_records import issue_batch_token
+        with patch("core.services.activity_records.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                self._create()
+        self.assertEqual(ActivityRecord.objects.count(), 0)
+        FunctionPermission.objects.filter(pk=self.permission.pk).update(view_permission="DENY")
+        response = self.client.get("/staff/activity-records/")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "活動記録職員")
+        self.assertContains(response, "対象を確認する")
+        token = issue_batch_token(actor_id=self.staff.pk, facility_user_ids=[self.user_a.pk], planned=True,
+            activity_id=self.plan.pk, attendance="参加", supplement="")
+        records = create_activity_records(self.request, token=token)
+        self.assertEqual(len(records), 1)
+
+    def test_http_flow_requires_confirmation_and_filters_record_text_without_view_right(self):
+        initial = self.client.get("/staff/activity-records/")
+        self.assertEqual(initial.status_code, 200)
+        self.assertContains(initial, "対象者全員を選択")
+        response = self.client.post("/staff/activity-records/", {
+            "action": "prepare_batch", "activity_type": "planned", "activity_plan": str(self.plan.pk),
+            "facility_users": [str(self.user_a.pk)], "attendance": "参加", "supplement": "体操",
+            "target_date": self.today.isoformat(),
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "登録前の確認")
+        self.assertEqual(ActivityRecord.objects.count(), 0)
+        FunctionPermission.objects.filter(pk=self.permission.pk).update(view_permission="DENY")
+        hidden = self.client.get("/staff/activity-records/")
+        self.assertNotContains(hidden, "活動記録の活動予定")
+        self.assertNotContains(hidden, "この日の活動記録はありません")
+
+class ActivityPlanRegressionTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        ActivityPlanTests.setUpTestData.__func__(cls)
+
+    def setUp(self):
+        ActivityPlanTests.setUp(self)
+
+    def _create(self, **overrides):
+        return ActivityPlanTests._create(self, **overrides)
+
+    def test_audit_failure_rolls_back_create_edit_and_delete(self):
+        from core.services.activity_plans import delete_activity_plan, issue_record_token, update_activity_plan
+        with patch("core.services.activity_plans.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                self._create()
+        self.assertEqual(ActivityPlan.objects.count(), 0)
+        row = self._create()
+        token = issue_record_token(actor_id=self.staff.pk, record=row, operation="edit")
+        with patch("core.services.activity_plans.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                update_activity_plan(self.request, record_id=row.pk, token=token,
+                                     activity_master_id=self.master_a.pk, target_date=date(2026, 11, 10),
+                                     place="施設内")
+        row.refresh_from_db()
+        self.assertEqual(row.target_date, date(2026, 11, 9))
+        token = issue_record_token(actor_id=self.staff.pk, record=row, operation="delete")
+        with patch("core.services.activity_plans.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                delete_activity_plan(self.request, record_id=row.pk, token=token)
+        self.assertTrue(ActivityPlan.objects.filter(pk=row.pk).exists())
+
+
+class ActivityObservationTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.role = PermissionRole.objects.create(
+            role_name="活動観察記録テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.staff = SystemUser.objects.create_user(
+            login_identifier="PA-ACTOBS000001", password="Activity-Observation-Test-Password-1",
+            permission_role=cls.role, full_name="観察職員A", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED, credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        cls.staff_b = SystemUser.objects.create_user(
+            login_identifier="PA-ACTOBS000002", password="Activity-Observation-Test-Password-2",
+            permission_role=cls.role, full_name="観察職員B", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED, credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        cls.observation_permission = FunctionPermission.objects.create(
+            permission_role=cls.role, business_function="ACTIVITY_OBSERVATION",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+            delete_permission="ALLOW", confirm_permission="NOT_APPLICABLE", publish_permission="ALLOW",
+            manage_permission="NOT_APPLICABLE",
+        )
+        cls.activity_permission = FunctionPermission.objects.create(
+            permission_role=cls.role, business_function="ACTIVITY_RECORD",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+            delete_permission="ALLOW", confirm_permission="NOT_APPLICABLE",
+            publish_permission="NOT_APPLICABLE", manage_permission="NOT_APPLICABLE",
+        )
+
+    def setUp(self):
+        self.client.force_login(self.staff)
+        self.request = SimpleNamespace(user=self.staff)
+        self.today = django_timezone.localdate()
+        self.master = ActivityMaster.objects.create(activity_name="観察対象体操", activity_category="体操")
+        self.other_master = ActivityMaster.objects.create(activity_name="観察対象その他", activity_category="その他")
+        self.user = FacilityUser.objects.create(
+            full_name="観察対象利用者", name_kana="かんさつたいしょう", care_level="要介護1",
+            start_date=date(2020, 1, 1),
+        )
+        self.plan = ActivityPlan.objects.create(activity_master=self.master, target_date=self.today, place="施設内")
+        self.planned_parent = ActivityRecord.objects.create(
+            facility_user=self.user, activity_plan=self.plan, recorder=self.staff, attendance="参加",
+        )
+        self.setting = SystemSetting.objects.create(
+            setting_code="ACTIVITY_OBSERVATION_PUBLISH_STATUS", setting_name="活動観察記録公開初期値",
+            setting_category="公開初期値", setting_value="非公開", value_type="区分", is_active=True,
+        )
+
+    def _token(self, parent=None, *, user=None, category="様子・反応", content="笑顔で参加"):
+        from core.services.activity_observations import issue_create_token
+        return issue_create_token(
+            actor_id=(user or self.staff).pk, activity_record_id=(parent or self.planned_parent).pk,
+            record_category=category, content=content,
+        )
+
+    def _create(self, parent=None, *, user=None, limited_selection=None, content="笑顔で参加"):
+        from core.services.activity_observations import create_observation, issue_create_token
+        actor = user or self.staff
+        return create_observation(SimpleNamespace(user=actor), token=issue_create_token(
+            actor_id=actor.pk, activity_record_id=(parent or self.planned_parent).pk,
+            record_category="様子・反応", content=content, limited_selection=limited_selection,
+        ))
+
+    def _record_token(self, record, operation):
+        from core.services.activity_observations import issue_record_token
+        return issue_record_token(actor_id=self.staff.pk, record=record, operation=operation)
+
+    def test_t01_planned_no6_to_no21_to_no22_parent_chain(self):
+        observation = self._create()
+        self.assertEqual(observation.activity_record.activity_plan_id, self.plan.pk)
+        self.assertIsNone(observation.activity_record.activity_master_id)
+
+    def test_t02_unplanned_no5_to_no21_to_no22_parent_chain(self):
+        parent = ActivityRecord.objects.create(
+            facility_user=self.user, activity_master=self.other_master, recorder=self.staff,
+            attendance="参加", supplement="園芸",
+        )
+        observation = self._create(parent)
+        self.assertEqual(observation.activity_record.activity_master_id, self.other_master.pk)
+        self.assertIsNone(observation.activity_record.activity_plan_id)
+
+    def test_t03_multiple_staff_create_individual_observations(self):
+        first = self._create(content="午前の様子")
+        second = self._create(user=self.staff_b, content="午後の様子")
+        self.assertEqual(first.activity_record_id, second.activity_record_id)
+        self.assertEqual({first.recorder_id, second.recorder_id}, {self.staff.pk, self.staff_b.pk})
+        self.assertEqual(ActivityObservationRecord.objects.count(), 2)
+
+    def test_t04_same_day_same_master_distinct_no21_selection_stays_with_selected_parent(self):
+        from core.services.activity_observations import limited_parent_candidates
+        first = ActivityRecord.objects.create(facility_user=self.user, activity_master=self.other_master,
+            recorder=self.staff, attendance="参加", supplement="園芸")
+        second = ActivityRecord.objects.create(facility_user=self.user, activity_master=self.other_master,
+            recorder=self.staff, attendance="参加", supplement="折り紙")
+        candidates = limited_parent_candidates(facility_user_id=self.user.pk, target_date=self.today)
+        self.assertTrue({first.pk, second.pk}.issubset({row["id"] for row in candidates}))
+        observation = self._create(second, limited_selection=(self.user.pk, self.today))
+        self.assertEqual(observation.activity_record_id, second.pk)
+
+    def test_t05_invalid_required_values_and_parent_id_do_not_partially_save(self):
+        from core.services.activity_observations import (
+            ActivityObservationOperationError, create_observation, issue_create_token,
+        )
+        before = OperationHistory.objects.filter(target_entity="No.22").count()
+        with self.assertRaises(ActivityObservationOperationError):
+            create_observation(self.request, token=issue_create_token(actor_id=self.staff.pk,
+                activity_record_id=self.planned_parent.pk, record_category="invalid", content="内容"))
+        with self.assertRaises(ActivityObservationOperationError):
+            create_observation(self.request, token=issue_create_token(actor_id=self.staff.pk,
+                activity_record_id=99999999, record_category="様子・反応", content="内容"))
+        with self.assertRaises(ActivityObservationOperationError):
+            create_observation(self.request, token=issue_create_token(actor_id=self.staff.pk,
+                activity_record_id=self.planned_parent.pk, record_category="様子・反応", content="   "))
+        self.assertEqual(ActivityObservationRecord.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.22").count(), before)
+
+    def test_t06_current_no32_initial_value_applies_without_publish_permission(self):
+        FunctionPermission.objects.filter(pk=self.observation_permission.pk).update(publish_permission="DENY")
+        row = self._create()
+        self.assertEqual(row.publish_status, "非公開")
+
+    def test_t07_missing_inactive_or_invalid_no32_value_fails_closed(self):
+        from core.services.activity_observations import ActivityObservationOperationError
+        self.setting.delete()
+        with self.assertRaises(ActivityObservationOperationError):
+            self._create()
+        self.assertEqual(SystemSetting.objects.filter(setting_code="ACTIVITY_OBSERVATION_PUBLISH_STATUS").count(), 0)
+        self.setting = SystemSetting.objects.create(
+            setting_code="ACTIVITY_OBSERVATION_PUBLISH_STATUS", setting_name="活動観察記録公開初期値",
+            setting_category="公開初期値", setting_value="不正値", value_type="区分", is_active=True,
+        )
+        with self.assertRaises(ActivityObservationOperationError):
+            self._create()
+        self.setting.setting_category = "日中記録の公開初期値"
+        self.setting.setting_value = "公開"
+        self.setting.is_active = True
+        self.setting.save()
+        with self.assertRaises(ActivityObservationOperationError):
+            self._create()
+        self.setting.setting_value = "公開"
+        self.setting.setting_category = "公開初期値"
+        self.setting.is_active = False
+        self.setting.save()
+        with self.assertRaises(ActivityObservationOperationError):
+            self._create()
+        self.assertEqual(ActivityObservationRecord.objects.count(), 0)
+
+    def test_t08_no21_view_denied_but_no22_create_allows_limited_selection(self):
+        from core.services.activity_observations import create_observation, issue_create_token
+        FunctionPermission.objects.filter(pk=self.activity_permission.pk).update(view_permission="DENY")
+        token = issue_create_token(actor_id=self.staff.pk, activity_record_id=self.planned_parent.pk,
+            record_category="様子・反応", content="確認した反応", limited_selection=(self.user.pk, self.today))
+        row = create_observation(self.request, token=token)
+        self.assertEqual(row.activity_record_id, self.planned_parent.pk)
+
+    def test_t09_limited_candidate_response_contains_only_six_approved_fields(self):
+        from core.services.activity_observations import limited_parent_candidates
+        FunctionPermission.objects.filter(pk=self.activity_permission.pk).update(view_permission="DENY")
+        response = self.client.get("/staff/activity-observations/", {
+            "facility_user": self.user.pk, "target_date": self.today.isoformat(),
+        })
+        self.assertEqual(response.status_code, 200)
+        candidate = limited_parent_candidates(facility_user_id=self.user.pk, target_date=self.today)[0]
+        self.assertEqual(set(candidate), {"id", "facility_user_name", "target_date", "activity_name", "activity_type", "registered_at"})
+        for forbidden in ("attendance", "supplement", "recorder", "updated_at", "activity_plan_id"):
+            self.assertNotIn(forbidden, candidate)
+        self.assertNotContains(response, "観察職員A")
+
+    def test_t10_create_permission_does_not_reveal_existing_observation_content(self):
+        self._create(content="極秘の既存観察内容")
+        FunctionPermission.objects.filter(pk=self.observation_permission.pk).update(view_permission="DENY")
+        response = self.client.get("/staff/activity-observations/")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "極秘の既存観察内容")
+
+    def test_t11_without_create_permission_limited_selection_and_create_are_denied(self):
+        FunctionPermission.objects.filter(pk=self.observation_permission.pk).update(
+            view_permission="DENY", create_permission="DENY", edit_permission="DENY",
+            delete_permission="DENY", publish_permission="DENY",
+        )
+        self.assertEqual(self.client.get("/staff/activity-observations/").status_code, 403)
+
+    def test_t12_tampered_parent_selection_is_rejected(self):
+        from core.services.activity_observations import ActivityObservationOperationError
+        foreign_user = FacilityUser.objects.create(full_name="別利用者", name_kana="べつ", care_level="要介護1")
+        FunctionPermission.objects.filter(pk=self.activity_permission.pk).update(view_permission="DENY")
+        with self.assertRaises(ActivityObservationOperationError):
+            self._create(self.planned_parent, limited_selection=(foreign_user.pk, self.today))
+        response = self.client.post("/staff/activity-observations/", {
+            "action": "prepare_create", "activity_record_id": "99999999",
+            "limited_facility_user_id": self.user.pk, "limited_target_date": self.today.isoformat(),
+            "record_category": "様子・反応", "content": "不正な対象",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(ActivityObservationRecord.objects.count(), 0)
+
+    def test_t13_publish_without_no21_view_and_without_exposing_parent_details(self):
+        from core.services.activity_observations import change_observation_publication
+        row = self._create(content="公開操作対象")
+        FunctionPermission.objects.filter(pk=self.activity_permission.pk).update(view_permission="DENY")
+        response = self.client.get("/staff/activity-observations/", {"record_id": row.pk, "operation": "publish"})
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "観察対象利用者")
+        changed = change_observation_publication(self.request, record_id=row.pk,
+            token=self._record_token(row, "publish"), publish_status="公開")
+        self.assertEqual(changed.publish_status, "公開")
+
+    def test_t14_reasoned_correction_changes_only_allowed_fields_and_logs_history(self):
+        from core.services.activity_observations import update_observation
+        row = self._create()
+        before = row.created_at
+        updated = update_observation(self.request, record_id=row.pk, token=self._record_token(row, "edit"),
+            record_category="特記事項", content="訂正済み内容", reason="入力誤り")
+        self.assertEqual((updated.record_category, updated.content), ("特記事項", "訂正済み内容"))
+        self.assertEqual((updated.activity_record_id, updated.recorder_id, updated.created_at),
+                         (self.planned_parent.pk, self.staff.pk, before))
+        history = OperationHistory.objects.get(target_entity="No.22", target_record_id=str(row.pk), operation_type="変更")
+        self.assertEqual(history.change_details["reason"], "入力誤り")
+
+    def test_t15_posted_parent_recorder_and_timestamp_changes_are_rejected(self):
+        row = self._create()
+        initial = (row.record_category, row.content, row.activity_record_id, row.recorder_id, row.created_at)
+        history_count = OperationHistory.objects.filter(target_entity="No.22", target_record_id=str(row.pk)).count()
+        forbidden_payloads = [
+            {"activity_record_id": str(self.planned_parent.pk)},
+            {"recorder_id": str(self.staff.pk)},
+            {"created_at": row.created_at.isoformat()},
+            {"activity_record_id": str(self.planned_parent.pk), "recorder_id": str(self.staff.pk),
+             "created_at": row.created_at.isoformat()},
+        ]
+        for forbidden in forbidden_payloads:
+            with self.subTest(forbidden=tuple(forbidden)):
+                response = self.client.post("/staff/activity-observations/", {
+                    "action": "edit", "record_id": row.pk, "operation_token": self._record_token(row, "edit"),
+                    "record_category": "特記事項", "content": "拒否される訂正", "reason": "変更禁止値を含む",
+                    **forbidden,
+                })
+                self.assertEqual(response.status_code, 403)
+                row.refresh_from_db()
+                self.assertEqual((row.record_category, row.content, row.activity_record_id,
+                                  row.recorder_id, row.created_at), initial)
+                self.assertEqual(OperationHistory.objects.filter(
+                    target_entity="No.22", target_record_id=str(row.pk)).count(), history_count)
+
+        response = self.client.post("/staff/activity-observations/", {
+            "action": "edit", "record_id": row.pk, "operation_token": self._record_token(row, "edit"),
+            "record_category": "特記事項", "content": "正規訂正", "reason": "入力誤り",
+        })
+        self.assertEqual(response.status_code, 302)
+        row.refresh_from_db()
+        self.assertEqual((row.record_category, row.content, row.activity_record_id, row.recorder_id, row.created_at),
+                         ("特記事項", "正規訂正", self.planned_parent.pk, self.staff.pk, initial[4]))
+        self.assertEqual(OperationHistory.objects.filter(
+            target_entity="No.22", target_record_id=str(row.pk)).count(), history_count + 1)
+
+    def test_t16_delete_requires_reason_and_bulk_operations_are_rejected(self):
+        from core.services.activity_observations import ActivityObservationOperationError, delete_observation
+        row = self._create()
+        with self.assertRaises(ActivityObservationOperationError):
+            delete_observation(self.request, record_id=row.pk, token=self._record_token(row, "delete"), reason=" ")
+        response = self.client.post("/staff/activity-observations/", {"record_ids": [str(row.pk)], "action": "publish"})
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(ActivityObservationRecord.objects.filter(pk=row.pk).exists())
+
+    def test_t17_publication_requires_view_and_publish_permissions_and_one_record(self):
+        from core.services.activity_observations import ActivityObservationOperationError, change_observation_publication
+        row = self._create()
+        token = self._record_token(row, "publish")
+        FunctionPermission.objects.filter(pk=self.observation_permission.pk).update(view_permission="DENY")
+        with self.assertRaises(ActivityObservationOperationError):
+            change_observation_publication(self.request, record_id=row.pk, token=token, publish_status="公開")
+        FunctionPermission.objects.filter(pk=self.observation_permission.pk).update(view_permission="ALLOW", publish_permission="DENY")
+        with self.assertRaises(ActivityObservationOperationError):
+            change_observation_publication(self.request, record_id=row.pk, token=token, publish_status="公開")
+
+    def test_t18_no21_delete_is_blocked_by_service_and_database_foreign_key(self):
+        from core.services.activity_records import ActivityRecordOperationError, delete_activity_record, issue_record_token
+        row = self._create()
+        with self.assertRaises(ActivityRecordOperationError):
+            delete_activity_record(self.request, record_id=self.planned_parent.pk,
+                token=issue_record_token(actor_id=self.staff.pk, record=self.planned_parent, operation="delete"),
+                reason="誤登録")
+        with self.assertRaises(ProtectedError):
+            self.planned_parent.delete()
+        self.assertTrue(ActivityObservationRecord.objects.filter(pk=row.pk).exists())
+
+    def test_t19_same_nonce_replay_and_stale_operation_are_rejected(self):
+        from core.services.activity_observations import (
+            ActivityObservationOperationError, create_observation, update_observation, issue_create_token,
+        )
+        token = self._token()
+        create_observation(self.request, token=token)
+        with self.assertRaises(ActivityObservationOperationError):
+            create_observation(self.request, token=token)
+        row = ActivityObservationRecord.objects.get()
+        stale = self._record_token(row, "edit")
+        update_observation(self.request, record_id=row.pk, token=stale,
+            record_category="特記事項", content="先行訂正", reason="競合試験")
+        with self.assertRaises(ActivityObservationOperationError):
+            update_observation(self.request, record_id=row.pk, token=stale,
+                record_category="様子・反応", content="古い画面", reason="古い操作")
+        self.assertEqual(ActivityObservationRecord.objects.count(), 1)
+
+    def test_t20_no29_history_failure_rolls_back_observation_mutation(self):
+        with patch("core.services.activity_observations.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                self._create()
+        self.assertEqual(ActivityObservationRecord.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.22").count(), 0)
+
+    def test_t21_no26_is_not_created_as_a_side_effect(self):
+        row = self._create()
+        self.assertTrue(ActivityObservationRecord.objects.filter(pk=row.pk).exists())
+        self.assertFalse(any(model._meta.verbose_name == "連絡帳" for model in ActivityObservationRecord._meta.apps.get_models()))
+
+    def test_model_has_exactly_seven_attributes_and_foreign_key_protection(self):
+        self.assertEqual({field.name for field in ActivityObservationRecord._meta.fields}, {
+            "id", "activity_record", "recorder", "record_category", "content", "publish_status", "created_at",
+        })
+        self.assertEqual(ActivityObservationRecord._meta.verbose_name, "活動観察記録")
+        self.assertEqual(ActivityObservationRecord._meta.get_field("activity_record").remote_field.on_delete, models.PROTECT)
+        self.assertEqual(ActivityObservationRecord._meta.get_field("recorder").remote_field.on_delete, models.PROTECT)
+
+    def test_a22_create_entry_is_separate_from_four_existing_shortcuts(self):
+        response = self.client.get("/staff/today/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "観察記録")
+        self.assertEqual(response.content.count(b"href=\"/staff/activity-observations/\""), 1)
+
+
+    def test_activity_record_row_has_one_observation_link_only_with_create_permission(self):
+        self._create()
+        FunctionPermission.objects.filter(pk=self.observation_permission.pk).update(create_permission="ALLOW")
+        response = self.client.get("/staff/activity-records/", {"date": self.today.isoformat()})
+        href = f"/staff/activity-observations/?activity_record_id=".encode()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content.count(href), 1)
+        FunctionPermission.objects.filter(pk=self.observation_permission.pk).update(create_permission="DENY")
+        hidden = self.client.get("/staff/activity-records/", {"date": self.today.isoformat()})
+        self.assertEqual(hidden.status_code, 200)
+        self.assertNotIn(href, hidden.content)
+
+class ActivityObservationConcurrencyTests(TransactionTestCase):
+    def setUp(self):
+        self.role = PermissionRole.objects.create(
+            role_name="活動観察並行テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-ACTCONCUR001", password="Activity-Observation-Concurrency-Password-1",
+            permission_role=self.role, full_name="並行観察職員", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED, credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.role, business_function="ACTIVITY_OBSERVATION", view_permission="ALLOW",
+            create_permission="ALLOW", edit_permission="ALLOW", delete_permission="ALLOW",
+            confirm_permission="NOT_APPLICABLE", publish_permission="ALLOW", manage_permission="NOT_APPLICABLE",
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.role, business_function="ACTIVITY_RECORD", view_permission="ALLOW",
+            create_permission="ALLOW", edit_permission="ALLOW", delete_permission="ALLOW",
+            confirm_permission="NOT_APPLICABLE", publish_permission="NOT_APPLICABLE", manage_permission="NOT_APPLICABLE",
+        )
+        self.today = django_timezone.localdate()
+        self.user = FacilityUser.objects.create(full_name="並行対象", name_kana="へいこう", care_level="要介護1")
+        master = ActivityMaster.objects.create(activity_name="並行対象活動", activity_category="体操")
+        plan = ActivityPlan.objects.create(activity_master=master, target_date=self.today, place="施設内")
+        self.planned_parent = ActivityRecord.objects.create(
+            facility_user=self.user, activity_plan=plan, recorder=self.staff, attendance="参加",
+        )
+        SystemSetting.objects.create(
+            setting_code="ACTIVITY_OBSERVATION_PUBLISH_STATUS", setting_name="活動観察記録公開初期値",
+            setting_category="公開初期値", setting_value="非公開", value_type="区分", is_active=True,
+        )
+
+    def test_t19_concurrent_replay_commits_only_one_observation(self):
+        from core.services.activity_observations import create_observation, issue_create_token
+        token = issue_create_token(actor_id=self.staff.pk, activity_record_id=self.planned_parent.pk,
+            record_category="様子・反応", content="並行再送")
+        barrier = threading.Barrier(2)
+        outcomes = []
+        outcomes_lock = threading.Lock()
+
+        def submit():
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                create_observation(SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk)), token=token)
+                result = "saved"
+            except Exception as exc:
+                result = type(exc).__name__
+            finally:
+                close_old_connections()
+            with outcomes_lock:
+                outcomes.append(result)
+
+        threads = [threading.Thread(target=submit) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(outcomes.count("saved"), 1)
+        self.assertEqual(ActivityObservationRecord.objects.count(), 1)
+
+    def test_t19_concurrent_edit_and_publication_allow_one_current_operation(self):
+        from django.core import signing
+        from core.services.activity_observations import (
+            ActivityObservationOperationError, change_observation_publication, create_observation,
+            issue_create_token, issue_record_token, TOKEN_SALT, update_observation,
+        )
+        row = create_observation(SimpleNamespace(user=self.staff), token=issue_create_token(
+            actor_id=self.staff.pk, activity_record_id=self.planned_parent.pk,
+            record_category="様子・反応", content="競合前の内容",
+        ))
+        edit_token = issue_record_token(actor_id=self.staff.pk, record=row, operation="edit")
+        publish_token = issue_record_token(actor_id=self.staff.pk, record=row, operation="publish")
+        self.assertNotEqual(
+            signing.loads(edit_token, salt=TOKEN_SALT)["nonce"],
+            signing.loads(publish_token, salt=TOKEN_SALT)["nonce"],
+        )
+        barrier = threading.Barrier(2)
+        outcomes = []
+        outcome_lock = threading.Lock()
+
+        def submit(label):
+            close_old_connections()
+            try:
+                actor = SystemUser.objects.get(pk=self.staff.pk)
+                request = SimpleNamespace(user=actor)
+                barrier.wait(timeout=10)
+                if label == "edit":
+                    update_observation(request, record_id=row.pk, token=edit_token,
+                        record_category="特記事項", content="訂正結果", reason="並行訂正")
+                else:
+                    change_observation_publication(request, record_id=row.pk, token=publish_token,
+                        publish_status="公開")
+                result = "success"
+            except ActivityObservationOperationError:
+                result = "stale"
+            except Exception as exc:
+                result = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with outcome_lock:
+                outcomes.append((label, result))
+
+        threads = [threading.Thread(target=submit, args=(label,)) for label in ("edit", "publish")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(sorted(result for _, result in outcomes), ["stale", "success"])
+        winner = next(label for label, result in outcomes if result == "success")
+        row.refresh_from_db()
+        if winner == "edit":
+            self.assertEqual((row.record_category, row.content, row.publish_status), ("特記事項", "訂正結果", "非公開"))
+        else:
+            self.assertEqual((row.record_category, row.content, row.publish_status), ("様子・反応", "競合前の内容", "公開"))
+        histories = list(OperationHistory.objects.filter(
+            target_entity="No.22", target_record_id=str(row.pk),
+            operation_type=OperationHistory.OperationType.UPDATE,
+        ))
+        self.assertEqual(len(histories), 1)
+        self.assertEqual(histories[0].actor_id, self.staff.pk)
+        self.assertIsNotNone(histories[0].change_details.get("before"))
+        self.assertIsNotNone(histories[0].change_details.get("after"))
+        self.assertEqual(len({history.change_details["request_nonce"] for history in histories}), 1)
+
+
+class ActivityPlanRegressionAdditionalTests(ActivityPlanRegressionTests):
+    def test_independent_permissions_are_enforced_server_side(self):
+        FunctionPermission.objects.filter(pk=self.permission.pk).update(
+            view_permission="DENY", create_permission="ALLOW", edit_permission="DENY", delete_permission="DENY"
+        )
+        response = self.client.get("/staff/activity-plans/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "活動予定を登録")
+        self.assertNotContains(response, "体操A")
+        FunctionPermission.objects.filter(pk=self.permission.pk).update(
+            view_permission="DENY", create_permission="DENY", edit_permission="DENY", delete_permission="DENY"
+        )
+        self.assertEqual(self.client.get("/staff/activity-plans/").status_code, 403)
+
+    def test_calendar_modes_activity_choice_order_and_staff_only_birthdays(self):
+        FacilityUser.objects.create(full_name="誕生日利用者", name_kana="たんじょうび", care_level="要介護1",
+                                    date_of_birth=date(1950, 11, 9), start_date=date(2020, 1, 1))
+        FacilityUser.objects.create(full_name="利用終了者", name_kana="りようしゅうりょう", care_level="要介護1",
+                                    date_of_birth=date(1950, 11, 9), start_date=date(2020, 1, 1),
+                                    end_date=date(2026, 11, 8))
+        self._create(start_time="09:00", end_time="10:00", target_date=date(2026, 11, 9))
+        for mode in ("day", "week", "month"):
+            response = self.client.get("/staff/activity-plans/", {"mode": mode, "date": "2026-11-09"})
+            self.assertEqual(response.status_code, 200)
+            self.assertContains(response, "誕生日利用者")
+            self.assertNotContains(response, "利用終了者")
+        options = self.client.get("/staff/activity-plans/activity-options/", {"category": "体操"})
+        self.assertEqual(options.status_code, 200)
+        self.assertEqual([row["id"] for row in options.json()["activities"]], [self.master_b.pk, self.master_a.pk])
+
+    def test_http_register_and_delete_require_confirmation_and_preserve_calendar_position(self):
+        from core.services.activity_plans import issue_create_token, issue_record_token
+        payload = {
+            "intent": "create", "mode": "week", "anchor": "2026-11-09",
+            "operation_token": issue_create_token(actor_id=self.staff.pk),
+            "target_date": "2026-11-10", "activity_category": "体操", "activity_master": str(self.master_a.pk),
+            "start_time": "09:00", "end_time": "10:00", "place": "施設内", "plan_description": "", "notes": "",
+            "assigned_staff": "",
+        }
+        response = self.client.post("/staff/activity-plans/", payload)
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("mode=week&date=2026-11-09", response.url)
+        row = ActivityPlan.objects.get()
+        token = issue_record_token(actor_id=self.staff.pk, record=row, operation="delete")
+        delete_payload = {"intent": "delete", "mode": "week", "anchor": "2026-11-09", "plan_id": row.pk,
+                          "operation_token": token}
+        response = self.client.post("/staff/activity-plans/", delete_payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(ActivityPlan.objects.filter(pk=row.pk).exists())
+        delete_payload["confirm_delete"] = "yes"
+        response = self.client.post("/staff/activity-plans/", delete_payload)
+        self.assertEqual(response.status_code, 302)
+        self.assertFalse(ActivityPlan.objects.filter(pk=row.pk).exists())

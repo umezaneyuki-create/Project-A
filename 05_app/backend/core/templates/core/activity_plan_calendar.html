@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>活動予定・カレンダー | Project A</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #20252b; background: #f4f6f8; }
+    body { margin: 0; padding: 1rem; }
+    main { max-width: 90rem; margin: auto; }
+    header, .toolbar, .day-heading, .modal-actions { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
+    header { justify-content: space-between; }
+    nav a, button, .button { display: inline-block; border: 1px solid #8795a1; border-radius: .35rem; background: white; color: #17212b; padding: .55rem .85rem; font: inherit; text-decoration: none; cursor: pointer; }
+    .selected { background: #174f77; color: white; }
+    .toolbar { margin: .75rem 0; }
+    .toolbar .spacer { flex: 1; }
+    .status { min-height: 1.5rem; color: #175c36; }
+    .calendar { background: white; border: 1px solid #c8d0d7; border-radius: .5rem; overflow: hidden; }
+    .weekdays, .month-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+    .weekdays { background: #eaf0f4; text-align: center; font-weight: 650; }
+    .weekdays span { padding: .5rem; }
+    .month-grid { grid-auto-rows: minmax(8rem, auto); }
+    .month-day { min-width: 0; border-right: 1px solid #d8dee3; border-bottom: 1px solid #d8dee3; padding: .35rem; }
+    .month-day.outside { background: #f3f5f6; color: #707a82; }
+    .month-day.today { outline: 2px solid #2e7197; outline-offset: -2px; }
+    .day-link { color: #174f77; font-weight: 700; }
+    .plan-chip { display: block; margin: .22rem 0; padding: .22rem .35rem; border-radius: .25rem; background: #e5f0f7; overflow-wrap: anywhere; }
+    .plan-chip a { color: #163e59; text-decoration: none; }
+    .birthday { color: #7a3d74; font-size: .9rem; }
+    .birthday details { display: inline-block; }
+    .day-view, .week-view { display: grid; gap: .4rem; padding: .75rem; }
+    .hour-row { min-height: 3.2rem; border-top: 1px solid #dfe4e8; display: grid; grid-template-columns: 4.2rem 1fr; gap: .5rem; padding-top: .25rem; }
+    .hour-label { color: #56636e; font-variant-numeric: tabular-nums; }
+    .day-card { background: #fff; border: 1px solid #c8d0d7; border-radius: .4rem; padding: .6rem; }
+    .untimed { border-left: 3px solid #7c8a95; margin-top: .45rem; padding: .3rem .55rem; background: #f0f2f4; }
+    .untimed h3 { margin: .1rem 0 .35rem; font-size: 1rem; }
+    .details { color: #4c5963; font-size: .9rem; }
+    .mini-calendar { background: white; padding: .75rem; margin-bottom: .75rem; border: 1px solid #c8d0d7; border-radius: .4rem; width: fit-content; }
+    .mini-calendar table { border-collapse: collapse; }
+    .mini-calendar td, .mini-calendar th { padding: .25rem .45rem; text-align: center; }
+    .mini-calendar a { color: #174f77; }
+    dialog[open] { position: fixed; inset: 5vh 1rem auto; max-width: 42rem; width: calc(100% - 2rem); max-height: 88vh; overflow: auto; border: 1px solid #8996a0; border-radius: .6rem; box-shadow: 0 1rem 3rem #17212b44; }
+    dialog::backdrop { background: #14202a88; }
+    .field { margin: .65rem 0; }
+    .field label { display: block; font-weight: 650; margin-bottom: .2rem; }
+    .field input, .field select, .field textarea { box-sizing: border-box; width: 100%; min-height: 2.5rem; padding: .4rem; font: inherit; }
+    .errors { color: #a21d24; }
+    .float-add { position: fixed; right: 1.25rem; bottom: 1.25rem; border-radius: 50%; width: 3.6rem; height: 3.6rem; font-size: 1.5rem; background: #174f77; color: white; }
+    @media (max-width: 650px) { body { padding: .55rem; } .month-grid { grid-auto-rows: minmax(6.8rem, auto); } .month-day { padding: .22rem; } .plan-chip { font-size: .78rem; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>活動予定・カレンダー</h1>
+    <a href="{% url 'staff-home' %}">職員ページへ戻る</a>
+  </header>
+  <p class="status" role="status">{{ message|default:"" }}</p>
+  <nav class="toolbar" aria-label="カレンダー表示">
+    <a class="{% if mode == 'day' %}selected{% endif %}" href="?mode=day&date={{ anchor|date:'Y-m-d' }}">日</a>
+    <a class="{% if mode == 'week' %}selected{% endif %}" href="?mode=week&date={{ anchor|date:'Y-m-d' }}">週</a>
+    <a class="{% if mode == 'month' %}selected{% endif %}" href="?mode=month&date={{ anchor|date:'Y-m-d' }}">月</a>
+    <a aria-label="前へ" href="?mode={{ mode }}&date={{ previous_anchor|date:'Y-m-d' }}">＜</a>
+    <a href="?mode={{ mode }}&date={{ today|date:'Y-m-d' }}">今日</a>
+    <a aria-label="次へ" href="?mode={{ mode }}&date={{ next_anchor|date:'Y-m-d' }}">＞</a>
+    <strong>{{ label }}</strong>
+    <span class="spacer"></span>
+    {% if mode != 'month' %}
+    <details class="mini-calendar">
+      <summary>月カレンダーを開く／閉じる</summary>
+      <table><thead><tr>{% for weekday in weekdays %}<th>{{ weekday }}</th>{% endfor %}</tr></thead><tbody>
+      {% for week in month_picker %}<tr>{% for day in week %}<td><a href="?mode={{ mode }}&date={{ day|date:'Y-m-d' }}">{{ day.day }}</a></td>{% endfor %}</tr>{% endfor %}
+      </tbody></table>
+    </details>
+    {% endif %}
+  </nav>
+  {% if can_view %}
+    {% if mode == 'month' %}
+    <section class="calendar" aria-label="月カレンダー">
+      <div class="weekdays">{% for weekday in weekdays %}<span>{{ weekday }}</span>{% endfor %}</div>
+      <div class="month-grid">
+      {% for day in days %}
+        <div class="month-day {% if not day.in_period %}outside{% endif %} {% if day.date == today %}today{% endif %}" data-date="{{ day.date|date:'Y-m-d' }}">
+          <a class="day-link" href="?mode=day&date={{ day.date|date:'Y-m-d' }}">{{ day.date.day }}</a>
+          {% if day.birthdays %}<div class="birthday"><details><summary>🎂 {{ day.birthdays|length }}人</summary>{% for name in day.birthdays %}<div>{{ name }}さん</div>{% endfor %}</details></div>{% endif %}
+          {% for plan in day.month_plans %}
+            <div class="plan-chip"><a href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ plan.pk }}">{% if plan.start_time %}{{ plan.start_time|time:'H:i' }}{% else %}時刻未定{% endif %} {{ plan.activity_master.activity_name }}</a></div>
+          {% endfor %}
+          {% if day.month_hidden_count %}<a class="details" href="?mode=day&date={{ day.date|date:'Y-m-d' }}&list=1">ほか{{ day.month_hidden_count }}件</a>{% endif %}
+        </div>
+      {% endfor %}
+      </div>
+    </section>
+    {% elif mode == 'week' %}
+    <div class="weekdays">{% for day in days %}<span><a href="?mode=day&date={{ day.date|date:'Y-m-d' }}">{{ day.date|date:'m/d' }}（{{ day.date|date:'D' }}）</a>{% if day.birthdays %}<div class="birthday"><details><summary>🎂 {{ day.birthdays|length }}</summary>{% for name in day.birthdays %}<div>{{ name }}さん</div>{% endfor %}</details></div>{% endif %}</span>{% endfor %}</div>
+    <section class="calendar week-view" aria-label="週の予定">
+      {% for day in days %}<article class="day-card"><div class="day-heading"><strong>{{ day.date|date:'m/d（D）' }}</strong></div>
+        {% for hour_row in day.hour_rows %}<div class="hour-row"><span class="hour-label">{{ hour_row.hour|stringformat:'02d' }}:00</span><div>{% for plan in hour_row.plans %}<div class="plan-chip"><a href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ plan.pk }}">{{ plan.start_time|time:'H:i' }}〜{{ plan.end_time|time:'H:i' }}　{{ plan.activity_master.activity_name }}</a></div>{% endfor %}{% if permissions.create and hour_row.hour < 23 %}<a class="details" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&target_date={{ day.date|date:'Y-m-d' }}&add=1&start={{ hour_row.hour|stringformat:'02d' }}:00&end={{ hour_row.next_hour }}">＋予定</a>{% endif %}{% if hour_row.hidden_count %}<a class="details" href="?mode=day&date={{ day.date|date:'Y-m-d' }}&list=1">＋{{ hour_row.hidden_count }}件</a>{% endif %}</div></div>{% endfor %}
+        {% if day.untimed %}<div class="untimed"><h3>時刻未定</h3>{% for plan in day.untimed %}<div><a href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}</a></div>{% endfor %}</div>{% endif %}
+      </article>{% endfor %}
+    </section>
+    {% else %}
+    <section class="calendar day-view" aria-label="日表示">
+      {% for hour_row in days.0.hour_rows %}<article class="hour-row"><span class="hour-label">{{ hour_row.hour|stringformat:'02d' }}:00</span><div>{% for plan in hour_row.plans %}<div class="day-card"><a href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}</a><div class="details">{{ plan.start_time|time:'H:i' }}〜{{ plan.end_time|time:'H:i' }}{% if plan.plan_description %}　{{ plan.plan_description }}{% endif %}<br>{{ plan.place }}{% if plan.assigned_staff %}／担当：{{ plan.assigned_staff.full_name }}{% endif %}</div></div>{% endfor %}{% if permissions.create and hour_row.hour < 23 %}<a class="details" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&add=1&start={{ hour_row.hour|stringformat:'02d' }}:00&end={{ hour_row.next_hour }}">＋予定を追加</a>{% endif %}{% if hour_row.hidden_count %}<a class="details" href="?mode=day&date={{ anchor|date:'Y-m-d' }}&list=1">ほか{{ hour_row.hidden_count }}件</a>{% endif %}</div></article>{% endfor %}
+      {% if days.0.birthdays %}<div class="birthday"><details><summary>🎂 {{ days.0.birthdays|length }}人のお誕生日</summary>{% for name in days.0.birthdays %}<div>{{ name }}さん</div>{% endfor %}</details></div>{% endif %}
+      {% if days.0.untimed %}<div class="untimed"><h3>時刻未定</h3>{% for plan in days.0.untimed %}<div><a href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}</a>　{{ plan.place }}</div>{% endfor %}</div>{% endif %}
+    </section>
+    {% endif %}
+  {% else %}<p>予定の閲覧権限がありません。作成・編集・削除権限がある操作のみ利用できます。</p>{% endif %}
+</main>
+{% if permissions.create %}<a class="float-add" aria-label="活動予定を登録" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&add=1">＋</a>{% endif %}
+
+{% if modal == 'form' and form %}
+<dialog open aria-labelledby="form-title">
+  <div class="modal-actions"><h2 id="form-title">{% if selected_plan %}活動予定を編集{% else %}活動予定を登録{% endif %}</h2><a class="button cancel-link" aria-label="閉じる" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}">×</a></div>
+  {% if form_error %}<p class="errors" role="alert">{{ form_error }}</p>{% endif %}
+  <form method="post" id="plan-form">
+    {% csrf_token %}<input type="hidden" name="intent" value="{% if selected_plan %}edit{% else %}create{% endif %}">
+    <input type="hidden" name="mode" value="{{ mode }}"><input type="hidden" name="anchor" value="{{ anchor|date:'Y-m-d' }}">
+    {% if selected_plan %}<input type="hidden" name="plan_id" value="{{ selected_plan.pk }}"><input type="hidden" name="operation_token" value="{{ edit_token }}">{% else %}<input type="hidden" name="operation_token" value="{{ create_token }}">{% endif %}
+    {% if form.non_field_errors %}<div class="errors" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    {% for field in form %}<div class="field">{{ field.label_tag }}{{ field }}{% if field.errors %}<div class="errors" role="alert">{{ field.errors }}</div>{% endif %}</div>{% endfor %}
+    {% if selected_plan and not selected_plan.activity_master.is_active %}<p class="details">参照中の活動：{{ selected_plan.activity_master.activity_name }}（無効）</p>{% endif %}
+    <div class="modal-actions"><button type="submit">保存</button><a class="button cancel-link" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}">キャンセル</a></div>
+  </form>
+</dialog>
+{% endif %}
+{% if modal == 'detail' and selected_plan %}
+<dialog open aria-labelledby="detail-title">
+  <h2 id="detail-title">活動予定の詳細</h2>
+  {% if form_error %}<p class="errors" role="alert">{{ form_error }}</p>{% endif %}
+  <dl>
+    <dt>実施予定日</dt><dd>{{ selected_plan.target_date }}</dd>
+    <dt>時刻</dt><dd>{% if selected_plan.start_time %}{{ selected_plan.start_time|time:'H:i' }}〜{{ selected_plan.end_time|time:'H:i' }}{% else %}時刻未定{% endif %}</dd>
+    <dt>活動名</dt><dd>{{ selected_plan.activity_master.activity_name }}{% if not selected_plan.activity_master.is_active %}（無効）{% endif %}</dd>
+    <dt>予定内容・説明</dt><dd>{{ selected_plan.plan_description|default:'－' }}</dd>
+    <dt>実施場所</dt><dd>{{ selected_plan.place }}</dd>
+    <dt>担当職員</dt><dd>{{ selected_plan.assigned_staff.full_name|default:'－' }}</dd>
+    <dt>備考</dt><dd>{{ selected_plan.notes|default:'－' }}</dd>
+  </dl>
+  <div class="modal-actions">
+    {% if permissions.edit %}<a class="button" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ selected_plan.pk }}&edit=1">編集</a>{% endif %}
+    {% if permissions.delete %}<form method="post" class="delete-form">{% csrf_token %}<input type="hidden" name="intent" value="delete"><input type="hidden" name="mode" value="{{ mode }}"><input type="hidden" name="anchor" value="{{ anchor|date:'Y-m-d' }}"><input type="hidden" name="plan_id" value="{{ selected_plan.pk }}"><input type="hidden" name="operation_token" value="{{ delete_token }}"><label><input type="checkbox" name="confirm_delete" value="yes" required>この活動予定を削除することを確認しました</label><button type="submit">削除</button></form>{% endif %}
+    <a class="button" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}">閉じる</a>
+  </div>
+</dialog>
+{% endif %}
+<script>
+  const category = document.getElementById("id_activity_category");
+  const activity = document.getElementById("id_activity_master");
+  if (category && activity) {
+    category.addEventListener("change", async () => {
+      activity.replaceChildren(new Option("活動名を選択", ""));
+      if (!category.value) return;
+      const url = new URL("{% url 'activity-plan-activity-options' %}", window.location.origin);
+      url.searchParams.set("category", category.value);
+      const response = await fetch(url, {headers: {"Accept": "application/json"}});
+      if (!response.ok) return;
+      const data = await response.json();
+      for (const row of data.activities) activity.add(new Option(row.name, row.id));
+    });
+  }
+  const form = document.getElementById("plan-form");
+  if (form) {
+    let dirty = false;
+    form.addEventListener("input", () => { dirty = true; });
+    form.addEventListener("change", () => { dirty = true; });
+    document.querySelectorAll(".cancel-link").forEach(link => link.addEventListener("click", event => {
+      if (dirty && !window.confirm("入力内容が保存されていません。破棄しますか？")) event.preventDefault();
+    }));
+  }
+  document.querySelectorAll(".delete-form").forEach(form => form.addEventListener("submit", event => {
+    if (!window.confirm("この活動予定を削除します。よろしいですか？")) event.preventDefault();
+  }));
+  document.querySelectorAll(".month-day[data-date]").forEach(cell => cell.addEventListener("click", event => {
+    if (event.target.closest("a, summary, button")) return;
+    window.location.href = `?mode=day&date=${cell.dataset.date}`;
+  }));
+</script>
+</body>
+</html>

@@ -3,7 +3,7 @@
 from django import forms
 from django.core.validators import RegexValidator
 
-from core.models import ActivityMaster, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, SystemUser, WeeklyPlanVersion
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
 
 
@@ -471,3 +471,116 @@ class ActivityMasterForm(forms.Form):
 
 class ActivityOrderForm(forms.Form):
     ordered_ids = forms.CharField(widget=forms.HiddenInput)
+
+
+class ActivityPlanForm(forms.Form):
+    target_date = forms.DateField(label="実施予定日", widget=forms.DateInput(attrs={"type": "date"}))
+    activity_category = forms.ChoiceField(label="活動区分", choices=[("", "区分を選択") , *ActivityMaster.Category.choices])
+    activity_master = forms.ModelChoiceField(label="活動名", queryset=ActivityMaster.objects.none())
+    start_time = forms.TimeField(label="開始予定時刻", required=False, widget=forms.TimeInput(attrs={"type": "time", "step": "1800"}))
+    end_time = forms.TimeField(label="終了予定時刻", required=False, widget=forms.TimeInput(attrs={"type": "time", "step": "1800"}))
+    plan_description = forms.CharField(label="予定内容・説明", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+    place = forms.CharField(label="実施場所", strip=True, initial="施設内")
+    assigned_staff = forms.ModelChoiceField(label="担当職員", queryset=SystemUser.objects.none(), required=False)
+    notes = forms.CharField(label="備考", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+    def __init__(self, *args, preserve_activity_id=None, preserve_staff_id=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        category = self.data.get("activity_category") if self.is_bound else self.initial.get("activity_category")
+        activities = ActivityMaster.objects.filter(is_active=ActivityMaster.Status.ACTIVE)
+        if category in ActivityMaster.Category.values:
+            activities = activities.filter(activity_category=category).order_by("sort_order", "pk")
+        if preserve_activity_id:
+            activities = (activities | ActivityMaster.objects.filter(pk=preserve_activity_id)).distinct().order_by("sort_order", "pk")
+        elif category not in ActivityMaster.Category.values:
+            activities = ActivityMaster.objects.none()
+        self.fields["activity_master"].queryset = activities
+        self.fields["assigned_staff"].queryset = SystemUser.objects.filter(
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+        ).order_by("full_name", "pk")
+        if preserve_staff_id:
+            self.fields["assigned_staff"].queryset = (
+                self.fields["assigned_staff"].queryset
+                | SystemUser.objects.filter(pk=preserve_staff_id, account_type=SystemUser.AccountType.STAFF)
+            ).distinct().order_by("full_name", "pk")
+
+    def clean(self):
+        cleaned = super().clean()
+        start_time, end_time = cleaned.get("start_time"), cleaned.get("end_time")
+        if (start_time is None) != (end_time is None):
+            self.add_error("end_time", "開始・終了予定時刻は両方入力するか、両方未入力にしてください。")
+        elif start_time is not None and end_time <= start_time:
+            self.add_error("end_time", "終了予定時刻は開始予定時刻より後にしてください。")
+        return cleaned
+
+
+class ActivityRecordCreateForm(forms.Form):
+    activity_type = forms.ChoiceField(label="活動", choices=(("planned", "予定活動"), ("unplanned", "予定外活動")))
+    activity_plan = forms.ModelChoiceField(label="活動予定", queryset=ActivityPlan.objects.none(), required=False)
+    activity_master = forms.ModelChoiceField(label="活動マスタ", queryset=ActivityMaster.objects.none(), required=False)
+    facility_users = forms.ModelMultipleChoiceField(label="対象利用者", queryset=FacilityUser.objects.none(),
+        widget=forms.CheckboxSelectMultiple, required=True)
+    attendance = forms.ChoiceField(label="参加状態", choices=ActivityRecord.Attendance.choices, required=True)
+    supplement = forms.CharField(label="活動内容補足", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+    def __init__(self, *args, eligible_users=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["facility_users"].queryset = eligible_users if eligible_users is not None else FacilityUser.objects.none()
+        self.fields["activity_plan"].queryset = ActivityPlan.objects.select_related("activity_master").order_by("target_date", "pk")
+        self.fields["activity_plan"].label_from_instance = lambda row: (
+            f"{row.target_date:%Y-%m-%d} {row.activity_master.activity_name} "
+            f"{row.start_time:%H:%M}" if row.start_time else f"{row.target_date:%Y-%m-%d} {row.activity_master.activity_name}（時刻未定）"
+        )
+        self.fields["activity_master"].queryset = ActivityMaster.objects.filter(
+            is_active=ActivityMaster.Status.ACTIVE
+        ).order_by("sort_order", "pk")
+        self.fields["activity_master"].label_from_instance = lambda row: f"{row.activity_name}（{row.activity_category}）"
+
+    def clean(self):
+        cleaned = super().clean()
+        planned = cleaned.get("activity_type") == "planned"
+        if planned and (not cleaned.get("activity_plan") or cleaned.get("activity_master")):
+            self.add_error("activity_plan", "予定活動は活動予定だけを選択してください。")
+        if not planned and (not cleaned.get("activity_master") or cleaned.get("activity_plan")):
+            self.add_error("activity_master", "予定外活動は活動マスタだけを選択してください。")
+        return cleaned
+
+
+class ActivityRecordEditForm(forms.Form):
+    attendance = forms.ChoiceField(label="参加状態", choices=ActivityRecord.Attendance.choices)
+    supplement = forms.CharField(label="活動内容補足", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+
+class ActivityRecordDeleteForm(forms.Form):
+    reason = forms.CharField(label="誤登録理由", strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+    confirm_delete = forms.BooleanField(label="この1件の誤登録を削除することを確認しました", required=True)
+
+
+class ActivityObservationSelectionForm(forms.Form):
+    facility_user = forms.ModelChoiceField(label="利用者", queryset=FacilityUser.objects.none())
+    target_date = forms.DateField(label="対象日", widget=forms.DateInput(attrs={"type": "date"}))
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["facility_user"].queryset = FacilityUser.objects.order_by("name_kana", "full_name", "pk")
+
+
+class ActivityObservationCreateForm(forms.Form):
+    record_category = forms.ChoiceField(label="記録区分", choices=ActivityObservationRecord.RecordCategory.choices)
+    content = forms.CharField(label="記録内容", strip=True, widget=forms.Textarea(attrs={"rows": 3}))
+
+
+class ActivityObservationEditForm(forms.Form):
+    record_category = forms.ChoiceField(label="記録区分", choices=ActivityObservationRecord.RecordCategory.choices)
+    content = forms.CharField(label="記録内容", strip=True, widget=forms.Textarea(attrs={"rows": 3}))
+    reason = forms.CharField(label="訂正理由", strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+
+class ActivityObservationPublicationForm(forms.Form):
+    publish_status = forms.ChoiceField(label="公開状態", choices=ActivityObservationRecord.PublishStatus.choices)
+
+
+class ActivityObservationDeleteForm(forms.Form):
+    reason = forms.CharField(label="誤登録理由", strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+    confirm_delete = forms.BooleanField(label="この1件の誤登録を削除することを確認しました", required=True)

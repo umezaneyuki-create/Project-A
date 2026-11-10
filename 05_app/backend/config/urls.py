@@ -34,6 +34,10 @@ from core.views import (
     activity_master_edit,
     activity_master_status,
     activity_master_order,
+    activity_plan_calendar,
+    activity_plan_activity_options,
+    activity_record_list,
+    activity_observation_list,
 )
 
 
@@ -54,6 +58,10 @@ urlpatterns = [
     path("staff/activity-masters/<int:record_id>/edit/", activity_master_edit, name="activity-master-edit"),
     path("staff/activity-masters/<int:record_id>/status/", activity_master_status, name="activity-master-status"),
     path("staff/activity-masters/order/", activity_master_order, name="activity-master-order"),
+    path("staff/activity-plans/", activity_plan_calendar, name="activity-plan-calendar"),
+    path("staff/activity-plans/activity-options/", activity_plan_activity_options, name="activity-plan-activity-options"),
+    path("staff/activity-records/", activity_record_list, name="activity-record-list"),
+    path("staff/activity-observations/", activity_observation_list, name="activity-observation-list"),
     path("staff/logout/", staff_logout, name="staff-logout"),
     path("staff/accounts/", staff_account_list, name="staff-account-list"),
     path("staff/accounts/new/", staff_account_new, name="staff-account-new"),
