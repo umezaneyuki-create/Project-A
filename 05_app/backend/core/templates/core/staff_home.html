@@ -29,6 +29,7 @@
       {% if can_access_activity_master %}<p><a href="{% url 'activity-master-list' %}">活動マスタ管理</a></p>{% endif %}
       {% if can_access_activity_plans %}<p><a href="{% url 'activity-plan-calendar' %}">活動予定・カレンダー</a></p>{% endif %}
       {% if can_access_visit_schedule %}<p><a href="{% url 'visit-schedule' %}">来所予定・出欠管理</a></p>{% endif %}
+      {% if can_access_calendar_exceptions %}<p><a href="{% url 'facility-calendar-exceptions' %}">臨時営業・休業日設定</a></p>{% endif %}
       {% if can_access_activity_observations %}<p><a href="{% url 'activity-observation-list' %}">活動観察記録</a></p>{% endif %}
       {% if can_access_photos %}<p><a href="{% url 'photo-list' %}">写真管理</a></p>{% endif %}
     </nav>

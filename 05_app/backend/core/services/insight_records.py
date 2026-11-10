@@ -10,7 +10,7 @@ from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models import Max
 from django.utils import timezone
 
-from core.models import FacilityUser, MealMenu, OperationHistory, OtherRecord, SystemSetting, SystemUser
+from core.models import FacilityCalendar, FacilityUser, MealMenu, OperationHistory, OtherRecord, SystemSetting, SystemUser
 from core.services.facility_user_management import derive_facility_user_status
 from core.services.staff_permissions import has_staff_permission
 
@@ -211,6 +211,9 @@ def create_insight(request, *, token, record_category, meal_menu_id, content):
             today = timezone.localdate()
             if derive_facility_user_status(facility_user, today) != "利用中":
                 raise InsightOperationError("対象利用者は本日のNo.4利用可能期間外です。")
+            if FacilityCalendar.objects.filter(
+                    target_date=today, day_type=FacilityCalendar.DayType.CLOSED).exists():
+                raise InsightOperationError("施設が当日休業のため、記録を登録できません。")
             menu = None
             if record_category == OtherRecord.RecordCategory.MEAL:
                 menu = MealMenu.objects.select_for_update().filter(pk=meal_menu_id).first()

@@ -3,6 +3,8 @@
 from django.core.exceptions import PermissionDenied
 from datetime import date, datetime, time, timedelta
 import calendar
+import json
+import uuid
 from django.core.paginator import Paginator
 from django.core import signing
 from django.http import JsonResponse
@@ -47,6 +49,7 @@ from core.forms import (
     InsightPublicationForm,
     InsightDeleteForm,
     VisitPlanChangeForm,
+    FacilityCalendarForm,
     HealthThresholdForm,
     FacilityUserCreateForm,
     FacilityUserListForm,
@@ -67,7 +70,7 @@ from core.forms import (
     WeeklyPlanReviewForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealRecord, OtherRecord
 from core.models import Photo
 from core.services.login_attempts import LoginResult, login_staff
@@ -125,6 +128,7 @@ from core.services.facility_operations import (
     health_threshold_settings,
     save_health_thresholds,
 )
+from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
 from core.services.facility_user_management import (
     FacilityUserOperationError,
     applicable_weekly_plan,
@@ -289,6 +293,7 @@ def _staff_home_links(request):
             _can(request, "ACTIVITY_PLAN", operation) for operation in ("view", "create", "edit", "delete")
         ),
         "can_access_visit_schedule": _can(request, "VISIT_CHANGE", "view"),
+        "can_access_calendar_exceptions": _can(request, "CALENDAR_EXCEPTION", "view"),
         "can_access_insights": bool(
             allowed_insight_categories(request, "view") or allowed_insight_categories(request, "create")
         ),
@@ -300,6 +305,73 @@ def _staff_home_links(request):
         "can_access_photos": any(_can(request, "PHOTO_MANAGE", operation)
                                   for operation in ("view", "create", "edit", "delete")),
     }
+
+
+@require_http_methods(["GET", "POST"])
+def facility_calendar_exceptions(request):
+    _require_screen_permission(request, "CALENDAR_EXCEPTION", "view")
+    today = timezone.localdate()
+    message = request.GET.get("message", "")
+    form = FacilityCalendarForm(initial={"action": "create", "target_date": today + timedelta(days=1)})
+    if request.method == "POST":
+        action = request.POST.get("action", "")
+        form = FacilityCalendarForm(request.POST)
+        if form.is_valid():
+            values = form.cleaned_data
+            try:
+                expected = json.loads(values["expected"]) if values.get("expected") else None
+                change_calendar_exception(
+                    request, action=action, target_date=values["target_date"],
+                    day_type=values.get("day_type"), name_reason=values.get("name_reason", ""),
+                    remarks=values.get("remarks", ""), nonce=values["nonce"], expected=expected,
+                    reason=values.get("reason", ""), confirm_change=values.get("confirm_change", False),
+                    before_open=values.get("before_open", False),
+                    source_date=values.get("source_date"),
+                )
+                label = {"create": "登録", "edit": "更新", "delete": "削除",
+                         "emergency_close": "当日休業化", "emergency_remove": "当日臨時営業の取消"}.get(action, "操作")
+                return redirect(f"{reverse('facility-calendar-exceptions')}?message={label}しました")
+            except (FacilityCalendarError, ValueError, TypeError) as exc:
+                form.add_error(None, str(exc))
+        elif not _can(request, "CALENDAR_EXCEPTION", {
+            "create": "create", "edit": "edit", "delete": "delete",
+            "emergency_close": "manage", "emergency_remove": "manage",
+        }.get(action, "view")):
+            raise PermissionDenied("この操作を実行する権限がありません。")
+
+    rows = FacilityCalendar.objects.all().order_by("target_date")
+    period_from = request.GET.get("from", "")
+    period_to = request.GET.get("to", "")
+    day_type_filter = request.GET.get("day_type", "")
+    try:
+        if period_from:
+            rows = rows.filter(target_date__gte=date.fromisoformat(period_from))
+        if period_to:
+            rows = rows.filter(target_date__lte=date.fromisoformat(period_to))
+    except ValueError:
+        message = "対象期間を確認してください。"
+        rows = FacilityCalendar.objects.none()
+    if day_type_filter in FacilityCalendar.DayType.values:
+        rows = rows.filter(day_type=day_type_filter)
+    operation = FacilityOperationVersion.objects.filter(
+        version_status=FacilityOperationVersion.VersionStatus.REGISTERED, effective_date__lte=today,
+    ).order_by("-effective_date", "-pk").first()
+    weekdays = ("月", "火", "水", "木", "金", "土", "日")
+    display_rows = [{"row": row, "weekday": weekdays[row.target_date.weekday()],
+                    "expected": json.dumps({"target_date": row.target_date.isoformat(), "day_type": row.day_type,
+                                            "name_reason": row.name_reason, "remarks": row.remarks}, ensure_ascii=False)}
+                    for row in rows]
+    return render(request, "core/facility_calendar_exceptions.html", {
+        "form": form, "rows": display_rows, "today": today, "message": message,
+        "tomorrow": today + timedelta(days=1),
+        "row_nonce": uuid.uuid4().hex,
+        "period_from": period_from, "period_to": period_to, "day_type_filter": day_type_filter,
+        "operation": operation, "holiday_unconfirmed": True,
+        "can_create": _can(request, "CALENDAR_EXCEPTION", "create"),
+        "can_edit": _can(request, "CALENDAR_EXCEPTION", "edit"),
+        "can_delete": _can(request, "CALENDAR_EXCEPTION", "delete"),
+        "can_manage": _can(request, "CALENDAR_EXCEPTION", "manage"),
+    })
 
 
 def _has_a1_access(request):
@@ -2816,6 +2888,16 @@ def visit_schedule(request):
     visits = [visit for visit in visits if visit.status != "対象外" or visit.review_required]
     attendance_visits = [visit for visit in visits if visit.status in {"基本利用", "追加利用"}]
     absence_visits = [visit for visit in visits if visit.status in {"予定欠席", "当日欠席"}]
+    calendar_exception = FacilityCalendar.objects.filter(target_date=target_date).first()
+    operation_version = FacilityOperationVersion.objects.filter(
+        version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
+        effective_date__lte=target_date,
+    ).order_by("-effective_date", "-pk").first()
+    weekday_field = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[target_date.weekday()]
+    if calendar_exception:
+        operating_label = "営業" if calendar_exception.day_type == FacilityCalendar.DayType.EXTRA_OPEN else "休業"
+    else:
+        operating_label = getattr(operation_version, weekday_field, "基本営業設定未登録")
     return render(request, "core/visit_schedule.html", {
         "target_date": target_date,
         "today": today,
@@ -2832,4 +2914,7 @@ def visit_schedule(request):
         "can_delete": _can(request, "VISIT_CHANGE", "delete"),
         "message": message,
         "is_past": target_date < today,
+        "operating_label": operating_label,
+        "calendar_exception": calendar_exception,
+        "holiday_unconfirmed": True,
     })

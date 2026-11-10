@@ -8,7 +8,7 @@ from django.core import signing
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.utils import timezone
 
-from core.models import ActivityMaster, ActivityPlan, ActivityRecord, FacilityUser, OperationHistory, SystemUser
+from core.models import ActivityMaster, ActivityPlan, ActivityRecord, FacilityCalendar, FacilityUser, OperationHistory, SystemUser
 from core.services.facility_user_management import derive_facility_user_status
 from core.services.staff_permissions import has_staff_permission
 
@@ -152,6 +152,9 @@ def create_activity_records(request, *, token):
                 raise ActivityRecordOperationError("対象利用者を確認できません。再読み込みしてください。")
             if any(derive_facility_user_status(user, target_date) != "利用中" for user in users):
                 raise ActivityRecordOperationError("対象日に利用可能期間外となる利用者が含まれています。")
+            if (target_date == timezone.localdate() and FacilityCalendar.objects.filter(
+                    target_date=target_date, day_type=FacilityCalendar.DayType.CLOSED).exists()):
+                raise ActivityRecordOperationError("施設が当日休業のため、活動記録を登録できません。")
             # Share the No.6 row lock with plan edits/deletes; the advisory lock serializes absent rows too.
             if plan:
                 plan = ActivityPlan.objects.select_for_update().select_related("activity_master").get(pk=plan.pk)

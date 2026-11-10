@@ -9,7 +9,7 @@ from django.core import signing
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.utils import timezone
 
-from core.models import FacilityUser, MealMenu, MealRecord, OperationHistory, SystemSetting, SystemUser
+from core.models import FacilityCalendar, FacilityUser, MealMenu, MealRecord, OperationHistory, SystemSetting, SystemUser
 from core.services.facility_user_management import derive_facility_user_status
 from core.services.staff_permissions import has_staff_permission
 
@@ -153,6 +153,9 @@ def create_meal_record(request, *, token, main_portion, side_portion, special_no
             meal_menu = MealMenu.objects.select_for_update().get(pk=payload["meal_menu_id"])
             if derive_facility_user_status(facility_user, meal_menu.target_date) != "利用中":
                 raise MealRecordOperationError("対象日はNo.4の利用可能期間外です。")
+            if (meal_menu.target_date == timezone.localdate() and FacilityCalendar.objects.filter(
+                    target_date=meal_menu.target_date, day_type=FacilityCalendar.DayType.CLOSED).exists()):
+                raise MealRecordOperationError("施設が当日休業のため、食事記録を登録できません。")
             if meal_menu.meal_type == MealMenu.MealType.SNACK:
                 side_portion = MealRecord.Portion.NOT_SERVED
             if MealRecord.objects.filter(facility_user=facility_user, meal_menu=meal_menu).exists():

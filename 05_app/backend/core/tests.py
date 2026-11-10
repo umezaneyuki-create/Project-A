@@ -364,6 +364,8 @@ class FacilityUserManagementFlowTests(TestCase):
     def setUp(self):
         from types import SimpleNamespace
         self.request = SimpleNamespace(user=self.staff)
+        self.client.force_login(self.staff)
+        self.client.force_login(self.staff)
 
     def _create_user(self, name="模擬利用者", kana="モギリヨウシャ", **extra):
         from core.services.facility_user_management import create_facility_user
@@ -1139,6 +1141,511 @@ class VisitScheduleConcurrencyTests(TransactionTestCase):
             target_entity="No.9", target_record_id=str(change.pk),
         )
         self.assertEqual(histories.count(), 1)
+
+
+class FacilityCalendarTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.today = django_timezone.localdate()
+        cls.role = PermissionRole.objects.create(
+            role_name="施設カレンダーテスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.staff = SystemUser.objects.create_user(
+            login_identifier="PA-CALENDAR0001", password="Facility-Calendar-Test-Password-1",
+            permission_role=cls.role, full_name="カレンダー職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        for code in ("CALENDAR_EXCEPTION", "VISIT_CHANGE"):
+            FunctionPermission.objects.create(
+                permission_role=cls.role, business_function=code,
+                view_permission=FunctionPermission.PermissionValue.ALLOW,
+                create_permission=FunctionPermission.PermissionValue.ALLOW,
+                edit_permission=FunctionPermission.PermissionValue.ALLOW,
+                delete_permission=FunctionPermission.PermissionValue.ALLOW,
+                confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                manage_permission=FunctionPermission.PermissionValue.ALLOW,
+            )
+        FacilityOperationVersion.objects.create(
+            effective_date=cls.today - timedelta(days=40),
+            sunday="営業", monday="営業", tuesday="営業", wednesday="営業",
+            thursday="営業", friday="営業", saturday="営業", holiday_policy="原則営業",
+        )
+
+    def setUp(self):
+        from types import SimpleNamespace
+        self.request = SimpleNamespace(user=self.staff)
+        self.client.force_login(self.staff)
+
+    def _change(self, *, action="create", target=None, source=None, day_type="休業日", nonce=None,
+                expected=None, confirm=True, before_open=False, **kwargs):
+        from core.services.facility_calendar import change_calendar_exception
+        return change_calendar_exception(
+            self.request, action=action, target_date=target or self.today + timedelta(days=5),
+            source_date=source, day_type=day_type, name_reason="臨時設定", remarks="備考",
+            nonce=nonce or uuid4().hex, expected=expected, confirm_change=confirm,
+            before_open=before_open, reason=kwargs.pop("reason", "当日開始前の確認"), **kwargs,
+        )
+
+    def test_t01_future_exception_create_edit_delete_list_and_audit(self):
+        target = self.today + timedelta(days=5)
+        row = self._change(target=target)
+        self.assertEqual(row.day_type, "休業日")
+        original = {"target_date": target.isoformat(), "day_type": row.day_type,
+                    "name_reason": row.name_reason, "remarks": row.remarks}
+        new_date = target + timedelta(days=1)
+        row = self._change(action="edit", target=new_date, source=target,
+                           day_type="休業日", expected=original)
+        self.assertEqual(row.target_date, new_date)
+        self.assertContains(self.client.get("/staff/calendar-exceptions/"), "臨時設定")
+        self._change(action="delete", target=new_date, source=new_date,
+                     expected={"target_date": new_date.isoformat(), "day_type": row.day_type,
+                               "name_reason": row.name_reason, "remarks": row.remarks})
+        self.assertFalse(FacilityCalendar.objects.filter(pk=row.pk).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.31").count(), 3)
+        post_date = self.today + timedelta(days=12)
+        response = self.client.post("/staff/calendar-exceptions/", {
+            "action": "create", "target_date": post_date.isoformat(), "day_type": "休業日",
+            "name_reason": "画面経由", "remarks": "確認", "nonce": uuid4().hex,
+            "confirm_change": "on",
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(FacilityCalendar.objects.filter(target_date=post_date, name_reason="画面経由").exists())
+
+    def test_t02_reject_duplicate_past_invalid_day_type_and_same_day_extra_open(self):
+        from core.services.facility_calendar import FacilityCalendarError
+        target = self.today + timedelta(days=2)
+        self._change(target=target)
+        with self.assertRaises(FacilityCalendarError):
+            self._change(target=target)
+        with self.assertRaises(FacilityCalendarError):
+            self._change(target=self.today - timedelta(days=1))
+        with self.assertRaises(FacilityCalendarError):
+            self._change(target=self.today, day_type="臨時営業日", action="create")
+        with self.assertRaises(FacilityCalendarError):
+            self._change(target=self.today + timedelta(days=3), day_type="unknown")
+        self.assertEqual(FacilityCalendar.objects.count(), 1)
+
+    def test_t03_calendar_exception_has_priority_and_visit_screen_shows_state(self):
+        from core.services.visit_schedule import derive_daily_visit
+        from core.services.facility_operations import WEEKLY_FIELDS
+        user = FacilityUser.objects.create(
+            full_name="例外確認利用者", name_kana="レイガイカクニン", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today - timedelta(days=30),
+        )
+        WeeklyPlanVersion.objects.create(facility_user=user, effective_date=self.today - timedelta(days=30),
+                                         **{field: "○" for field in WEEKLY_FIELDS})
+        target = self.today + timedelta(days=5)
+        FacilityCalendar.objects.create(target_date=target, day_type="休業日")
+        result = derive_daily_visit(user, target)
+        self.assertEqual(result.status, "休業")
+        self.assertTrue(result.holiday_unconfirmed)
+        regular_open = target + timedelta(days=1)
+        self.assertTrue(derive_daily_visit(user, regular_open).operating)
+        closed_baseline = target + timedelta(days=3)
+        FacilityOperationVersion.objects.create(
+            effective_date=closed_baseline,
+            sunday="休業", monday="休業", tuesday="休業", wednesday="休業",
+            thursday="休業", friday="休業", saturday="休業", holiday_policy="原則休業",
+        )
+        self.assertFalse(derive_daily_visit(user, closed_baseline).operating)
+        extra_open = closed_baseline + timedelta(days=1)
+        FacilityCalendar.objects.create(target_date=extra_open, day_type="臨時営業日")
+        self.assertTrue(derive_daily_visit(user, extra_open).operating)
+        response = self.client.get("/staff/visit-schedule/", {"date": target.isoformat()})
+        self.assertContains(response, "施設営業状態：休業")
+        self.assertContains(response, "祝日情報未確認")
+
+    def test_t04_calendar_updates_rederive_without_changing_no9_history(self):
+        from core.services.visit_schedule import derive_daily_visit
+        from core.services.facility_operations import WEEKLY_FIELDS
+        user = FacilityUser.objects.create(
+            full_name="履歴保持利用者", name_kana="リレキホジ", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today - timedelta(days=30),
+        )
+        WeeklyPlanVersion.objects.create(facility_user=user, effective_date=self.today - timedelta(days=30),
+                                         **{field: "○" for field in WEEKLY_FIELDS})
+        target = self.today + timedelta(days=4)
+        change = VisitPlanChange.objects.create(
+            facility_user=user, target_date=target, change_category="予定欠席", bathing_preference=None,
+            applicant_type="本人", applicant_name="本人", reason="予定", is_active=True,
+        )
+        self._change(target=target)
+        self.assertEqual(derive_daily_visit(user, target).status, "休業")
+        closed_view = self.client.get("/staff/visit-schedule/", {"date": target.isoformat()})
+        self.assertEqual(closed_view.context["basic_count"], 0)
+        self.assertEqual(closed_view.context["scheduled_absence_count"], 0)
+        self.assertTrue(VisitPlanChange.objects.get(pk=change.pk).is_active)
+        FacilityCalendar.objects.filter(target_date=target).delete()
+        self.assertEqual(derive_daily_visit(user, target).status, "予定欠席")
+        reopened_view = self.client.get("/staff/visit-schedule/", {"date": target.isoformat()})
+        self.assertEqual(reopened_view.context["scheduled_absence_count"], 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.9").count(), 0)
+
+    def test_t05_permissions_are_checked_on_direct_screen_and_post(self):
+        from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
+        from types import SimpleNamespace
+        FunctionPermission.objects.filter(permission_role=self.role, business_function="CALENDAR_EXCEPTION").update(
+            create_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        response = self.client.post("/staff/calendar-exceptions/", {
+            "action": "create", "target_date": (self.today + timedelta(days=4)).isoformat(),
+            "day_type": "休業日", "nonce": uuid4().hex, "confirm_change": "on",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(FacilityCalendar.objects.exists())
+        self.assertEqual(self.client.get("/staff/calendar-exceptions/").status_code, 200)
+        target = self.today + timedelta(days=7)
+        row = FacilityCalendar.objects.create(target_date=target, day_type="休業日", name_reason="保護")
+        expected = {"target_date": target.isoformat(), "day_type": row.day_type,
+                    "name_reason": row.name_reason, "remarks": row.remarks}
+        for operation, action in (("edit", "edit"), ("delete", "delete")):
+            FunctionPermission.objects.filter(permission_role=self.role, business_function="CALENDAR_EXCEPTION").update(
+                **{f"{operation}_permission": FunctionPermission.PermissionValue.DENY})
+            with self.assertRaises(FacilityCalendarError):
+                change_calendar_exception(
+                    SimpleNamespace(user=self.staff), action=action, target_date=target, source_date=target,
+                    day_type="休業日", name_reason="改変", remarks="", nonce=uuid4().hex,
+                    expected=expected, confirm_change=True,
+                )
+            row.refresh_from_db()
+            self.assertEqual(row.name_reason, "保護")
+        FunctionPermission.objects.filter(permission_role=self.role, business_function="CALENDAR_EXCEPTION").update(
+            manage_permission=FunctionPermission.PermissionValue.DENY)
+        with self.assertRaises(FacilityCalendarError):
+            change_calendar_exception(
+                SimpleNamespace(user=self.staff), action="emergency_close", target_date=self.today,
+                day_type="休業日", name_reason="緊急", nonce=uuid4().hex, reason="確認",
+                confirm_change=True, before_open=True,
+            )
+        self.assertFalse(FacilityCalendar.objects.filter(target_date=self.today).exists())
+
+    def test_t06_records_16_17_19_to_23_block_but_no25_alone_does_not(self):
+        from django.utils import timezone as djtz
+        from core.services.facility_calendar import FacilityCalendarError
+        today = self.today
+        user = FacilityUser.objects.create(
+            full_name="記録保護利用者", name_kana="キロクホゴ", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=today - timedelta(days=30),
+        )
+        # Each record family is tested against the same fail-closed guard.
+        cases = [
+            ("No.16", lambda: HealthRecord.objects.create(facility_user=user, target_date=today)),
+            ("No.17", lambda: HealthMeasurementRecord.objects.create(
+                health_record=HealthRecord.objects.create(facility_user=user, target_date=today - timedelta(days=1)),
+                measured_at=djtz.now(), measured_by=self.staff, temperature=Decimal("36.5"))),
+            ("No.19", lambda: MealRecord.objects.create(
+                facility_user=user, meal_menu=MealMenu.objects.create(target_date=today, meal_type="昼食", menu_content="献立"),
+                recorder=self.staff, main_portion="完食", side_portion="完食", note_publish_status="非公開")),
+            ("No.20", lambda: WaterRecord.objects.create(
+                facility_user=user, recorded_by=self.staff, cup_count=1, cup_ml=200)),
+            ("No.21", lambda: ActivityRecord.objects.create(
+                facility_user=user, activity_master=ActivityMaster.objects.create(activity_name="確認活動", activity_category="体操"),
+                recorder=self.staff, attendance="参加")),
+            ("No.22", lambda: self._make_observation_for_today(user)),
+            ("No.23", lambda: OtherRecord.objects.create(
+                record_category="その他", facility_user=user, recorder=self.staff, content="確認", publish_status="非公開")),
+        ]
+        for index, (label, create_record) in enumerate(cases):
+            with self.subTest(label=label):
+                obj = create_record()
+                with self.assertRaises(FacilityCalendarError):
+                    self._change(action="emergency_close", target=today, day_type="休業日",
+                                 nonce=f"block-{index}-{uuid4().hex}", before_open=True)
+                if obj is not None:
+                    obj.delete()
+                # Remove helper records created for No.17 / No.19 / No.21.
+                HealthMeasurementRecord.objects.all().delete()
+                HealthRecord.objects.all().delete()
+                MealRecord.objects.all().delete()
+                MealMenu.objects.all().delete()
+                ActivityObservationRecord.objects.all().delete()
+                ActivityRecord.objects.all().delete()
+                ActivityMaster.objects.all().delete()
+                OtherRecord.objects.all().delete()
+                WaterRecord.objects.all().delete()
+        Photo.objects.create(recorder=self.staff, photo_category="一般写真", file_reference="photos/test.jpg")
+        photo = Photo.objects.get()
+        PhotoFacilityUserRelation.objects.create(photo=photo, facility_user=user)
+        with self.assertRaises(FacilityCalendarError):
+            self._change(action="emergency_close", target=today, day_type="休業日", nonce=uuid4().hex, before_open=True)
+        PhotoFacilityUserRelation.objects.all().delete()
+        row = self._change(action="emergency_close", target=today, day_type="休業日", nonce=uuid4().hex, before_open=True)
+        self.assertEqual(row.day_type, "休業日")
+
+    def _make_observation_for_today(self, user):
+        activity = ActivityRecord.objects.create(
+            facility_user=user,
+            activity_master=ActivityMaster.objects.create(activity_name="観察活動", activity_category="体操"),
+            recorder=self.staff, attendance="参加",
+        )
+        return ActivityObservationRecord.objects.create(
+            activity_record=activity, recorder=self.staff, record_category="様子・反応",
+            content="観察", publish_status="非公開",
+        )
+
+    def test_t07_photo_capture_date_and_tag_removal_guard(self):
+        from django.utils import timezone as djtz
+        from core.services.facility_calendar import FacilityCalendarError
+        user = FacilityUser.objects.create(
+            full_name="写真利用者", name_kana="シャシン", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today - timedelta(days=2),
+        )
+        photo = Photo.objects.create(recorder=self.staff, photo_category="一般写真", file_reference="photos/test.jpg",
+                                     captured_at=djtz.make_aware(datetime.combine(self.today, datetime.min.time())))
+        Photo.objects.filter(pk=photo.pk).update(created_at=djtz.now() - timedelta(days=1))
+        tag = PhotoFacilityUserRelation.objects.create(photo=photo, facility_user=user)
+        with self.assertRaises(FacilityCalendarError):
+            self._change(action="emergency_close", target=self.today, day_type="休業日", nonce=uuid4().hex, before_open=True)
+        tag.delete()
+        row = self._change(action="emergency_close", target=self.today, day_type="休業日", nonce=uuid4().hex, before_open=True)
+        self.assertIsNotNone(row)
+
+    def test_t07_photo_created_date_is_used_when_capture_time_is_missing(self):
+        from core.services.facility_calendar import FacilityCalendarError
+        user = FacilityUser.objects.create(
+            full_name="撮影日時なし利用者", name_kana="サツエイジナシ", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today - timedelta(days=2),
+        )
+        photo = Photo.objects.create(recorder=self.staff, photo_category="一般写真", file_reference="photos/fallback.jpg")
+        PhotoFacilityUserRelation.objects.create(photo=photo, facility_user=user)
+        with self.assertRaises(FacilityCalendarError):
+            self._change(action="emergency_close", target=self.today, day_type="休業日", nonce=uuid4().hex, before_open=True)
+
+    def test_t08_audit_failure_rolls_back_and_nonce_prevents_replay(self):
+        from core.services.facility_calendar import FacilityCalendarError
+        target = self.today + timedelta(days=6)
+        nonce = uuid4().hex
+        with patch("core.services.facility_calendar.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(FacilityCalendarError):
+                self._change(target=target, nonce=nonce)
+        self.assertFalse(FacilityCalendar.objects.filter(target_date=target).exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.31").exists())
+        row = self._change(target=target, nonce=nonce)
+        with self.assertRaises(FacilityCalendarError):
+            self._change(target=target, nonce=nonce)
+        self.assertEqual(FacilityCalendar.objects.filter(target_date=target).count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.31", target_record_id=str(row.pk)).count(), 1)
+
+    def test_t08_emergency_remove_restores_regular_closed_day(self):
+        weekday_field = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[self.today.weekday()]
+        operation = FacilityOperationVersion.objects.get()
+        setattr(operation, weekday_field, "休業")
+        operation.save(update_fields=(weekday_field,))
+        row = FacilityCalendar.objects.create(target_date=self.today, day_type="臨時営業日")
+        self._change(action="emergency_remove", target=self.today, source=self.today,
+                     nonce=uuid4().hex, before_open=True, reason="営業開始前に取消")
+        self.assertFalse(FacilityCalendar.objects.filter(pk=row.pk).exists())
+        history = OperationHistory.objects.get(target_entity="No.31", target_record_id=str(row.pk))
+        self.assertEqual(history.operation_type, OperationHistory.OperationType.DELETE)
+        self.assertIsNone(history.change_details["after"])
+
+    def test_t09_screen_exposes_filters_permissions_and_calendar_summary(self):
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/calendar-exceptions/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "登録済み例外一覧")
+        self.assertContains(response, "祝日情報未確認")
+        self.assertContains(self.client.get("/staff/"), "臨時営業・休業日設定")
+
+    def test_v18_2_01_emergency_close_rejects_unchecked_before_open_confirmation(self):
+        from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
+
+        for index, before_open in enumerate((False, None)):
+            with self.subTest(before_open=before_open):
+                kwargs = {}
+                if before_open is not None:
+                    kwargs["before_open"] = before_open
+                with self.assertRaises(FacilityCalendarError):
+                    change_calendar_exception(
+                        self.request, action="emergency_close", target_date=self.today,
+                        nonce=f"v18-2-01-{index}-{uuid4().hex}", reason="確認済み",
+                        confirm_change=True, **kwargs,
+                    )
+                self.assertFalse(FacilityCalendar.objects.filter(target_date=self.today).exists())
+                self.assertFalse(OperationHistory.objects.filter(target_entity="No.31").exists())
+
+
+class FacilityCalendarConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.today = django_timezone.localdate()
+        self.role = PermissionRole.objects.create(
+            role_name="施設カレンダー競合", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-CALCONCUR001", password="Facility-Calendar-Concurrency-Password-1",
+            permission_role=self.role, full_name="競合職員", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED, credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.role, business_function="CALENDAR_EXCEPTION",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW", delete_permission="ALLOW",
+            confirm_permission="NOT_APPLICABLE", publish_permission="NOT_APPLICABLE", manage_permission="ALLOW",
+        )
+        FacilityOperationVersion.objects.create(
+            effective_date=self.today - timedelta(days=30), sunday="営業", monday="営業", tuesday="営業",
+            wednesday="営業", thursday="営業", friday="営業", saturday="営業", holiday_policy="原則営業",
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.role, business_function="WATER_RECORD",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="DENY",
+            delete_permission="DENY", confirm_permission="NOT_APPLICABLE",
+            publish_permission="NOT_APPLICABLE", manage_permission="NOT_APPLICABLE",
+        )
+        self.facility_user = FacilityUser.objects.create(
+            full_name="休業競合対象者", name_kana="キュウギョウキョウゴウ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today,
+        )
+        SystemSetting.objects.create(
+            setting_code="WATER_CUP_STANDARD_ML", setting_name="水分1杯の標準換算量",
+            setting_category="水分", setting_value="200", value_type="整数", unit="mL", is_active=True,
+        )
+
+    def test_t08_concurrent_same_nonce_calendar_posts_commit_once(self):
+        from types import SimpleNamespace
+        from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
+        target = self.today + timedelta(days=3)
+        nonce = uuid4().hex
+        barrier = threading.Barrier(2)
+        outcomes = []
+        outcome_lock = threading.Lock()
+
+        def submit():
+            close_old_connections()
+            try:
+                worker = SystemUser.objects.get(pk=self.staff.pk)
+                barrier.wait(timeout=10)
+                change_calendar_exception(
+                    SimpleNamespace(user=worker), action="create", target_date=target,
+                    day_type="休業日", name_reason="競合", remarks="", nonce=nonce, confirm_change=True,
+                )
+                result = "saved"
+            except FacilityCalendarError:
+                result = "rejected"
+            except Exception as exc:
+                result = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with outcome_lock:
+                outcomes.append(result)
+
+        threads = [threading.Thread(target=submit) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(outcomes.count("saved"), 1, outcomes)
+        self.assertEqual(outcomes.count("rejected"), 1, outcomes)
+        self.assertEqual(FacilityCalendar.objects.filter(target_date=target).count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.31").count(), 1)
+
+    def test_v18_2_02_committed_record_is_detected_by_later_emergency_close(self):
+        from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
+        from core.services.water_records import issue_water_cup_token, register_water_cup
+
+        target = self.today
+        register_water_cup(
+            SimpleNamespace(user=self.staff), self.facility_user.pk,
+            issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk),
+        )
+        self.assertEqual(WaterRecord.objects.filter(created_at__date=target).count(), 1)
+        with self.assertRaises(FacilityCalendarError):
+            change_calendar_exception(
+                SimpleNamespace(user=self.staff), action="emergency_close", target_date=target,
+                nonce=uuid4().hex, reason="記録登録後の確認", confirm_change=True, before_open=True,
+            )
+        self.assertFalse(FacilityCalendar.objects.filter(target_date=target).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.31").count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.20").count(), 1)
+
+    def test_v18_2_03_record_registration_after_committed_emergency_close_does_not_conflict(self):
+        from threading import Event, Thread
+        from core.services.facility_calendar import change_calendar_exception
+        from core.services.water_records import issue_water_cup_token, register_water_cup
+
+        target = self.today
+        close_has_parent_locks = Event()
+        allow_close_check = Event()
+        record_attempts_parent_lock = Event()
+        close_outcomes = []
+        record_outcomes = []
+        worker_errors = []
+        request_token = issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk)
+
+        def close_execute_wrapper(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            if "select" in sql.lower() and "for update" in sql.lower() and "core_facilityuser" in sql.lower():
+                close_has_parent_locks.set()
+                if not allow_close_check.wait(10):
+                    raise AssertionError("close test gate timed out")
+            return result
+
+        def record_execute_wrapper(execute, sql, params, many, context):
+            if "select" in sql.lower() and "for update" in sql.lower() and "core_facilityuser" in sql.lower():
+                record_attempts_parent_lock.set()
+            return execute(sql, params, many, context)
+
+        def close_worker():
+            close_old_connections()
+            try:
+                user = SystemUser.objects.get(pk=self.staff.pk)
+                with connection.execute_wrapper(close_execute_wrapper):
+                    change_calendar_exception(
+                        SimpleNamespace(user=user), action="emergency_close", target_date=target,
+                        nonce=uuid4().hex, reason="開始前の確認", confirm_change=True, before_open=True,
+                    )
+                close_outcomes.append("saved")
+            except Exception as exc:
+                worker_errors.append(("close", exc))
+            finally:
+                close_old_connections()
+
+        def record_worker():
+            close_old_connections()
+            try:
+                user = SystemUser.objects.get(pk=self.staff.pk)
+                with connection.execute_wrapper(record_execute_wrapper):
+                    register_water_cup(SimpleNamespace(user=user), self.facility_user.pk, request_token)
+                record_outcomes.append("saved")
+            except Exception as exc:
+                record_outcomes.append(f"rejected:{type(exc).__name__}")
+            finally:
+                close_old_connections()
+
+        close_thread = Thread(target=close_worker)
+        record_thread = Thread(target=record_worker)
+        close_thread.start()
+        self.assertTrue(close_has_parent_locks.wait(10), "emergency-close did not reach the No.4 lock boundary")
+        record_thread.start()
+        self.assertTrue(record_attempts_parent_lock.wait(10), "record registration did not attempt the shared No.4 lock")
+        allow_close_check.set()
+        close_thread.join(timeout=15)
+        record_thread.join(timeout=15)
+
+        self.assertFalse(close_thread.is_alive(), "emergency-close worker did not finish")
+        self.assertFalse(record_thread.is_alive(), "record-registration worker did not finish")
+        self.assertEqual(worker_errors, [])
+        closed = FacilityCalendar.objects.filter(target_date=target, day_type=FacilityCalendar.DayType.CLOSED).exists()
+        water_record_exists = WaterRecord.objects.filter(created_at__date=target).exists()
+        no31_histories = OperationHistory.objects.filter(target_entity="No.31").count()
+        no20_histories = OperationHistory.objects.filter(target_entity="No.20").count()
+        self.assertFalse(
+            closed and water_record_exists,
+            "No.4ロック解放後に水分記録が登録され、当日休業状態と禁止対象記録が併存しました。"
+            f" close={close_outcomes}, record={record_outcomes}, No.31履歴={no31_histories},"
+            f" No.20履歴={no20_histories}",
+        )
+        self.assertEqual(close_outcomes, ["saved"])
+        self.assertEqual(record_outcomes, ["rejected:WaterRecordOperationError"])
+        self.assertEqual(no31_histories, 1)
+        self.assertEqual(no20_histories, 0)
 
 
 class DatabaseConstraintTests(TestCase):
@@ -4474,6 +4981,15 @@ class WaterRecordViewTests(TestCase):
         record.refresh_from_db()
         self.assertEqual(record.cup_ml, 200)
 
+    def test_no20_registration_is_rejected_on_same_day_closure_without_history(self):
+        from core.services.water_records import WaterRecordOperationError, issue_water_cup_token, register_water_cup
+        FacilityCalendar.objects.create(target_date=django_timezone.localdate(), day_type=FacilityCalendar.DayType.CLOSED)
+        token = issue_water_cup_token(actor_id=self.staff.pk, facility_user_id=self.facility_user.pk)
+        with self.assertRaises(WaterRecordOperationError):
+            register_water_cup(SimpleNamespace(user=self.staff), self.facility_user.pk, token)
+        self.assertFalse(WaterRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.20").exists())
+
     def test_no20_has_exactly_twelve_approved_attributes_and_fk_delete_protection(self):
         from django.db.models import BigAutoField
 
@@ -4827,6 +5343,15 @@ class HealthMeasurementTests(TestCase):
         self.assertEqual(len({row.change_details["request_nonce"] for row in audit_rows}), 1)
         measurement_audit = next(row for row in audit_rows if row.target_entity == "No.17")
         self.assertEqual(measurement_audit.change_details["after"]["temperature"], "36.5")
+
+    def test_no16_no17_registration_is_rejected_on_same_day_closure_without_history(self):
+        FacilityCalendar.objects.create(target_date=self.target_date, day_type=FacilityCalendar.DayType.CLOSED)
+        response = self._post(fields={"systolic_blood_pressure": "120", "diastolic_blood_pressure": "80"})
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("result=error", response.url)
+        self.assertFalse(HealthRecord.objects.exists())
+        self.assertFalse(HealthMeasurementRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.16", "No.17")).exists())
 
     def test_repeat_measurements_share_no16_and_keep_confirmed_values_unchanged(self):
         self._post()
@@ -5769,6 +6294,17 @@ class MealRecordTests(TestCase):
         self.assertEqual(audit.operation_type, "登録")
         self.assertEqual(audit.actor, self.staff)
 
+    def test_no19_registration_is_rejected_on_same_day_closure_without_history(self):
+        from core.services.meal_records import MealRecordOperationError
+        today = django_timezone.localdate()
+        menu = MealMenu.objects.create(target_date=today, meal_type=MealMenu.MealType.LUNCH,
+                                       menu_content="休業日のテスト献立")
+        FacilityCalendar.objects.create(target_date=today, day_type=FacilityCalendar.DayType.CLOSED)
+        with self.assertRaises(MealRecordOperationError):
+            self._create(meal_menu=menu)
+        self.assertFalse(MealRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.19").exists())
+
     def test_snack_forces_side_to_not_served(self):
         snack = MealMenu.objects.create(
             target_date=self.target_date, meal_type=MealMenu.MealType.SNACK, menu_content="架空のおやつ",
@@ -6024,6 +6560,14 @@ class InsightRecordTests(TestCase):
             self.request, token=token, record_category=category,
             meal_menu_id=menu.pk if menu else None, content=content,
         )
+
+    def test_no23_registration_is_rejected_on_same_day_closure_without_history(self):
+        from core.services.insight_records import InsightOperationError
+        FacilityCalendar.objects.create(target_date=self.target_date, day_type=FacilityCalendar.DayType.CLOSED)
+        with self.assertRaises(InsightOperationError):
+            self._create(category="その他")
+        self.assertFalse(OtherRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.23").exists())
 
     def _record_token(self, record, operation):
         from core.services.insight_records import issue_insight_record_token
@@ -6749,6 +7293,14 @@ class ActivityRecordTests(TestCase):
             attendance=attendance, supplement=supplement,
         ))
 
+    def test_no21_registration_is_rejected_on_same_day_closure_without_history(self):
+        from core.services.activity_records import ActivityRecordOperationError
+        FacilityCalendar.objects.create(target_date=self.today, day_type=FacilityCalendar.DayType.CLOSED)
+        with self.assertRaises(ActivityRecordOperationError):
+            self._create()
+        self.assertFalse(ActivityRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.21").exists())
+
     def test_no21_has_exactly_nine_attributes_and_xor_database_constraint(self):
         self.assertEqual({field.name for field in ActivityRecord._meta.fields}, {
             "id", "facility_user", "activity_plan", "activity_master", "recorder", "attendance",
@@ -6994,6 +7546,27 @@ class ActivityObservationTests(TestCase):
         observation = self._create()
         self.assertEqual(observation.activity_record.activity_plan_id, self.plan.pk)
         self.assertIsNone(observation.activity_record.activity_master_id)
+
+    def test_no21_parent_blocks_same_day_closure_before_no22_registration(self):
+        from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
+        FunctionPermission.objects.create(
+            permission_role=self.role, business_function="CALENDAR_EXCEPTION",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW", delete_permission="ALLOW",
+            confirm_permission="NOT_APPLICABLE", publish_permission="NOT_APPLICABLE", manage_permission="ALLOW",
+        )
+        FacilityOperationVersion.objects.create(
+            effective_date=self.today - timedelta(days=30), sunday="営業", monday="営業", tuesday="営業",
+            wednesday="営業", thursday="営業", friday="営業", saturday="営業", holiday_policy="原則営業",
+        )
+        with self.assertRaises(FacilityCalendarError):
+            change_calendar_exception(
+                self.request, action="emergency_close", target_date=self.today,
+                nonce=uuid4().hex, reason="No.21親レコード保護確認", confirm_change=True, before_open=True,
+            )
+        observation = self._create()
+        self.assertIsNotNone(observation.pk)
+        self.assertFalse(FacilityCalendar.objects.filter(target_date=self.today).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.22").count(), 1)
 
     def test_t02_unplanned_no5_to_no21_to_no22_parent_chain(self):
         parent = ActivityRecord.objects.create(
@@ -7544,6 +8117,23 @@ class PhotoManagementTests(TestCase):
             add_photo_tag(self.request, photo_id=photo.pk,
                           token=self._operation_token(photo, "tag_add"), facility_user_id=self.user_a.pk)
         self.assertEqual(photo.facility_user_relations.count(), 1)
+
+    def test_no24_tagged_creation_and_later_no25_tagging_are_blocked_on_same_day_closure(self):
+        from core.services.photos import PhotoOperationError, add_photo_tag
+        FacilityCalendar.objects.create(target_date=django_timezone.localdate(), day_type=FacilityCalendar.DayType.CLOSED)
+        with self.assertRaises(PhotoOperationError):
+            self._create(users=(self.user_a,))
+        self.assertFalse(Photo.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.24", "No.25")).exists())
+
+        untagged = self._create()
+        self.assertEqual(untagged.facility_user_relations.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.24").count(), 1)
+        with self.assertRaises(PhotoOperationError):
+            add_photo_tag(self.request, photo_id=untagged.pk,
+                          token=self._operation_token(untagged, "tag_add"), facility_user_id=self.user_a.pk)
+        self.assertEqual(untagged.facility_user_relations.count(), 0)
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.25").exists())
 
     def test_t05_tag_removal_only_removes_selected_relation(self):
         from core.services.photos import remove_photo_tag

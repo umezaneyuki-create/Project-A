@@ -8,7 +8,7 @@ from django.core import signing
 from django.db import DatabaseError, connection, transaction
 from django.utils import timezone
 
-from core.models import FacilityUser, OperationHistory, SystemSetting, SystemUser, WaterRecord
+from core.models import FacilityCalendar, FacilityUser, OperationHistory, SystemSetting, SystemUser, WaterRecord
 from core.services.facility_operations import WATER_CUP_ML_CODE, WATER_SETTING_LOCK_ID
 from core.services.facility_user_management import derive_facility_user_status
 from core.services.staff_permissions import has_staff_permission
@@ -132,6 +132,9 @@ def register_water_cup(request, facility_user_id, request_token):
             today = timezone.localdate()
             if derive_facility_user_status(facility_user, today) != "利用中":
                 raise WaterRecordOperationError("本日のNo.4利用可能期間外のため、水分を記録できません。")
+            if FacilityCalendar.objects.filter(
+                    target_date=today, day_type=FacilityCalendar.DayType.CLOSED).exists():
+                raise WaterRecordOperationError("施設が当日休業のため、水分を記録できません。")
 
             setting = SystemSetting.objects.filter(setting_code=WATER_CUP_ML_CODE).first()
             if setting is None:

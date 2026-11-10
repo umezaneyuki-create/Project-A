@@ -5,7 +5,7 @@ from django.core.validators import FileExtensionValidator
 from django.core.validators import RegexValidator
 from django.utils import timezone
 
-from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, SystemUser, VisitPlanChange, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, SystemUser, VisitPlanChange, WeeklyPlanVersion
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
 
 
@@ -179,6 +179,26 @@ class VisitPlanChangeForm(forms.Form):
                         VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE) and bathing:
             self.add_error("bathing_preference", "欠席では入浴希望を入力できません。")
         return cleaned
+
+
+class FacilityCalendarForm(forms.Form):
+    action = forms.CharField(widget=forms.HiddenInput())
+    target_date = forms.DateField(label="対象日", widget=forms.DateInput(attrs={"type": "date"}))
+    source_date = forms.DateField(widget=forms.HiddenInput(), required=False)
+    day_type = forms.ChoiceField(label="日区分", choices=FacilityCalendar.DayType.choices)
+    name_reason = forms.CharField(label="名称・理由", required=False, widget=forms.Textarea(attrs={"rows": 2}))
+    remarks = forms.CharField(label="備考", required=False, widget=forms.Textarea(attrs={"rows": 2}))
+    nonce = forms.CharField(widget=forms.HiddenInput())
+    expected = forms.CharField(widget=forms.HiddenInput(), required=False)
+    reason = forms.CharField(label="操作理由", required=False, widget=forms.Textarea(attrs={"rows": 2}))
+    confirm_change = forms.BooleanField(label="対象と変更内容を確認しました", required=False)
+    before_open = forms.BooleanField(label="本日の営業開始前であることを確認しました", required=False)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.is_bound:
+            import uuid
+            self.initial.setdefault("nonce", uuid.uuid4().hex)
 
 
 class StaffRoleListForm(forms.Form):

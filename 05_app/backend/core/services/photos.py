@@ -12,7 +12,7 @@ from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from PIL import Image, UnidentifiedImageError
 
-from core.models import FacilityUser, OperationHistory, Photo, PhotoFacilityUserRelation, SystemUser
+from core.models import FacilityCalendar, FacilityUser, OperationHistory, Photo, PhotoFacilityUserRelation, SystemUser
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -201,6 +201,10 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
             users = list(FacilityUser.objects.select_for_update().filter(pk__in=facility_user_ids).order_by("pk"))
             if len(users) != len(facility_user_ids):
                 raise PhotoOperationError("関連利用者を確認できません。")
+            photo_date = timezone.localdate(captured_at) if captured_at is not None else timezone.localdate()
+            if users and photo_date == timezone.localdate() and FacilityCalendar.objects.filter(
+                    target_date=photo_date, day_type=FacilityCalendar.DayType.CLOSED).exists():
+                raise PhotoOperationError("施設が当日休業のため、利用者に関連付けた写真を登録できません。")
             photo = Photo(recorder=actor, photo_category=Photo.Category.GENERAL,
                           comment=(comment or "").strip(), captured_at=captured_at)
             stored_name = f"photos/{timezone.now():%Y/%m}/{uuid4().hex}{extension}"
@@ -321,6 +325,10 @@ def add_photo_tag(request, *, photo_id, token, facility_user_id):
             _require_published_permissions(request, photo.pk)
             _lock(f"photo-tag:{photo.pk}:{facility_user_id}")
             user = FacilityUser.objects.select_for_update().get(pk=facility_user_id)
+            photo_date = timezone.localdate(photo.captured_at or photo.created_at)
+            if photo_date == timezone.localdate() and FacilityCalendar.objects.filter(
+                    target_date=photo_date, day_type=FacilityCalendar.DayType.CLOSED).exists():
+                raise PhotoOperationError("施設が当日休業のため、写真に利用者タグを追加できません。")
             if PhotoFacilityUserRelation.objects.filter(photo=photo, facility_user=user).exists():
                 raise PhotoOperationError("この利用者はすでに関連付けられています。")
             tag = PhotoFacilityUserRelation.objects.create(photo=photo, facility_user=user)

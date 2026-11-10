@@ -42,6 +42,7 @@
     </form>
   </nav>
   <h2>{{ target_date|date:'Y年m月d日（D）' }}{% if target_date == today %}（本日）{% endif %}</h2>
+  <p>施設営業状態：{{ operating_label }}{% if calendar_exception %}（施設カレンダー例外：{{ calendar_exception.day_type }}）{% endif %} <span class="muted">祝日情報未確認</span></p>
   {% if target_date == today %}<p class="muted">本日の画面を表示すると、当日分の未実行再判定を確認します。</p>{% endif %}
   <section aria-labelledby="attendance-title">
     <h2 id="attendance-title">通所予定一覧</h2>

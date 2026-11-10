@@ -12,6 +12,7 @@ from django.utils import timezone
 
 from core.models import (
     FacilityUser,
+    FacilityCalendar,
     HealthMeasurementRecord,
     HealthRecord,
     OperationHistory,
@@ -154,6 +155,9 @@ def register_health_measurement(request, facility_user_id, target_date, values, 
                 raise HealthRecordOperationError("対象の施設利用者を確認できません。") from exc
             if derive_facility_user_status(facility_user, target_date) != "利用中":
                 raise HealthRecordOperationError("対象日はNo.4の利用可能期間外のため、健康測定を記録できません。")
+            if (target_date == timezone.localdate() and FacilityCalendar.objects.filter(
+                    target_date=target_date, day_type=FacilityCalendar.DayType.CLOSED).exists()):
+                raise HealthRecordOperationError("施設が当日休業のため、健康測定を記録できません。")
 
             health_record = HealthRecord.objects.filter(facility_user=facility_user, target_date=target_date).first()
             created_health_record = health_record is None

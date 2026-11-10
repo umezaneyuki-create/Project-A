@@ -41,6 +41,7 @@ from core.views import (
     photo_list,
     photo_image,
     visit_schedule,
+    facility_calendar_exceptions,
 )
 
 
@@ -66,6 +67,7 @@ urlpatterns = [
     path("staff/activity-records/", activity_record_list, name="activity-record-list"),
     path("staff/activity-observations/", activity_observation_list, name="activity-observation-list"),
     path("staff/visit-schedule/", visit_schedule, name="visit-schedule"),
+    path("staff/calendar-exceptions/", facility_calendar_exceptions, name="facility-calendar-exceptions"),
     path("staff/photos/", photo_list, name="photo-list"),
     path("staff/photos/<int:photo_id>/image/", photo_image, name="photo-image"),
     path("staff/logout/", staff_logout, name="staff-logout"),
