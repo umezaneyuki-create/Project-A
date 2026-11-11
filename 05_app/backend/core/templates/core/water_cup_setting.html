@@ -7,4 +7,5 @@
 <p>未設定の項目は判定しません。設定を変更すると当日の表示が再判定されますが、測定値・確定値・確認状態は変更されません。</p>
 <ul>{% for field, value in health_values.items %}<li>{{ field }}：{% if value %}{{ value }}{% else %}未設定{% endif %}</li>{% endfor %}</ul>
 {% if can_manage_settings %}<form method="post">{% csrf_token %}<input type="hidden" name="setting_action" value="health">{{ health_form.as_p }}<button type="submit">健康基準値を保存</button></form>{% endif %}</section>
+{% if can_view_bath_slot_settings %}<p><a href="{% url 'bath-slot-settings' %}">入浴枠設定を開く</a></p>{% endif %}
 <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p></main></body></html>

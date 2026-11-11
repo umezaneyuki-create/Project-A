@@ -5,6 +5,7 @@ from django.db.models import F, Q, Value
 from django.db.models.functions import Trim
 from django.db.models.lookups import Exact
 from django.utils import timezone
+from uuid import uuid4
 
 from .managers import SystemUserManager
 from .photo_storage import private_photo_storage
@@ -700,6 +701,182 @@ class SystemSetting(models.Model):
         verbose_name_plural = "システム設定"
 
 
+class BathSlot(models.Model):
+    """No.35: immutable slot rows grouped by a generated settings version."""
+
+    class SlotType(models.TextChoices):
+        AM = "午前", "午前"
+        PM = "午後", "午後"
+        NONE = "区分なし", "区分なし"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="入浴枠設定ID")
+    setting_version_id = models.UUIDField(default=uuid4, db_index=True, verbose_name="設定版ID")
+    slot_number = models.PositiveIntegerField(verbose_name="枠番号")
+    start_time = models.TimeField(verbose_name="開始時刻")
+    end_time = models.TimeField(verbose_name="終了時刻")
+    slot_type = models.CharField(max_length=5, choices=SlotType.choices, verbose_name="入浴枠区分")
+    is_active = models.BooleanField(default=True, verbose_name="有効状態")
+    created_at = models.DateTimeField(auto_now_add=True, verbose_name="作成日時")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="更新日時")
+
+    class Meta:
+        verbose_name = "入浴枠設定"
+        verbose_name_plural = "入浴枠設定"
+        ordering = ("slot_number", "pk")
+        constraints = [
+            models.UniqueConstraint(fields=("setting_version_id", "slot_number"), name="core_bathslot_version_number_uniq"),
+            models.UniqueConstraint(fields=("setting_version_id", "start_time"), name="core_bathslot_version_start_uniq"),
+            models.CheckConstraint(condition=Q(slot_number__gte=1), name="core_bathslot_number_positive"),
+            models.CheckConstraint(condition=Q(start_time__lt=F("end_time")), name="core_bathslot_time_order"),
+            models.CheckConstraint(condition=Q(slot_type__in=("午前", "午後", "区分なし")), name="core_bathslot_type_values"),
+        ]
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        if self.start_time and self.end_time and self.start_time >= self.end_time:
+            raise ValidationError({"end_time": "終了時刻は開始時刻より後にしてください。"})
+
+
+class BathPlan(TimestampedModel):
+    """No.10: per-day assignment overlay on immutable No.35 bath slots."""
+
+    id = models.BigAutoField(primary_key=True, verbose_name="日別入浴予定ID")
+    target_date = models.DateField(verbose_name="対象日")
+    bath_slot = models.ForeignKey(
+        BathSlot, on_delete=models.PROTECT, related_name="daily_plans", verbose_name="入浴枠設定ID"
+    )
+    facility_user = models.ForeignKey(
+        FacilityUser, null=True, blank=True, on_delete=models.PROTECT,
+        related_name="bath_plans", verbose_name="施設利用者ID"
+    )
+    assigned_staff = models.ForeignKey(
+        "SystemUser", null=True, blank=True, on_delete=models.PROTECT,
+        related_name="assigned_bath_plans", verbose_name="担当職員ID"
+    )
+
+    class Meta:
+        verbose_name = "日別入浴予定"
+        verbose_name_plural = "日別入浴予定"
+        ordering = ("bath_slot__slot_number", "pk")
+        constraints = [
+            models.UniqueConstraint(fields=("target_date", "bath_slot"), name="core_bathplan_day_slot_uniq"),
+            models.UniqueConstraint(fields=("target_date", "facility_user"), condition=Q(facility_user__isnull=False), name="core_bathplan_day_user_uniq"),
+            models.CheckConstraint(condition=Q(facility_user__isnull=False) | Q(assigned_staff__isnull=False), name="core_bathplan_nonempty_assignment"),
+        ]
+
+
+class BathRecord(TimestampedModel):
+    """No.18: one bathing result for a single No.10 daily bath plan."""
+
+    class ImplementationStatus(models.TextChoices):
+        PERFORMED = "実施", "実施"
+        NOT_PERFORMED = "未実施", "未実施"
+
+    class SkinStatus(models.TextChoices):
+        NORMAL = "異常なし", "異常なし"
+        ABNORMAL = "異常あり", "異常あり"
+
+    class PublishStatus(models.TextChoices):
+        PUBLISHED = "公開", "公開"
+        PRIVATE = "非公開", "非公開"
+
+    class ConfirmationStatus(models.TextChoices):
+        UNCONFIRMED = "未確認", "未確認"
+        CONFIRMED = "確認済み", "確認済み"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="入浴記録ID")
+    bath_plan = models.OneToOneField(
+        BathPlan, on_delete=models.PROTECT, related_name="bath_record", verbose_name="日別入浴予定ID"
+    )
+    recorded_by = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, related_name="bath_records", verbose_name="記録職員ID"
+    )
+    implementation_status = models.CharField(
+        max_length=4, choices=ImplementationStatus, verbose_name="実施状態"
+    )
+    started_at = models.TimeField(null=True, blank=True, verbose_name="実施開始時刻")
+    ended_at = models.TimeField(null=True, blank=True, verbose_name="実施終了時刻")
+    not_performed_reason = models.TextField(blank=True, default="", verbose_name="未実施理由")
+    skin_status = models.CharField(max_length=4, choices=SkinStatus, null=True, blank=True, verbose_name="皮膚状態")
+    special_note = models.TextField(blank=True, default="", verbose_name="特記事項")
+    special_note_publish_status = models.CharField(
+        max_length=3, choices=PublishStatus, verbose_name="特記事項公開状態"
+    )
+    confirmation_status = models.CharField(
+        max_length=4, choices=ConfirmationStatus, default=ConfirmationStatus.UNCONFIRMED, verbose_name="確認状態"
+    )
+    confirmed_by = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="confirmed_bath_records", verbose_name="確認職員ID"
+    )
+    confirmed_at = models.DateTimeField(null=True, blank=True, verbose_name="確認日時")
+    confirmation_comment = models.TextField(blank=True, default="", verbose_name="確認コメント")
+    confirmation_comment_publish_status = models.CharField(
+        max_length=3, choices=PublishStatus, default=PublishStatus.PRIVATE, verbose_name="確認コメント公開状態"
+    )
+    recorded_at = models.DateTimeField(default=timezone.now, verbose_name="記録日時")
+
+    class Meta:
+        verbose_name = "入浴記録"
+        verbose_name_plural = "入浴記録"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(implementation_status__in=("実施", "未実施")),
+                name="core_bathrecord_status_values",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(implementation_status="実施", started_at__isnull=False, ended_at__isnull=False,
+                      not_performed_reason="")
+                    | Q(implementation_status="未実施", started_at__isnull=True, ended_at__isnull=True)
+                    & ~Exact(Trim("not_performed_reason"), Value(""))
+                ),
+                name="core_bathrecord_result_fields",
+            ),
+            models.CheckConstraint(
+                condition=Q(skin_status__isnull=True) | Q(skin_status__in=("異常なし", "異常あり")),
+                name="core_bathrecord_skin_values",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(skin_status__isnull=True) | ~Q(skin_status="異常あり")
+                    | ~Exact(Trim("special_note"), Value(""))
+                ),
+                name="core_bathrecord_abnormal_note_required",
+            ),
+            models.CheckConstraint(
+                condition=Q(special_note_publish_status__in=("公開", "非公開")),
+                name="core_bathrecord_note_publish_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(confirmation_status__in=("未確認", "確認済み")),
+                name="core_bathrecord_confirmation_values",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(confirmation_status="未確認", confirmed_by__isnull=True, confirmed_at__isnull=True)
+                    | Q(confirmation_status="確認済み", confirmed_by__isnull=False, confirmed_at__isnull=False)
+                ),
+                name="core_bathrecord_confirmation_fields",
+            ),
+            models.CheckConstraint(
+                condition=Q(confirmation_comment_publish_status__in=("公開", "非公開")),
+                name="core_bathrecord_comment_publish_values",
+            ),
+        ]
+
+    @property
+    def requires_review(self):
+        """Derived attention state from DEC-038; it is deliberately not stored."""
+        return (
+            self.confirmation_status == self.ConfirmationStatus.UNCONFIRMED
+            and (
+                self.skin_status == self.SkinStatus.ABNORMAL
+                or bool((self.special_note or "").strip())
+            )
+        )
+
+
 class WaterRecord(models.Model):
     """No.20: one water provision or water-related note per record."""
 
@@ -1141,8 +1318,10 @@ class Photo(models.Model):
     recorder = models.ForeignKey(
         "SystemUser", on_delete=models.PROTECT, related_name="photos", verbose_name="撮影・登録職員ID"
     )
-    # No.18 is intentionally deferred to work unit 19, where its physical FK
-    # model and bathing-record flow will be introduced.
+    bathing_record = models.ForeignKey(
+        "BathRecord", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="photos", verbose_name="入浴記録ID"
+    )
     photo_category = models.CharField(max_length=20, choices=Category, verbose_name="写真区分")
     file_reference = models.FileField(
         max_length=255, upload_to="photos/%Y/%m/", storage=private_photo_storage,

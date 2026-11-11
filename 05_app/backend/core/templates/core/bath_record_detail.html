@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入浴記録 | Project A</title></head>
+<body><main>
+  <p><a href="{% url 'bath-record-list' %}">本日の入浴一覧へ</a> · <a href="{% url 'staff-home' %}">職員ページへ</a></p>
+  <h1>入浴記録</h1><p>{{ plan.target_date|date:"Y年n月j日" }} · {{ plan.facility_user.full_name|default:"利用者未設定" }} · {{ plan.bath_slot.start_time|time:"H:i" }}〜{{ plan.bath_slot.end_time|time:"H:i" }}</p>
+  {% if message %}<p role="alert">{{ message }}</p>{% endif %}
+  {% if record %}
+    <dl><dt>入浴記録ID</dt><dd>{{ record.pk }}</dd><dt>No.10日別入浴予定ID</dt><dd>{{ plan.pk }}</dd><dt>対象利用者</dt><dd>{{ plan.facility_user.full_name }}</dd><dt>担当職員</dt><dd>{{ plan.assigned_staff.full_name|default:"未設定" }}</dd><dt>入浴枠</dt><dd>{{ plan.bath_slot.slot_number }}枠 · {{ plan.bath_slot.start_time|time:"H:i" }}〜{{ plan.bath_slot.end_time|time:"H:i" }}</dd><dt>実施状態</dt><dd>{{ record.implementation_status }}</dd><dt>実績時刻</dt><dd>{{ record.started_at|time:"H:i"|default:"－" }}〜{{ record.ended_at|time:"H:i"|default:"－" }}</dd><dt>未実施理由</dt><dd>{{ record.not_performed_reason|default:"－" }}</dd><dt>皮膚状態</dt><dd>{{ record.skin_status|default:"－" }}</dd><dt>特記事項</dt><dd>{{ record.special_note|default:"－" }}</dd><dt>記録職員</dt><dd>{{ record.recorded_by.full_name }}</dd><dt>確認状態</dt><dd>{{ record.confirmation_status }}{% if record.requires_review %}（要確認）{% endif %}</dd><dt>確認職員・日時</dt><dd>{{ record.confirmed_by.full_name|default:"－" }} · {{ record.confirmed_at|date:"Y-m-d H:i"|default:"－" }}</dd><dt>特記事項公開状態</dt><dd>{{ record.special_note_publish_status }}</dd><dt>確認コメント</dt><dd>{{ record.confirmation_comment|default:"－" }}（{{ record.confirmation_comment_publish_status }}）</dd></dl>
+    {% if can_create_photo %}<p><a href="{% url 'photo-list' %}?bathing_record_id={{ record.pk }}">入浴・皮膚状態写真を登録</a></p>{% endif %}
+    {% if bath_photos %}<h2>関連する入浴・皮膚状態写真</h2><ul>{% for photo in bath_photos %}<li><a href="{% url 'photo-image' photo.pk %}">写真 {{ photo.pk }}</a> · {{ photo.captured_at|date:"Y-m-d H:i"|default:"撮影日時未登録" }}</li>{% endfor %}</ul>{% endif %}
+  {% endif %}
+  {% if form and not record and permissions.create %}
+    <h2>新規登録</h2><p>特記事項の公開初期値は設定から自動適用されます。確認状態は未確認、確認コメントは非公開で作成されます。</p>
+    <form method="post">{% csrf_token %}<input type="hidden" name="action" value="create">{{ form.as_p }}<button type="submit">記録する</button></form>
+  {% elif form and can_correct %}
+    <h2>訂正</h2><form method="post">{% csrf_token %}<input type="hidden" name="action" value="edit">{{ form.as_p }}<button type="submit">訂正を保存</button></form>
+  {% endif %}
+  {% if record and permissions.confirm and record.confirmation_status == "未確認" %}
+    <h2>確認・確定</h2><form method="post">{% csrf_token %}<input type="hidden" name="action" value="confirm"><label>確認コメント（非公開）<textarea name="confirmation_comment" rows="2">{{ record.confirmation_comment }}</textarea></label><button type="submit">確認済みにする</button></form>
+  {% endif %}
+  {% if record and permissions.publish %}
+    <h2>特記事項の公開状態</h2><form method="post">{% csrf_token %}<input type="hidden" name="action" value="publish">{{ publish_form.as_p }}<p>確認コメントは非公開固定です。</p><button type="submit">公開状態を保存</button></form>
+  {% endif %}
+  {% if record and permissions.delete %}
+    <h2>誤記録の削除</h2><form method="post">{% csrf_token %}<input type="hidden" name="action" value="delete">{{ delete_form.as_p }}<button type="submit">理由を記録して削除</button></form>
+  {% endif %}
+</main></body></html>

@@ -104,6 +104,9 @@
       <h3>④-B システムアカウント情報</h3><p>{{ account_status }}</p>
       <p>家族・本人アカウントの登録・発行は今回の対象外です。</p>
     </section>
+    {% if bath_history %}<section id="bath-history"><h2>入浴記録（過去）</h2><ul>{% for record in bath_history %}
+      <li>{{ record.bath_plan.target_date|date:"Y-m-d" }} · {{ record.bath_plan.bath_slot.start_time|time:"H:i" }} · {{ record.implementation_status }} · 確認 {{ record.confirmation_status }} · <a href="{% url 'bath-record-detail' record.pk %}">詳細・訂正・削除</a></li>
+    {% endfor %}</ul></section>{% endif %}
   {% endif %}
 </main>
 </body>

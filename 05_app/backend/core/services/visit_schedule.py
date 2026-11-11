@@ -8,6 +8,7 @@ from django.utils import timezone
 
 from core.models import (
     FacilityUser,
+    BathRecord,
     OperationHistory,
     SystemLog,
     SystemUser,
@@ -263,6 +264,12 @@ def create_visit_change(request, *, facility_user_id, target_date, category, app
     try:
         with transaction.atomic():
             actor = _staff_actor(request, "create")
+            if target_date == timezone.localdate():
+                from core.services.bath_plans import BathPlanError, lock_day
+                try:
+                    lock_day(target_date)
+                except BathPlanError as exc:
+                    raise VisitScheduleOperationError(str(exc)) from exc
             facility_user = _lock_facility_user(facility_user_id)
             if derive_facility_user_status(facility_user, target_date) != "利用中":
                 raise VisitScheduleOperationError("対象日は利用可能期間外です。")
@@ -283,8 +290,10 @@ def create_visit_change(request, *, facility_user_id, target_date, category, app
             elif category == VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE:
                 if target_date != timezone.localdate():
                     raise VisitScheduleOperationError("当日欠席は本日分に限ります。")
-                # No.18 exists only in the logical design. The approved No.18->No.10
-                # guard remains pending its required 19th-work-unit integration.
+                if BathRecord.objects.filter(
+                    bath_plan__target_date=target_date, bath_plan__facility_user=facility_user,
+                ).exists():
+                    raise VisitScheduleOperationError("入浴記録があるため、当日欠席へ変更できません。")
             elif category == VisitPlanChange.ChangeCategory.CONTENT_CHANGE:
                 pass
             else:
@@ -309,6 +318,20 @@ def create_visit_change(request, *, facility_user_id, target_date, category, app
             )
             _write_history(change=change, operation=OperationHistory.OperationType.CREATE,
                            before=None, after=_snapshot(change), actor=actor)
+            if target_date == timezone.localdate() and (
+                category == VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE
+                or (category == VisitPlanChange.ChangeCategory.CONTENT_CHANGE
+                    and bathing_preference == VisitPlanChange.BathingPreference.NO)
+            ):
+                from core.services.bath_plans import release_user_assignment
+                try:
+                    release_user_assignment(
+                        target_date, facility_user, actor=actor,
+                        reason=("No.9当日欠席に伴う利用者割当解除" if category == VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE
+                                else "No.9入浴希望なしへの変更に伴う利用者割当解除"),
+                    )
+                except Exception as exc:
+                    raise VisitScheduleOperationError("No.9と日別入浴予定の整合処理に失敗しました。変更は取り消されました。") from exc
             return change
     except IntegrityError as exc:
         raise VisitScheduleOperationError("同じ変更が同時に登録されました。最新の一覧を確認してください。") from exc

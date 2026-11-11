@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入浴予定管理 | Project A</title></head>
+<body>
+<main>
+  <h1>入浴予定管理</h1>
+  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
+  <form method="get" action="{% url 'bath-plan-day' %}">
+    {{ form.target_date.label_tag }} {{ form.target_date }} {{ form.target_date.errors }}
+    <button type="submit">対象日を表示</button>
+  </form>
+  <p>過去日は参照、当日は割当編集、未来日は入浴希望候補の確認を行います。</p>
+</main>
+</body>
+</html>

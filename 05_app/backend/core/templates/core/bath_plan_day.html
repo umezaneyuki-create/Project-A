@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>日別入浴予定 | Project A</title>
+  <style>
+    body{font-family:system-ui,sans-serif;margin:1rem;color:#20252b;background:#f5f7f9}main{max-width:75rem;margin:auto}header,.tools{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap}table{width:100%;border-collapse:collapse;background:white}th,td{padding:.55rem;border:1px solid #ccd4da;text-align:left}select,button{font:inherit;min-height:2.5rem;padding:.3rem}.notice{padding:.6rem;background:#fff4d6}.status{color:#175c36}
+  </style>
+</head>
+<body><main>
+  <header><h1>日別入浴予定</h1><a href="{% url 'staff-home' %}">職員ページへ戻る</a><a href="{% url 'bath-plan-calendar' %}">日付選択</a></header>
+  <nav class="tools"><a href="?date={{ target_date|date:'Y-m-d'|urlencode }}">更新</a><a href="?date={{ today|date:'Y-m-d' }}">今日</a></nav>
+  <form method="get" action="{% url 'bath-plan-day' %}"><label>対象日 <input type="date" name="date" value="{{ target_date|date:'Y-m-d' }}"></label><button>表示</button></form>
+  <p class="status" role="status">{{ message }}</p>
+  <h2>{{ target_date|date:'Y年m月d日' }}（{% if mode == 'past' %}過去日・参照{% elif mode == 'today' %}当日{% else %}未来日・候補参照{% endif %}）</h2>
+  {% if holiday_unconfirmed %}<p class="notice">祝日情報未確認のため、基本営業曜日による暫定判定を表示しています。</p>{% endif %}
+  {% if mode == 'past' %}
+    <p class="notice">過去日は参照専用です。No.18未実装のため、実施・未実施は表示しません。</p>
+    {% if rows %}<table><thead><tr><th>予定時刻</th><th>枠</th><th>利用者</th><th>担当職員</th></tr></thead><tbody>
+    {% for row in rows %}<tr><td>{{ row.slot.start_time|time:'H:i' }}〜{{ row.slot.end_time|time:'H:i' }}</td><td>{{ row.slot.slot_number }}（{{ row.slot.slot_type }}）</td><td>{{ row.user.full_name }}</td><td>{{ row.staff.full_name|default:'未設定' }}</td></tr>{% endfor %}
+    </tbody></table>{% else %}<p>保存済みの入浴予定はありません。</p>{% endif %}
+    <p>No.18実績およびNo.26連絡帳への接続は後続工程で行います。</p>
+  {% elif mode == 'future' %}
+    <p>未来日は候補の参照のみです。入浴枠への割当は当日になってから行います。</p>
+    <p>入浴希望候補 {{ candidates|length }}人</p>
+    <table><thead><tr><th>利用者</th><th>区分</th><th>入浴希望</th></tr></thead><tbody>
+    {% for candidate in candidates %}<tr><td>{{ candidate.name }}</td><td>{{ candidate.kind }}</td><td>{{ candidate.bathing_preference }}</td></tr>{% empty %}<tr><td colspan="3">候補者はいません。</td></tr>{% endfor %}
+    </tbody></table>
+    <p>基本利用 {{ basic_count }}人／追加利用 {{ additional_count }}人</p>
+  {% else %}
+    {% if can_edit_today %}
+    <p class="notice">No.18未実装のため、No.18作成済み枠の編集保護は19-3で接続します。</p>
+    <form method="post" id="bath-plan-form">
+      {% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+      <input type="hidden" name="planned_rows" id="planned-rows" value="">
+      <input type="hidden" name="state_token" value="{{ state_token }}">
+      <div class="tools">
+        <label><input type="checkbox" id="bulk-all"> 全件選択</label>
+        <label>選択枠の担当職員
+          <select id="bulk-staff"><option value="">未設定（担当解除）</option>{% for staff in active_staff_options %}<option value="{{ staff.pk }}">{{ staff.full_name }}</option>{% endfor %}</select>
+        </label><button type="button" id="apply-staff">選択枠へ仮反映</button>
+        <label><input type="checkbox" name="confirm_deletions" value="on"> 利用者・担当職員とも未設定となる枠の削除を確認</label>
+      </div>
+      <table><thead><tr><th>選択</th><th>枠</th><th>開始〜終了</th><th>利用者</th><th>担当職員</th></tr></thead><tbody>
+      {% for row in rows %}<tr data-slot-id="{{ row.slot.pk }}">
+        <td><input type="checkbox" class="bulk-target" aria-label="{{ row.slot.slot_number }}枠を一括設定対象にする"></td>
+        <td>{{ row.slot.slot_number }}（{{ row.slot.slot_type }}）</td><td>{{ row.slot.start_time|time:'H:i' }}〜{{ row.slot.end_time|time:'H:i' }}</td>
+        <td><select class="plan-user" aria-label="{{ row.slot.slot_number }}枠の利用者" {% if row.plan %}{% if not permissions.edit and not permissions.delete %}disabled{% endif %}{% elif not permissions.create %}disabled{% endif %}><option value="">未設定</option>{% for candidate in row.user_options %}<option value="{{ candidate.id }}" {% if row.plan.facility_user_id == candidate.id %}selected{% endif %}>{{ candidate.name }}（{{ candidate.kind }}）</option>{% endfor %}</select></td>
+        <td><select class="plan-staff" aria-label="{{ row.slot.slot_number }}枠の担当職員" {% if row.plan %}{% if not permissions.edit and not permissions.delete %}disabled{% endif %}{% elif not permissions.create %}disabled{% endif %}><option value="">未設定（担当解除）</option>{% for staff in staff_options %}<option value="{{ staff.pk }}" {% if row.plan.assigned_staff_id == staff.pk %}selected{% endif %}>{{ staff.display_name }}</option>{% endfor %}</select></td>
+      </tr>{% endfor %}
+      </tbody></table>
+      <p><button type="submit">確定</button> <button type="reset">やり直す</button></p>
+    </form>
+    <script>
+      const form=document.getElementById('bath-plan-form');
+      let changed=false;
+      form.addEventListener('change',()=>{changed=true;});
+      window.addEventListener('beforeunload',event=>{if(changed){event.preventDefault();event.returnValue='';}});
+      document.getElementById('apply-staff').addEventListener('click',()=>{
+        const value=document.getElementById('bulk-staff').value;
+        document.querySelectorAll('tr[data-slot-id]').forEach(row=>{
+          if(row.querySelector('.bulk-target').checked) row.querySelector('.plan-staff').value=value;
+        }); changed=true;
+      });
+      document.getElementById('bulk-all').addEventListener('change',event=>{
+        document.querySelectorAll('.bulk-target').forEach(box=>{if(!box.disabled) box.checked=event.target.checked;});
+      });
+      form.addEventListener('reset',()=>{setTimeout(()=>{changed=false;},0);});
+      form.addEventListener('submit',()=>{
+        const rows=[...document.querySelectorAll('tr[data-slot-id]')].map(row=>({
+          slot_id:Number(row.dataset.slotId),
+          facility_user_id:row.querySelector('.plan-user').value||null,
+          assigned_staff_id:row.querySelector('.plan-staff').value||null
+        }));
+        document.getElementById('planned-rows').value=JSON.stringify(rows);
+      });
+    </script>
+    {% else %}<p>当日割当を変更する権限がありません。</p>{% endif %}
+  {% endif %}
+</main></body></html>

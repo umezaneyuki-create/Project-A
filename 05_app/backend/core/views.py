@@ -66,11 +66,17 @@ from core.forms import (
     StaffRoleListForm,
     TemporaryPasswordChangeForm,
     WaterCupSettingForm,
+    BathSlotSettingForm,
+    BathPlanDateForm,
+    BathPlanSaveForm,
+    BathRecordForm,
+    BathRecordDeleteForm,
+    BathRecordPublishForm,
     WeeklyPlanInitialForm,
     WeeklyPlanReviewForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealRecord, OtherRecord
 from core.models import Photo
 from core.services.login_attempts import LoginResult, login_staff
@@ -129,6 +135,23 @@ from core.services.facility_operations import (
     save_health_thresholds,
 )
 from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
+from core.services.bath_slots import (
+    BathSlotOperationError,
+    active_slots,
+    confirm_settings as confirm_bath_slot_settings,
+    create_preview_token as create_bath_slot_preview,
+    current_values as current_bath_slot_values,
+)
+from core.services.bath_plans import (
+    BathPlanError, candidates_for_day as bath_plan_candidates,
+    day_display as bath_plan_day_display, issue_day_token as issue_bath_plan_token,
+    save_day_plan as save_bath_plan_day,
+)
+from core.services.bath_records import (
+    BathRecordError, change_publication as change_bath_record_publication,
+    confirm_record as confirm_bath_record, create_record as create_bath_record,
+    delete_record as delete_bath_record, edit_record as edit_bath_record,
+)
 from core.services.facility_user_management import (
     FacilityUserOperationError,
     applicable_weekly_plan,
@@ -276,6 +299,10 @@ def _staff_home_links(request):
         "can_create_roles": _can(request, "ROLE_MANAGE", "create"),
         "can_manage_operation_settings": _can(request, "FACILITY_OPERATION_SETTING", "manage"),
         "can_manage_bath_settings": _can(request, "BATH_RECORD_SETTING", "manage"),
+        "can_view_bath_slot_settings": _can(request, "BATH_SLOT_SETTING", "view"),
+        "can_access_bath_plans": _can(request, "BATH_PLAN", "view"),
+        "can_access_bath_records": any(_can(request, "BATH_RECORD", operation)
+                                        for operation in ("view", "create", "edit", "delete", "confirm", "publish")),
         "can_view_facility_users": _can(request, "CLIENT_MANAGE", "view"),
         "can_create_facility_users": _can(request, "CLIENT_MANAGE", "create"),
         "can_access_a1": _has_a1_access(request),
@@ -469,6 +496,7 @@ def water_cup_setting(request):
         return render(request, "core/water_cup_setting.html", {
             "form": form, "setting": setting, "health_form": health_form,
             "health_values": health_values, "can_manage_settings": _can(request, "BATH_RECORD_SETTING", "manage"),
+            "can_view_bath_slot_settings": _can(request, "BATH_SLOT_SETTING", "view"),
         })
     if not _can(request, "BATH_RECORD_SETTING", "manage"):
         raise PermissionDenied("この操作を実行する権限がありません。")
@@ -494,6 +522,53 @@ def water_cup_setting(request):
     return render(request, "core/water_cup_setting.html", {
         "form": form, "setting": setting, "health_form": health_form,
         "health_values": health_values, "can_manage_settings": True,
+        "can_view_bath_slot_settings": _can(request, "BATH_SLOT_SETTING", "view"),
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def bath_slot_settings(request):
+    """View, preview, and confirm a versioned No.35 slot configuration."""
+    can_manage = _can(request, "BATH_SLOT_SETTING", "manage")
+    if request.method == "GET":
+        _require_screen_permission(request, "BATH_SLOT_SETTING", "view")
+        current = current_bath_slot_values()
+        form = BathSlotSettingForm(initial=current or None)
+        return render(request, "core/bath_slot_settings.html", {
+            "form": form, "active_slots": active_slots(), "current": current,
+            "can_manage": can_manage, "preview_slots": None,
+            "saved": request.GET.get("saved") == "1",
+        })
+    if not can_manage:
+        raise PermissionDenied("入浴枠設定の管理権限がありません。")
+    form = BathSlotSettingForm(request.POST)
+    action = request.POST.get("action")
+    preview_token = ""
+    preview_slots = None
+    if form.is_valid():
+        values = {key: form.cleaned_data[key] for key in form.fields}
+        try:
+            if action == "preview":
+                _normalized, preview_slots, preview_token = create_bath_slot_preview(
+                    actor_id=request.user.pk, values=values,
+                )
+            elif action == "save":
+                confirm_bath_slot_settings(request, values, request.POST.get("preview_token", ""))
+                return redirect(f"{reverse('bath-slot-settings')}?saved=1")
+            else:
+                form.add_error(None, "操作内容を確認してください。")
+        except BathSlotOperationError as exc:
+            form.add_error(None, str(exc))
+        except Exception:
+            form.add_error(None, "設定を保存できませんでした。変更は確定していません。")
+    else:
+        # Every POST, including invalid values, is subject to server-side manage permission.
+        if not can_manage:
+            raise PermissionDenied("入浴枠設定の管理権限がありません。")
+    return render(request, "core/bath_slot_settings.html", {
+        "form": form, "active_slots": active_slots(), "current": current_bath_slot_values(),
+        "can_manage": can_manage, "preview_slots": preview_slots, "preview_token": preview_token,
+        "saved": False,
     })
 
 
@@ -520,6 +595,11 @@ def _facility_user_detail_context(
         account_status = "アカウント未登録"
     else:
         account_status = f"登録済み（{system_account.account_type}・{system_account.account_status}）"
+    bath_history = []
+    if _can(request, "BATH_RECORD", "view"):
+        bath_history = list(BathRecord.objects.filter(
+            bath_plan__facility_user=facility_user, bath_plan__target_date__lt=today,
+        ).select_related("bath_plan__bath_slot").order_by("-bath_plan__target_date", "-pk"))
 
     next_action = None
     same_day_plan = bool(facility_user.start_date and WeeklyPlanVersion.objects.filter(
@@ -559,6 +639,7 @@ def _facility_user_detail_context(
         "can_edit_client": can_edit_client,
         "family_contact_status": family_contact_status,
         "account_status": account_status,
+        "bath_history": bath_history,
         "next_action": next_action,
         "message": message,
     }
@@ -797,6 +878,8 @@ def today_facility_users(request):
         ) or (_can(request, "ACTIVITY_OBSERVATION", "view")
               and _can(request, "ACTIVITY_OBSERVATION", "publish")),
         "can_access_photo_create": _can(request, "PHOTO_MANAGE", "create"),
+        "can_access_bath_records": any(_can(request, "BATH_RECORD", operation)
+                                        for operation in ("view", "create", "edit", "delete", "confirm", "publish")),
         "result_message": result_messages.get(request.GET.get("result")),
         "setting_message": "水分1杯の換算量が未設定または無効です。初回登録または設定確認を行ってください。" if cup_ml is None else None,
     })
@@ -2691,7 +2774,11 @@ def photo_list(request):
                "tagged": "利用者を関連付けました。", "untagged": "利用者タグを解除しました。",
                "deleted": "写真を削除しました。"}.get(request.GET.get("result"))
     error = None
-    create_form = PhotoCreateForm() if permissions["create"] else None
+    bathing_record = BathRecord.objects.filter(pk=request.GET.get("bathing_record_id")).first() if request.GET.get("bathing_record_id", "").isdigit() else None
+    create_form = PhotoCreateForm(initial={
+        "photo_category": Photo.Category.BATHING_SKIN if bathing_record else Photo.Category.GENERAL,
+        "bathing_record": bathing_record,
+    }) if permissions["create"] else None
     comment_form = PhotoCommentForm()
     tag_form = PhotoTagForm()
     delete_form = PhotoDeleteForm()
@@ -2709,6 +2796,9 @@ def photo_list(request):
                         facility_users=create_form.cleaned_data["facility_users"],
                         comment=create_form.cleaned_data["comment"],
                         captured_at=create_form.cleaned_data["captured_at"],
+                        photo_category=create_form.cleaned_data["photo_category"],
+                        bathing_record_id=(create_form.cleaned_data["bathing_record"].pk
+                                           if create_form.cleaned_data["bathing_record"] else None),
                     )
                     return redirect(f"{request.path}?result=created&photo={photo.pk}")
                 except PhotoOperationError as exc:
@@ -2817,6 +2907,225 @@ def photo_image(request, photo_id):
     response["Cross-Origin-Resource-Policy"] = "same-origin"
     response["Content-Disposition"] = content_disposition_header(False, f"photo-{photo.pk}")
     return response
+
+
+@require_http_methods(["GET"])
+def bath_plan_calendar(request):
+    _require_screen_permission(request, "BATH_PLAN", "view")
+    form = BathPlanDateForm(initial={"target_date": timezone.localdate()})
+    return render(request, "core/bath_plan_calendar.html", {"form": form})
+
+
+@require_http_methods(["GET", "POST"])
+def bath_plan_day(request):
+    permissions = {op: _can(request, "BATH_PLAN", op) for op in ("view", "create", "edit", "delete")}
+    if not any(permissions.values()):
+        raise PermissionDenied("入浴予定を利用する権限がありません。")
+    _require_screen_permission(request, "BATH_PLAN", "view")
+    today = timezone.localdate()
+    raw_date = request.POST.get("target_date") if request.method == "POST" else request.GET.get("date")
+    try:
+        target_date = date.fromisoformat(raw_date) if raw_date else today
+    except (TypeError, ValueError):
+        target_date = today
+    mode = "past" if target_date < today else "future" if target_date > today else "today"
+    message = ""
+    save_form = BathPlanSaveForm()
+    if request.method == "POST":
+        if mode != "today":
+            raise PermissionDenied("当日分だけを確定できます。")
+        save_form = BathPlanSaveForm(request.POST)
+        if save_form.is_valid():
+            try:
+                save_bath_plan_day(
+                    request, target_date=target_date,
+                    posted_rows=save_form.cleaned_data["planned_rows"],
+                    state_token=save_form.cleaned_data["state_token"],
+                    confirm_deletions=save_form.cleaned_data["confirm_deletions"],
+                )
+                return redirect(f"{reverse('bath-plan-day')}?date={target_date.isoformat()}&result=saved")
+            except BathPlanError as exc:
+                message = str(exc)
+        else:
+            message = "入力内容を確認してください。"
+    if request.GET.get("result") == "saved":
+        message = "入浴予定を確定しました。"
+    try:
+        version_id, slots, by_slot, candidates = bath_plan_day_display(target_date)
+    except BathPlanError as exc:
+        version_id, slots, by_slot, candidates = None, [], {}, bath_plan_candidates(target_date)
+        message = message or str(exc)
+    rows = []
+    candidate_ids = {item["id"] for item in candidates}
+    if mode == "past":
+        for plan in by_slot.values():
+            if plan.facility_user_id:
+                rows.append({"slot": plan.bath_slot, "plan": plan, "user": plan.facility_user, "staff": plan.assigned_staff})
+    else:
+        for slot in slots:
+            plan = by_slot.get(slot.pk)
+            user_options = list(candidates)
+            if plan and plan.facility_user_id and plan.facility_user_id not in candidate_ids:
+                user_options.append({"id": plan.facility_user_id,
+                                     "name": plan.facility_user.full_name + "（候補外・既存割当）",
+                                     "kind": "既存割当", "bathing_preference": "要確認"})
+            rows.append({"slot": slot, "plan": plan,
+                         "user": getattr(plan, "facility_user", None),
+                         "staff": getattr(plan, "assigned_staff", None), "user_options": user_options})
+    active_staff = list(SystemUser.objects.filter(
+        account_type=SystemUser.AccountType.STAFF,
+        account_status=SystemUser.AccountStatus.ENABLED,
+        credential_status=SystemUser.CredentialStatus.REGULAR,
+    ).order_by("full_name", "pk"))
+    active_staff_ids = {staff.pk for staff in active_staff}
+    assigned_staff_ids = {row.assigned_staff_id for row in by_slot.values() if row.assigned_staff_id}
+    retired_staff = list(SystemUser.objects.filter(pk__in=assigned_staff_ids - active_staff_ids).order_by("full_name", "pk"))
+    for staff in active_staff:
+        staff.display_name = staff.full_name
+    for staff in retired_staff:
+        staff.display_name = f"{staff.full_name}（無効・既存割当）"
+    staff_options = active_staff + retired_staff
+    state_token = issue_bath_plan_token(request, target_date, version_id, list(by_slot.values())) if mode == "today" and version_id else ""
+    return render(request, "core/bath_plan_day.html", {
+        "target_date": target_date, "today": today, "mode": mode, "rows": rows,
+        "candidates": candidates, "staff_options": staff_options,
+        "active_staff_options": active_staff,
+        "basic_count": sum(item["kind"] == "基本利用" for item in candidates),
+        "additional_count": sum(item["kind"] == "追加利用" for item in candidates),
+        "holiday_unconfirmed": any(item["holiday_unconfirmed"] for item in candidates),
+        "state_token": state_token, "message": message, "version_id": version_id,
+        "permissions": permissions, "save_form": save_form,
+        "can_edit_today": mode == "today" and any(permissions[op] for op in ("create", "edit", "delete")),
+    })
+
+
+@require_http_methods(["GET"])
+def bath_record_list(request):
+    permissions = {op: _can(request, "BATH_RECORD", op)
+                   for op in ("view", "create", "edit", "delete", "confirm", "publish")}
+    if not any(permissions.values()):
+        raise PermissionDenied("本日の入浴を利用する権限がありません。")
+    today = timezone.localdate()
+    plans = (BathPlan.objects.filter(target_date=today, facility_user__isnull=False)
+             .select_related("bath_slot", "facility_user", "assigned_staff", "bath_record")
+             .order_by("bath_slot__slot_number", "pk"))
+    rows = []
+    for plan in plans:
+        actual_record = getattr(plan, "bath_record", None)
+        has_record = actual_record is not None
+        record = actual_record if permissions["view"] else None
+        is_assigned_staff = plan.assigned_staff_id == request.user.pk
+        rows.append({
+            "plan": plan, "record": record, "has_record": has_record,
+            "can_create": permissions["create"] and is_assigned_staff and not has_record
+                and plan.assigned_staff_id is not None,
+            "can_edit": record is not None and (permissions["edit"] or permissions["confirm"]),
+            "is_assigned_staff": is_assigned_staff,
+        })
+    staff_only_count = BathPlan.objects.filter(
+        target_date=today, facility_user__isnull=True, assigned_staff__isnull=False,
+    ).count()
+    user_only_count = BathPlan.objects.filter(
+        target_date=today, facility_user__isnull=False, assigned_staff__isnull=True,
+    ).count()
+    return render(request, "core/bath_record_list.html", {
+        "today": today, "rows": rows, "permissions": permissions,
+        "staff_only_count": staff_only_count, "user_only_count": user_only_count,
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def bath_record_detail(request, plan_id=None, record_id=None):
+    permissions = {op: _can(request, "BATH_RECORD", op)
+                   for op in ("view", "create", "edit", "delete", "confirm", "publish")}
+    if not any(permissions.values()):
+        raise PermissionDenied("入浴記録を利用する権限がありません。")
+    message = ""
+    record = BathRecord.objects.select_related(
+        "bath_plan__bath_slot", "bath_plan__facility_user", "bath_plan__assigned_staff",
+        "recorded_by", "confirmed_by",
+    ).filter(pk=record_id).first() if record_id else None
+    if record_id and record is None:
+        raise Http404("入浴記録がありません。")
+    plan = record.bath_plan if record else get_object_or_404(
+        BathPlan.objects.select_related("bath_slot", "facility_user", "assigned_staff"), pk=plan_id
+    )
+    form = None
+    delete_form = BathRecordDeleteForm()
+    publish_form = None
+    if request.method == "POST":
+        action = request.POST.get("action")
+        try:
+            if action == "create":
+                form = BathRecordForm(request.POST)
+                if not form.is_valid():
+                    raise BathRecordError("入力内容を確認してください。")
+                data = form.cleaned_data
+                created = create_bath_record(
+                    request, plan_id=plan.pk, implementation_status=data["implementation_status"],
+                    started_at=data["started_at"], ended_at=data["ended_at"],
+                    not_performed_reason=data["not_performed_reason"], skin_status=data["skin_status"],
+                    special_note=data["special_note"],
+                )
+                return redirect("bath-record-detail", record_id=created.pk) if permissions["view"] else redirect("bath-record-list")
+            if not record:
+                raise BathRecordError("対象の入浴記録を確認できません。")
+            if action == "edit":
+                form = BathRecordForm(request.POST, instance=record)
+                if not form.is_valid():
+                    raise BathRecordError("入力内容を確認してください。")
+                data = form.cleaned_data
+                edit_bath_record(
+                    request, record_id=record.pk,
+                    implementation_status=data["implementation_status"], started_at=data["started_at"],
+                    ended_at=data["ended_at"], not_performed_reason=data["not_performed_reason"],
+                    skin_status=data["skin_status"], special_note=data["special_note"],
+                    confirmation_comment=data["confirmation_comment"],
+                )
+                return redirect("bath-record-detail", record_id=record.pk) if permissions["view"] else redirect("bath-record-list")
+            if action == "confirm":
+                confirm_bath_record(request, record_id=record.pk,
+                                    confirmation_comment=request.POST.get("confirmation_comment", ""))
+                return redirect("bath-record-detail", record_id=record.pk) if permissions["view"] else redirect("bath-record-list")
+            if action == "publish":
+                publish_form = BathRecordPublishForm(request.POST)
+                if not publish_form.is_valid():
+                    raise BathRecordError("公開状態を確認してください。")
+                change_bath_record_publication(
+                    request, record_id=record.pk,
+                    special_note_publish_status=publish_form.cleaned_data["special_note_publish_status"],
+                    confirmation_comment_publish_status=publish_form.cleaned_data["confirmation_comment_publish_status"],
+                )
+                return redirect("bath-record-detail", record_id=record.pk) if permissions["view"] else redirect("bath-record-list")
+            if action == "delete":
+                delete_form = BathRecordDeleteForm(request.POST)
+                if not delete_form.is_valid():
+                    raise BathRecordError("削除理由と確認チェックを入力してください。")
+                delete_bath_record(request, record_id=record.pk, reason=delete_form.cleaned_data["reason"])
+                return redirect("bath-record-list")
+            raise BathRecordError("操作内容を確認してください。")
+        except BathRecordError as exc:
+            message = str(exc)
+    if form is None and not record and permissions["create"]:
+        form = BathRecordForm()
+    if form is None and record and (permissions["edit"] or permissions["confirm"]):
+        form = BathRecordForm(instance=record)
+    if request.method == "GET" and not permissions["view"] and record:
+        raise PermissionDenied("入浴記録を参照する権限がありません。")
+    if request.method == "GET":
+        publish_form = BathRecordPublishForm(initial={
+            "special_note_publish_status": record.special_note_publish_status,
+            "confirmation_comment_publish_status": record.confirmation_comment_publish_status,
+        }) if record else None
+    bath_photos = list(record.photos.order_by("-created_at", "-pk")) if record and _can(request, "PHOTO_MANAGE", "view") else []
+    return render(request, "core/bath_record_detail.html", {
+        "today": timezone.localdate(), "plan": plan, "record": record, "form": form,
+        "delete_form": delete_form, "publish_form": publish_form,
+        "permissions": permissions, "message": message,
+        "can_correct": bool(record and (permissions["edit"] or permissions["confirm"])),
+        "can_create_photo": _can(request, "PHOTO_MANAGE", "create"),
+        "bath_photos": bath_photos,
+    })
 
 
 @require_http_methods(["GET", "POST"])

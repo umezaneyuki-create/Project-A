@@ -7,7 +7,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from core.models import (
-    ActivityObservationRecord, ActivityRecord, FacilityCalendar, FacilityOperationVersion,
+    ActivityObservationRecord, ActivityRecord, BathRecord, FacilityCalendar, FacilityOperationVersion,
     FacilityUser, HealthMeasurementRecord, HealthRecord, MealRecord, OperationHistory,
     OtherRecord, Photo, SystemUser, WaterRecord,
 )
@@ -76,7 +76,7 @@ def _date_has_blocking_records(target_date):
     return any((
         HealthRecord.objects.filter(target_date=target_date).exists(),
         HealthMeasurementRecord.objects.filter(measured_at__date=target_date).exists(),
-        # No.18 is intentionally deferred to work unit 19; do not infer absence.
+        BathRecord.objects.filter(bath_plan__target_date=target_date).exists(),
         MealRecord.objects.filter(meal_menu__target_date=target_date).exists(),
         WaterRecord.objects.filter(created_at__date=target_date).exists(),
         ActivityRecord.objects.filter(day_q).exists(),
@@ -157,6 +157,8 @@ def change_calendar_exception(request, *, action, target_date, day_type=None, na
                                                          name_reason=(name_reason.strip() or "当日緊急休業"), remarks=remarks.strip())
                     record_id = row.pk
                     op = OperationHistory.OperationType.CREATE
+                    from core.services.bath_plans import delete_day_plans_for_closure
+                    delete_day_plans_for_closure(target_date, actor=actor)
                 else:
                     if row is None or row.day_type != FacilityCalendar.DayType.EXTRA_OPEN or baseline_open:
                         raise FacilityCalendarError("当日臨時営業を通常休業へ戻す操作だけを実行できます。")

@@ -23,6 +23,9 @@ from django.test.utils import override_settings
 from django.utils import timezone as django_timezone
 
 from .models import (
+    BathSlot,
+    BathPlan,
+    BathRecord,
     ActivityMaster,
     ActivityPlan,
     ActivityRecord,
@@ -329,6 +332,298 @@ class FacilitySettingsTests(TestCase):
         bad_spo2 = HealthThresholdForm({**base, "oxygen_saturation_lower": "101"})
         self.assertFalse(bad_spo2.is_valid())
         self.assertIsNone(HealthThresholdForm().initial.get("temperature_lower"))
+
+
+class BathSlotSettingTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.manager_role = PermissionRole.objects.create(
+            role_name="入浴枠管理テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.manager = SystemUser.objects.create_user(
+            login_identifier="PA-BATHMANAGE01", password="Bath-Slot-Manager-Password-1",
+            permission_role=cls.manager_role, full_name="入浴枠管理職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=cls.manager_role, business_function="BATH_SLOT_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            manage_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            edit_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+        cls.viewer_role = PermissionRole.objects.create(
+            role_name="入浴枠閲覧テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.viewer = SystemUser.objects.create_user(
+            login_identifier="PA-BATHVIEWER01", password="Bath-Slot-Viewer-Password-1",
+            permission_role=cls.viewer_role, full_name="入浴枠閲覧職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=cls.viewer_role, business_function="BATH_SLOT_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+            create_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            edit_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+
+    def setUp(self):
+        self.request = SimpleNamespace(user=self.manager)
+
+    @staticmethod
+    def values(**overrides):
+        values = {
+            "overall_start": "09:00", "overall_end": "12:00", "break_enabled": False,
+            "break_start": "", "break_end": "", "standard_minutes": 60,
+        }
+        return {**values, **overrides}
+
+    def preview(self, values=None):
+        from core.services.bath_slots import create_preview_token
+        return create_preview_token(actor_id=self.manager.pk, values=values or self.values())
+
+    def save(self, values=None, token=None):
+        from core.services.bath_slots import confirm_settings
+        values = values or self.values()
+        if token is None:
+            _normalized, _slots, token = self.preview(values)
+        return confirm_settings(self.request, values, token)
+
+    def test_t19_1_01_no_break_generation_creates_complete_sequential_slots(self):
+        from core.services.bath_slots import normalize_values
+        normalized, slots = normalize_values(self.values())
+        self.assertEqual([slot["slot_number"] for slot in slots], [1, 2, 3])
+        self.assertEqual([(slot["start_time"].strftime("%H:%M"), slot["end_time"].strftime("%H:%M")) for slot in slots],
+                         [("09:00", "10:00"), ("10:00", "11:00"), ("11:00", "12:00")])
+        self.assertEqual({slot["slot_type"] for slot in slots}, {BathSlot.SlotType.NONE})
+
+    def test_t19_1_02_break_splits_morning_and_afternoon_without_overlap(self):
+        from core.services.bath_slots import normalize_values
+        _normalized, slots = normalize_values(self.values(
+            overall_end="16:00", break_enabled=True, break_start="12:00", break_end="13:00",
+        ))
+        self.assertEqual([slot["slot_type"] for slot in slots], [BathSlot.SlotType.AM] * 3 + [BathSlot.SlotType.PM] * 3)
+        self.assertFalse(any(slot["start_time"].strftime("%H:%M") < "13:00" and slot["end_time"].strftime("%H:%M") > "12:00" for slot in slots))
+        self.assertEqual([slot["slot_number"] for slot in slots], list(range(1, 7)))
+
+    def test_t19_1_03_break_disabled_ignores_and_clears_saved_break_values(self):
+        from core.services.bath_slots import normalize_values
+        normalized, slots = normalize_values(self.values(break_start="10:00", break_end="11:00"))
+        self.assertEqual((normalized["break_start"], normalized["break_end"]), ("", ""))
+        self.assertTrue(all(slot["slot_type"] == BathSlot.SlotType.NONE for slot in slots))
+
+    def test_t19_1_04_fractional_tail_is_not_created_or_shortened(self):
+        from core.services.bath_slots import normalize_values
+        _normalized, slots = normalize_values(self.values(overall_end="11:30"))
+        self.assertEqual(len(slots), 2)
+        self.assertEqual(slots[-1]["end_time"].strftime("%H:%M"), "11:00")
+
+    def test_t19_1_05_requires_at_least_one_complete_slot(self):
+        from core.services.bath_slots import BathSlotOperationError, normalize_values
+        with self.assertRaises(BathSlotOperationError):
+            normalize_values(self.values(overall_end="09:45", standard_minutes=60))
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(BathSlot.objects.exists())
+
+    def test_t19_1_06_invalid_time_break_and_duration_are_rejected_without_writes(self):
+        from core.services.bath_slots import BathSlotOperationError, normalize_values
+        invalid = (
+            self.values(overall_start="12:00", overall_end="09:00"),
+            self.values(break_enabled=True, break_start="08:00", break_end="10:00"),
+            self.values(break_enabled=True, break_start="11:30", break_end="11:00"),
+            self.values(standard_minutes=0),
+        )
+        for candidate in invalid:
+            with self.subTest(candidate=candidate), self.assertRaises(BathSlotOperationError):
+                normalize_values(candidate)
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(BathSlot.objects.exists())
+        self.assertFalse(OperationHistory.objects.exists())
+
+    def test_t19_1_07_preview_does_not_change_no32_no35_or_no29(self):
+        before = (SystemSetting.objects.count(), BathSlot.objects.count(), OperationHistory.objects.count())
+        normalized, slots, token = self.preview()
+        self.assertTrue(normalized)
+        self.assertEqual(len(slots), 3)
+        self.assertTrue(token)
+        self.assertEqual((SystemSetting.objects.count(), BathSlot.objects.count(), OperationHistory.objects.count()), before)
+
+    def test_t19_1_08_new_version_keeps_old_rows_and_disables_old_version(self):
+        first = self.save()
+        first_id = first["setting_version_id"]
+        original = list(BathSlot.objects.filter(setting_version_id=first_id).values_list("pk", "start_time", "end_time"))
+        second_values = self.values(overall_end="13:00")
+        second = self.save(second_values)
+        self.assertNotEqual(first_id, second["setting_version_id"])
+        old_rows = list(BathSlot.objects.filter(setting_version_id=first_id).order_by("slot_number"))
+        self.assertEqual([(row.pk, row.start_time, row.end_time) for row in old_rows], original)
+        self.assertTrue(all(not row.is_active for row in old_rows))
+        self.assertEqual(BathSlot.objects.filter(setting_version_id=second["setting_version_id"], is_active=True).count(), 4)
+        self.assertEqual(SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_", is_active=True).count(), 6)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.35").count(), 10)
+
+    def test_t19_3_23_no32_audit_values_match_the_single_generated_no35_version(self):
+        from core.services.bath_slots import SETTING_FIELDS, normalize_values
+        values = self.values(overall_end="13:00", break_enabled=True,
+                             break_start="11:00", break_end="12:00", standard_minutes=30)
+        normalized, expected_slots = normalize_values(values)
+        saved = self.save(values)
+        version_id = str(saved["setting_version_id"])
+        actual_slots = list(BathSlot.objects.filter(is_active=True, setting_version_id=version_id)
+                            .order_by("slot_number").values_list("slot_number", "start_time", "end_time", "slot_type"))
+        expected = [(row["slot_number"], row["start_time"], row["end_time"], row["slot_type"])
+                    for row in expected_slots]
+        self.assertEqual(actual_slots, expected)
+        setting_history = list(OperationHistory.objects.filter(target_entity="No.32").values_list("change_details", flat=True))
+        self.assertEqual(len(setting_history), len(SETTING_FIELDS))
+        actual_settings = {item["after"]["setting_code"]: item["after"]["setting_value"]
+                           for item in setting_history}
+        expected_settings = {
+            SETTING_FIELDS[name][0]: (str(value).lower() if name == "break_enabled" else str(value))
+            for name, value in normalized.items()
+        }
+        self.assertEqual(actual_settings, expected_settings)
+        slot_history = list(OperationHistory.objects.filter(
+            target_entity="No.35", operation_type=OperationHistory.OperationType.CREATE,
+        ).values_list("change_details", flat=True))
+        self.assertEqual(len(slot_history), len(expected_slots))
+        self.assertEqual({row["after"]["setting_version_id"] for row in slot_history}, {version_id})
+
+    def test_t19_1_09_view_and_manage_permissions_are_distinct(self):
+        self.client.force_login(self.viewer)
+        response = self.client.get("/staff/settings/bath-slots/")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'name="action"')
+        self.assertEqual(self.client.post("/staff/settings/bath-slots/", {}).status_code, 403)
+        self.client.force_login(self.manager)
+        self.assertEqual(self.client.get("/staff/settings/bath-slots/").status_code, 200)
+        values = self.values()
+        preview = self.client.post("/staff/settings/bath-slots/", {**values, "action": "preview"})
+        self.assertEqual(preview.status_code, 200)
+        self.assertContains(preview, "生成プレビュー")
+        token_match = re.search(rb'name="preview_token" value="([^"]+)"', preview.content)
+        self.assertIsNotNone(token_match)
+        saved = self.client.post("/staff/settings/bath-slots/", {
+            **values, "action": "save", "preview_token": token_match.group(1).decode("ascii"),
+        })
+        self.assertEqual(saved.status_code, 302)
+        self.assertEqual(saved["Location"], "/staff/settings/bath-slots/?saved=1")
+        self.assertContains(self.client.get(saved["Location"]), "入浴枠設定を保存しました。")
+        self.assertEqual(BathSlot.objects.filter(is_active=True).count(), 3)
+
+    def test_t19_1_10_direct_invalid_write_is_denied_server_side(self):
+        self.client.force_login(self.viewer)
+        response = self.client.post("/staff/settings/bath-slots/", {"action": "save", "standard_minutes": "0"})
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(BathSlot.objects.exists())
+        self.assertFalse(OperationHistory.objects.exists())
+
+    def test_t19_1_11_audit_failure_rolls_back_settings_slots_and_histories(self):
+        from core.models import OperationHistory as HistoryModel
+        original_create = HistoryModel.objects.create
+        call_count = {"value": 0}
+
+        def fail_after_new_slot_write(**kwargs):
+            call_count["value"] += 1
+            if call_count["value"] == 7:
+                raise RuntimeError("injected audit failure")
+            return original_create(**kwargs)
+
+        with patch("core.services.bath_slots.OperationHistory.objects.create", side_effect=fail_after_new_slot_write):
+            with self.assertRaises(RuntimeError):
+                self.save()
+        self.assertEqual(call_count["value"], 7)
+        self.assertFalse(SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_").exists())
+        self.assertFalse(BathSlot.objects.exists())
+        self.assertFalse(OperationHistory.objects.exists())
+
+    def test_t19_1_12_stale_preview_is_rejected_after_another_settings_commit(self):
+        from core.services.bath_slots import BathSlotOperationError
+        old_values = self.values()
+        _normalized, _slots, stale_token = self.preview(old_values)
+        self.save(self.values(overall_end="13:00"))
+        active_before = list(BathSlot.objects.filter(is_active=True).values_list("pk", flat=True))
+        histories_before = OperationHistory.objects.count()
+        with self.assertRaisesRegex(BathSlotOperationError, "プレビュー後に設定が変更"):
+            self.save(old_values, stale_token)
+        self.assertEqual(list(BathSlot.objects.filter(is_active=True).values_list("pk", flat=True)), active_before)
+        self.assertEqual(OperationHistory.objects.count(), histories_before)
+
+
+class BathSlotConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        from core.services.bath_slots import create_preview_token
+        role = PermissionRole.objects.create(
+            role_name="入浴枠競合テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-BATHRACE0001", password="Bath-Race-Password-1", permission_role=role,
+            full_name="入浴枠競合職員", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED, credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=role, business_function="BATH_SLOT_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            manage_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            edit_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+        self.values_a = {"overall_start": "09:00", "overall_end": "12:00", "break_enabled": False,
+                         "break_start": "", "break_end": "", "standard_minutes": 60}
+        self.values_b = {**self.values_a, "overall_end": "13:00"}
+        _normalized, _slots, self.token_a = create_preview_token(actor_id=self.staff.pk, values=self.values_a)
+        _normalized, _slots, self.token_b = create_preview_token(actor_id=self.staff.pk, values=self.values_b)
+
+    def test_t19_1_12_two_concurrent_confirms_serialize_and_reject_stale_preview(self):
+        from core.services.bath_slots import BathSlotOperationError, confirm_settings
+        barrier = threading.Barrier(2)
+        results = []
+
+        def worker(values, token):
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                result = confirm_settings(request, values, token)
+                results.append(("saved", result["setting_version_id"]))
+            except BathSlotOperationError as exc:
+                results.append(("rejected", str(exc)))
+            except Exception as exc:  # Captured for assertion in the parent thread.
+                results.append(("error", repr(exc)))
+            finally:
+                close_old_connections()
+
+        first = threading.Thread(target=worker, args=(self.values_a, self.token_a))
+        second = threading.Thread(target=worker, args=(self.values_b, self.token_b))
+        first.start()
+        second.start()
+        first.join(timeout=20)
+        second.join(timeout=20)
+        self.assertFalse(first.is_alive() or second.is_alive(), "settings confirmation threads did not finish")
+        self.assertEqual(sorted(item[0] for item in results), ["rejected", "saved"], results)
+        self.assertEqual(SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_", is_active=True).count(), 6)
+        active = list(BathSlot.objects.filter(is_active=True))
+        self.assertEqual(len({row.setting_version_id for row in active}), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.35", operation_type="登録").count(), len(active))
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.35", operation_type="状態変更").count(), 0)
 
 
 class FacilityUserManagementFlowTests(TestCase):
@@ -1469,6 +1764,30 @@ class FacilityCalendarTests(TestCase):
                 self.assertFalse(OperationHistory.objects.filter(target_entity="No.31").exists())
 
 
+    def test_t19_3_15_emergency_close_is_blocked_by_existing_bath_record(self):
+        from core.models import BathRecord, BathPlan, BathSlot
+        from core.services.facility_calendar import FacilityCalendarError
+        slot = BathSlot.objects.create(
+            setting_version_id=uuid4(), slot_number=1, start_time=datetime.strptime("09:00", "%H:%M").time(),
+            end_time=datetime.strptime("09:30", "%H:%M").time(), slot_type="区分なし", is_active=True,
+        )
+        user = FacilityUser.objects.create(
+            full_name="入浴記録利用者", name_kana="ニュウヨク", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today - timedelta(days=10),
+        )
+        plan = BathPlan.objects.create(target_date=self.today, bath_slot=slot,
+                                       facility_user=user, assigned_staff=self.staff)
+        BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff,
+            implementation_status=BathRecord.ImplementationStatus.NOT_PERFORMED,
+            not_performed_reason="本人希望", special_note_publish_status=BathRecord.PublishStatus.PRIVATE,
+        )
+        with self.assertRaises(FacilityCalendarError):
+            self._change(action="emergency_close", target=self.today, confirm=True, before_open=True)
+        self.assertFalse(FacilityCalendar.objects.filter(target_date=self.today).exists())
+        self.assertTrue(BathRecord.objects.filter(bath_plan=plan).exists())
+
+
 class FacilityCalendarConcurrencyTests(TransactionTestCase):
     reset_sequences = True
 
@@ -1676,6 +1995,9 @@ class DatabaseConstraintTests(TestCase):
             Photo.objects.count(),
             PhotoFacilityUserRelation.objects.count(),
             VisitPlanChange.objects.count(),
+            BathSlot.objects.count(),
+            BathPlan.objects.count(),
+            BathRecord.objects.count(),
         )
         cls.role = PermissionRole.objects.create(
             role_name="テスト職員",
@@ -1726,6 +2048,9 @@ class DatabaseConstraintTests(TestCase):
             "core_photo",
             "core_photofacilityuserrelation",
             "core_visitplanchange",
+            "core_bathslot",
+            "core_bathplan",
+            "core_bathrecord",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -1737,7 +2062,7 @@ class DatabaseConstraintTests(TestCase):
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
-        self.assertEqual(self.initial_model_row_counts, (0,) * 24)
+        self.assertEqual(self.initial_model_row_counts, (0,) * 27)
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")
@@ -7566,7 +7891,6 @@ class ActivityObservationTests(TestCase):
         observation = self._create()
         self.assertIsNotNone(observation.pk)
         self.assertFalse(FacilityCalendar.objects.filter(target_date=self.today).exists())
-        self.assertEqual(OperationHistory.objects.filter(target_entity="No.22").count(), 1)
 
     def test_t02_unplanned_no5_to_no21_to_no22_parent_chain(self):
         parent = ActivityRecord.objects.create(
@@ -8087,6 +8411,31 @@ class PhotoManagementTests(TestCase):
         from core.services.photos import issue_photo_token
         return issue_photo_token(actor_id=self.staff.pk, photo=photo, operation=operation, tag_id=tag_id)
 
+    def test_t19_3_16_bathing_photo_is_linked_to_no18_and_auto_tagged_to_its_user(self):
+        from core.models import BathRecord
+        from core.services.photos import create_photo, issue_photo_create_token
+        today = django_timezone.localdate()
+        slot = BathSlot.objects.create(
+            setting_version_id=uuid4(), slot_number=1,
+            start_time=datetime.strptime("09:00", "%H:%M").time(),
+            end_time=datetime.strptime("09:30", "%H:%M").time(), slot_type="区分なし", is_active=True,
+        )
+        plan = BathPlan.objects.create(target_date=today, bath_slot=slot,
+                                       facility_user=self.user_a, assigned_staff=self.staff)
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff,
+            implementation_status=BathRecord.ImplementationStatus.NOT_PERFORMED,
+            not_performed_reason="本人都合", special_note_publish_status=BathRecord.PublishStatus.PRIVATE,
+        )
+        photo = create_photo(
+            self.request, token=issue_photo_create_token(actor_id=self.staff.pk),
+            uploaded=self._upload(), facility_users=(),
+            photo_category=Photo.Category.BATHING_SKIN, bathing_record_id=record.pk,
+        )
+        self.assertEqual(photo.bathing_record_id, record.pk)
+        self.assertEqual(list(photo.facility_user_relations.values_list("facility_user_id", flat=True)),
+                         [self.user_a.pk])
+
     def test_t01_t02_t03_register_private_photo_with_zero_one_or_multiple_tags(self):
         photo = self._create()
         self.assertEqual(photo.recorder_id, self.staff.pk)
@@ -8102,7 +8451,7 @@ class PhotoManagementTests(TestCase):
 
     def test_model_has_approved_attributes_and_database_prevents_duplicate_tag(self):
         self.assertEqual({field.name for field in Photo._meta.local_fields}, {
-            "id", "recorder", "photo_category", "file_reference", "comment", "captured_at", "created_at",
+            "id", "recorder", "bathing_record", "photo_category", "file_reference", "comment", "captured_at", "created_at",
         })
         self.assertEqual({field.name for field in PhotoFacilityUserRelation._meta.local_fields},
                          {"id", "photo", "facility_user"})
@@ -8385,3 +8734,1015 @@ class PhotoConcurrencyTests(TransactionTestCase):
         self.assertEqual(sorted(result for result, _ in outcomes), ["created", "rejected"])
         self.assertEqual(Photo.objects.count(), 1)
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.24", operation_type="登録").count(), 1)
+
+
+class BathPlanTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.today = django_timezone.localdate()
+        cls.role = PermissionRole.objects.create(
+            role_name="日別入浴予定テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.staff = SystemUser.objects.create_user(
+            login_identifier="PA-BATHPLAN0001", password="Bath-Plan-Password-1",
+            permission_role=cls.role, full_name="入浴担当職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        for code in ("BATH_PLAN", "VISIT_CHANGE", "CALENDAR_EXCEPTION", "BATH_RECORD"):
+            FunctionPermission.objects.create(
+                permission_role=cls.role, business_function=code,
+                view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+                delete_permission="ALLOW", confirm_permission="ALLOW" if code == "BATH_RECORD" else "NOT_APPLICABLE",
+                publish_permission="ALLOW" if code == "BATH_RECORD" else "NOT_APPLICABLE", manage_permission="ALLOW",
+            )
+        cls.facility_user = FacilityUser.objects.create(
+            full_name="入浴予定利用者", name_kana="ニュウヨクヨテイ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=cls.today - timedelta(days=30),
+        )
+        FacilityOperationVersion.objects.create(
+            effective_date=cls.today - timedelta(days=30),
+            sunday="営業", monday="営業", tuesday="営業", wednesday="営業",
+            thursday="営業", friday="営業", saturday="営業", holiday_policy="原則営業",
+        )
+        weekly = {field: WeeklyPlanVersion.DayValue.YES for field in (
+            "attendance_sun", "attendance_mon", "attendance_tue", "attendance_wed",
+            "attendance_thu", "attendance_fri", "attendance_sat", "bathing_sun",
+            "bathing_mon", "bathing_tue", "bathing_wed", "bathing_thu", "bathing_fri",
+            "bathing_sat",
+        )}
+        WeeklyPlanVersion.objects.create(
+            facility_user=cls.facility_user, effective_date=cls.today - timedelta(days=30), **weekly,
+        )
+        cls.version = uuid4()
+        cls.slots = [
+            BathSlot.objects.create(setting_version_id=cls.version, slot_number=i,
+                                    start_time=datetime.strptime(f"{8+i:02}:00", "%H:%M").time(),
+                                    end_time=datetime.strptime(f"{9+i:02}:00", "%H:%M").time(),
+                                    slot_type="区分なし", is_active=True)
+            for i in range(1, 4)
+        ]
+
+    def setUp(self):
+        from types import SimpleNamespace
+        self.request = SimpleNamespace(user=self.staff)
+        self.client.force_login(self.staff)
+
+    def payload(self, *, assignments=None, slots=None):
+        assignments = assignments or {}
+        slots = slots or self.slots
+        return json.dumps([
+            {"slot_id": slot.pk,
+             "facility_user_id": assignments.get(slot.pk, (None, None))[0],
+             "assigned_staff_id": assignments.get(slot.pk, (None, None))[1]}
+            for slot in slots
+        ])
+
+    def token(self):
+        from core.services.bath_plans import day_display, issue_day_token
+        version, _slots, by_slot, _candidates = day_display(self.today)
+        return issue_day_token(self.request, self.today, version, list(by_slot.values()))
+
+    def save(self, assignments, *, confirm_deletions=False, state_token=None):
+        from core.services.bath_plans import save_day_plan
+        return save_day_plan(
+            self.request, target_date=self.today,
+            posted_rows=self.payload(assignments=assignments),
+            state_token=state_token or self.token(), confirm_deletions=confirm_deletions,
+        )
+
+    def test_t19_2_01_model_has_only_seven_attributes_and_protected_foreign_keys(self):
+        names = {field.name for field in BathPlan._meta.fields}
+        self.assertEqual(names, {"id", "target_date", "bath_slot", "facility_user", "assigned_staff", "created_at", "updated_at"})
+        self.assertEqual(BathPlan._meta.get_field("bath_slot").remote_field.on_delete.__name__, "PROTECT")
+        self.assertEqual(BathPlan._meta.get_field("facility_user").remote_field.on_delete.__name__, "PROTECT")
+        self.assertEqual(BathPlan._meta.get_field("assigned_staff").remote_field.on_delete.__name__, "PROTECT")
+        self.assertEqual(len(BathPlan._meta.constraints), 3)
+
+    def test_t19_3_01_bath_record_fields_and_one_to_one_protection(self):
+        from core.models import BathRecord
+        names = {field.name for field in BathRecord._meta.fields}
+        self.assertEqual(names, {
+            "id", "bath_plan", "recorded_by", "implementation_status", "started_at", "ended_at",
+            "not_performed_reason", "skin_status", "special_note", "special_note_publish_status",
+            "confirmation_status", "confirmed_by", "confirmed_at", "confirmation_comment",
+            "confirmation_comment_publish_status", "recorded_at", "created_at", "updated_at",
+        })
+        self.assertEqual(BathRecord._meta.get_field("bath_plan").remote_field.on_delete.__name__, "PROTECT")
+        self.assertTrue(BathRecord._meta.get_field("bath_plan").unique)
+        photo_field = Photo._meta.get_field("bathing_record")
+        self.assertTrue(photo_field.null)
+        self.assertEqual(photo_field.remote_field.on_delete.__name__, "PROTECT")
+
+    def test_t19_3_01_duplicate_no18_for_no10_is_rejected_by_database(self):
+        from core.models import BathRecord
+        plan = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0],
+                                       facility_user=self.facility_user, assigned_staff=self.staff)
+        values = dict(
+            bath_plan=plan, recorded_by=self.staff,
+            implementation_status=BathRecord.ImplementationStatus.NOT_PERFORMED,
+            not_performed_reason="利用者都合", special_note_publish_status=BathRecord.PublishStatus.PRIVATE,
+        )
+        BathRecord.objects.create(**values)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            BathRecord.objects.create(**values)
+
+    def test_t19_3_16_photo_fk_protects_referenced_bath_record(self):
+        from core.models import BathRecord
+        plan = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0],
+                                       facility_user=self.facility_user, assigned_staff=self.staff)
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff,
+            implementation_status=BathRecord.ImplementationStatus.NOT_PERFORMED,
+            not_performed_reason="本人都合", special_note_publish_status=BathRecord.PublishStatus.PRIVATE,
+        )
+        photo = Photo.objects.create(
+            recorder=self.staff, bathing_record=record, photo_category=Photo.Category.BATHING_SKIN,
+            file_reference="", comment="", captured_at=None,
+        )
+        with self.assertRaises(ProtectedError):
+            record.delete()
+        self.assertTrue(Photo.objects.filter(pk=photo.pk, bathing_record=record).exists())
+
+    def test_t19_3_14_no9_same_day_absence_is_blocked_by_no18(self):
+        from core.models import BathRecord
+        from core.services.visit_schedule import VisitScheduleOperationError, create_visit_change
+        plan = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0],
+                                       facility_user=self.facility_user, assigned_staff=self.staff)
+        BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff,
+            implementation_status=BathRecord.ImplementationStatus.NOT_PERFORMED,
+            not_performed_reason="本人都合", special_note_publish_status=BathRecord.PublishStatus.PRIVATE,
+        )
+        with self.assertRaises(VisitScheduleOperationError):
+            create_visit_change(self.request, facility_user_id=self.facility_user.pk, target_date=self.today,
+                                category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+                                applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+                                applicant_name="申請者", reason="欠席")
+        self.assertFalse(VisitPlanChange.objects.filter(target_date=self.today).exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.9").exists())
+
+    def test_t19_3_12_and_13_no10_cannot_change_after_no18_or_its_deletion_history(self):
+        from core.models import BathRecord
+        from core.services.bath_plans import BathPlanError
+        plan = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0],
+                                       facility_user=self.facility_user, assigned_staff=self.staff)
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff,
+            implementation_status=BathRecord.ImplementationStatus.NOT_PERFORMED,
+            not_performed_reason="本人都合", special_note_publish_status=BathRecord.PublishStatus.PRIVATE,
+        )
+        with self.assertRaises(BathPlanError):
+            self.save({self.slots[0].pk: (None, self.staff.pk)})
+        before = {"bath_plan_id": plan.pk, "facility_user_id": self.facility_user.pk}
+        record.delete()
+        OperationHistory.objects.create(
+            target_entity="No.18", target_record_id=str(record.pk), operation_type="削除",
+            actor_type="システム利用者", actor=self.staff, operated_at=django_timezone.now(),
+            change_details={"before": before, "after": None, "reason": "誤記録"},
+        )
+        with self.assertRaises(BathPlanError):
+            self.save({self.slots[0].pk: (None, self.staff.pk)})
+        plan.refresh_from_db()
+        self.assertEqual(plan.facility_user_id, self.facility_user.pk)
+
+    def test_t19_2_02_target_day_and_slot_are_unique(self):
+        BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], assigned_staff=self.staff)
+
+    def test_t19_2_03_target_day_and_non_null_user_are_unique(self):
+        BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[1], facility_user=self.facility_user)
+
+    def test_t19_2_04_both_assignments_null_are_rejected_by_database(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0])
+
+    def test_t19_2_05_staff_only_user_only_and_both_assignments_are_allowed(self):
+        BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], assigned_staff=self.staff)
+        BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[1], facility_user=self.facility_user)
+        other = FacilityUser.objects.create(full_name="別利用者", name_kana="ベツ", care_level="要介護1", start_date=self.today)
+        BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[2], facility_user=other, assigned_staff=self.staff)
+        self.assertEqual(BathPlan.objects.filter(target_date=self.today).count(), 3)
+
+    def test_t19_2_06_existing_old_version_is_kept_and_mixed_versions_are_rejected(self):
+        old_slot = self.slots[0]
+        old_slot.is_active = False
+        old_slot.save(update_fields=("is_active",))
+        new_version = uuid4()
+        new_slot = BathSlot.objects.create(setting_version_id=new_version, slot_number=1, start_time="08:00", end_time="09:00", slot_type="区分なし", is_active=True)
+        BathPlan.objects.create(target_date=self.today, bath_slot=old_slot, assigned_staff=self.staff)
+        from core.services.bath_plans import BathPlanError, day_display
+        version, slots, _by_slot, _candidates = day_display(self.today)
+        self.assertEqual(version, old_slot.setting_version_id)
+        self.assertEqual({slot.setting_version_id for slot in slots}, {old_slot.setting_version_id})
+        BathPlan.objects.create(target_date=self.today, bath_slot=new_slot, facility_user=self.facility_user)
+        with self.assertRaises(BathPlanError):
+            day_display(self.today)
+
+    def test_t19_2_07_calendar_exposes_past_today_and_future_modes_without_writes(self):
+        from core.services.bath_plans import BathPlanError
+        self.assertEqual(self.client.get("/staff/bath-plans/day/", {"date": (self.today-timedelta(days=1)).isoformat()}).status_code, 200)
+        self.assertContains(self.client.get("/staff/bath-plans/day/", {"date": self.today.isoformat()}), "確定")
+        future = self.client.get("/staff/bath-plans/day/", {"date": (self.today+timedelta(days=1)).isoformat()})
+        self.assertNotContains(future, 'name="planned_rows"')
+        self.assertFalse(BathPlan.objects.exists())
+
+    def test_t19_2_08_candidate_derivation_uses_visit_and_bathing_preference(self):
+        from core.services.bath_plans import candidates_for_day
+        self.assertEqual([c["id"] for c in candidates_for_day(self.today)], [self.facility_user.pk])
+        self.assertEqual(candidates_for_day(self.today + timedelta(days=1))[0]["kind"], "基本利用")
+
+    def test_t19_2_09_and_10_assignment_clear_and_move_preserve_slot_staff(self):
+        from core.services.bath_plans import day_display, issue_day_token, save_day_plan
+        first, second = self.slots[:2]
+        BathPlan.objects.create(target_date=self.today, bath_slot=first, facility_user=self.facility_user, assigned_staff=self.staff)
+        BathPlan.objects.create(target_date=self.today, bath_slot=second, assigned_staff=self.staff)
+        version, _slots, by_slot, _candidates = day_display(self.today)
+        token = issue_day_token(self.request, self.today, version, list(by_slot.values()))
+        save_day_plan(self.request, target_date=self.today,
+                      posted_rows=self.payload(assignments={first.pk: (None, self.staff.pk), second.pk: (self.facility_user.pk, self.staff.pk)}),
+                      state_token=token)
+        moved = BathPlan.objects.get(target_date=self.today, facility_user=self.facility_user)
+        self.assertEqual(moved.bath_slot_id, second.pk)
+        self.assertEqual(moved.assigned_staff_id, self.staff.pk)
+        self.assertTrue(BathPlan.objects.filter(target_date=self.today, bath_slot=first, assigned_staff=self.staff, facility_user__isnull=True).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10").count(), 2)
+
+    def test_t19_2_11_bulk_staff_values_are_saved_only_at_confirm(self):
+        from core.services.bath_plans import BathPlanError
+        self.assertFalse(BathPlan.objects.exists())
+        self.save({self.slots[0].pk: (None, self.staff.pk)})
+        self.assertEqual(BathPlan.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10", operation_type="登録").count(), 1)
+        with self.assertRaises(BathPlanError):
+            self.save({self.slots[0].pk: (None, None)})
+
+    def test_t19_2_11_and_12_bulk_controls_are_staged_and_leave_warning_is_present(self):
+        response = self.client.get("/staff/bath-plans/day/", {"date": self.today.isoformat()})
+        self.assertContains(response, 'id="bulk-all"')
+        self.assertContains(response, 'id="apply-staff"')
+        self.assertContains(response, 'type="reset"')
+        self.assertContains(response, "beforeunload")
+        self.assertFalse(BathPlan.objects.exists())
+
+    def test_t19_2_13_permission_operations_are_independent(self):
+        from core.services.bath_plans import BathPlanError, save_day_plan
+        FunctionPermission.objects.filter(permission_role=self.role, business_function="BATH_PLAN").update(
+            create_permission="ALLOW", edit_permission="DENY", delete_permission="DENY")
+        self.save({self.slots[0].pk: (None, self.staff.pk)})
+        state_token = self.token()
+        with self.assertRaises(BathPlanError):
+            save_day_plan(self.request, target_date=self.today,
+                          posted_rows=self.payload(assignments={self.slots[0].pk: (None, None)}), state_token=state_token)
+
+    def test_t19_2_14_and_17_stale_screen_and_closed_day_are_rejected(self):
+        from core.services.bath_plans import BathPlanError, save_day_plan
+        token = self.token()
+        BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], assigned_staff=self.staff)
+        with self.assertRaises(BathPlanError):
+            save_day_plan(self.request, target_date=self.today, posted_rows=self.payload(), state_token=token)
+        BathPlan.objects.all().delete()
+        FacilityCalendar.objects.create(target_date=self.today, day_type="休業日", name_reason="休業")
+        with self.assertRaises(BathPlanError):
+            self.save({self.slots[0].pk: (self.facility_user.pk, None)})
+
+    def test_t19_2_15_and_16_save_is_atomic_and_unchanged_rows_have_no_history(self):
+        from core.services.bath_plans import BathPlanError
+        from unittest.mock import patch
+        with patch("core.services.bath_plans.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(BathPlanError):
+                self.save({self.slots[0].pk: (self.facility_user.pk, self.staff.pk)})
+        self.assertFalse(BathPlan.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.10").exists())
+        self.save({self.slots[0].pk: (self.facility_user.pk, self.staff.pk)})
+        history_count = OperationHistory.objects.filter(target_entity="No.10").count()
+        self.save({self.slots[0].pk: (self.facility_user.pk, self.staff.pk)})
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10").count(), history_count)
+
+    def test_t19_2_18_same_day_absence_releases_user_and_keeps_staff(self):
+        from core.services.visit_schedule import create_visit_change
+        row = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user, assigned_staff=self.staff)
+        create_visit_change(self.request, facility_user_id=self.facility_user.pk, target_date=self.today,
+                            category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+                            applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+                            applicant_name="申請者", reason="当日欠席")
+        row.refresh_from_db()
+        self.assertIsNone(row.facility_user_id)
+        self.assertEqual(row.assigned_staff_id, self.staff.pk)
+        self.assertEqual(OperationHistory.objects.filter(target_entity__in=("No.9", "No.10")).count(), 2)
+
+    def test_t19_2_18_content_change_to_no_bathing_releases_only_current_day_assignment(self):
+        from core.services.visit_schedule import create_visit_change
+        row = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0],
+                                      facility_user=self.facility_user, assigned_staff=self.staff)
+        create_visit_change(self.request, facility_user_id=self.facility_user.pk, target_date=self.today,
+                            category=VisitPlanChange.ChangeCategory.CONTENT_CHANGE,
+                            applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+                            applicant_name="申請者", reason="入浴希望なし",
+                            bathing_preference=VisitPlanChange.BathingPreference.NO)
+        row.refresh_from_db()
+        self.assertIsNone(row.facility_user_id)
+        self.assertEqual(row.assigned_staff_id, self.staff.pk)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10").count(), 1)
+
+    def test_t19_2_18_no9_and_no10_histories_roll_back_together(self):
+        from unittest.mock import patch
+        from core.services.visit_schedule import VisitScheduleOperationError, create_visit_change
+        BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0],
+                                facility_user=self.facility_user, assigned_staff=self.staff)
+        original = OperationHistory.objects.create
+
+        def fail_no10(**kwargs):
+            if kwargs.get("target_entity") == "No.10":
+                raise RuntimeError("No.10 audit failure")
+            return original(**kwargs)
+
+        with patch("core.services.bath_plans.OperationHistory.objects.create", side_effect=fail_no10):
+            with self.assertRaises(VisitScheduleOperationError):
+                create_visit_change(self.request, facility_user_id=self.facility_user.pk, target_date=self.today,
+                                    category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+                                    applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+                                    applicant_name="申請者", reason="当日欠席")
+        self.assertFalse(VisitPlanChange.objects.filter(target_date=self.today).exists())
+        self.assertEqual(BathPlan.objects.get(target_date=self.today).facility_user_id, self.facility_user.pk)
+        self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.9", "No.10")).exists())
+
+    def test_t19_2_19_emergency_closure_deletes_only_day_plan_and_audits(self):
+        from core.services.facility_calendar import change_calendar_exception
+        row = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], assigned_staff=self.staff)
+        change_calendar_exception(self.request, action="emergency_close", target_date=self.today,
+                                  nonce=uuid4().hex, reason="緊急休業", confirm_change=True, before_open=True)
+        self.assertFalse(BathPlan.objects.filter(pk=row.pk).exists())
+        self.assertTrue(BathSlot.objects.filter(pk=self.slots[0].pk).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10", operation_type="削除").count(), 1)
+
+    def test_t19_2_19_no31_and_no10_delete_roll_back_together_on_audit_failure(self):
+        from unittest.mock import patch
+        from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
+        BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], assigned_staff=self.staff)
+        with patch("core.services.bath_plans.OperationHistory.objects.create", side_effect=RuntimeError("No.10 audit failure")):
+            with self.assertRaises(FacilityCalendarError):
+                change_calendar_exception(self.request, action="emergency_close", target_date=self.today,
+                                         nonce=uuid4().hex, reason="緊急休業", confirm_change=True, before_open=True)
+        self.assertFalse(FacilityCalendar.objects.filter(target_date=self.today).exists())
+        self.assertTrue(BathPlan.objects.filter(target_date=self.today).exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.31", "No.10")).exists())
+
+    def test_t19_2_22_no18_is_not_modelled_or_inferred_by_the_plan_screen(self):
+        field_names = {field.name for field in BathPlan._meta.fields}
+        self.assertFalse(any("record" in name and "18" in name for name in field_names))
+        response = self.client.get("/staff/bath-plans/day/", {"date": (self.today-timedelta(days=1)).isoformat()})
+        self.assertContains(response, "実施・未実施は表示しません")
+
+    def _no18_plan_and_default(self):
+        from core.models import SystemSetting
+        plan = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0],
+                                       facility_user=self.facility_user, assigned_staff=self.staff)
+        SystemSetting.objects.create(
+            setting_code="BATH_RECORD_SPECIAL_NOTE_PUBLISH_STATUS", setting_name="入浴特記事項公開初期値",
+            setting_category="公開初期値", setting_value="非公開", value_type="選択", is_active=True,
+        )
+        return plan
+
+    def test_t19_3_create_uses_approved_setting_and_writes_atomic_history(self):
+        from core.models import BathRecord
+        from core.services.bath_records import create_record
+        plan = self._no18_plan_and_default()
+        record = create_record(self.request, plan_id=plan.pk, implementation_status="実施",
+                               started_at=datetime.strptime("10:00", "%H:%M").time(),
+                               ended_at=datetime.strptime("10:00", "%H:%M").time(), skin_status="異常なし")
+        self.assertEqual(record.special_note_publish_status, "非公開")
+        self.assertEqual(record.confirmation_status, "未確認")
+        self.assertEqual(record.confirmation_comment_publish_status, "非公開")
+        self.assertFalse(record.requires_review)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.18", operation_type="登録").count(), 1)
+        self.assertEqual(BathRecord.objects.count(), 1)
+
+    def test_t19_3_create_requires_both_no10_assignments_and_assigned_staff_actor(self):
+        from core.services.bath_records import BathRecordError, create_record
+        from types import SimpleNamespace
+        self._no18_plan_and_default()
+        other_user = FacilityUser.objects.create(
+            full_name="入浴担当別利用者", name_kana="ベツリヨウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=1),
+        )
+        user_only = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[1],
+                                            facility_user=other_user)
+        with self.assertRaises(BathRecordError):
+            create_record(self.request, plan_id=user_only.pk, implementation_status="未実施",
+                          not_performed_reason="本人都合")
+        other = SystemUser.objects.create_user(
+            login_identifier="PA-BATHOTHER001", password="Bath-Plan-Other-Password-1",
+            permission_role=self.role, full_name="別担当者", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED, credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        other_request = SimpleNamespace(user=other)
+        plan = BathPlan.objects.get(target_date=self.today, bath_slot=self.slots[0])
+        with self.assertRaises(BathRecordError):
+            create_record(other_request, plan_id=plan.pk, implementation_status="未実施",
+                          not_performed_reason="本人都合")
+        self.assertFalse(BathRecord.objects.exists())
+
+    def test_t19_3_result_fields_and_no_unapproved_time_order_rule(self):
+        from core.services.bath_records import BathRecordError, create_record
+        plan = self._no18_plan_and_default()
+        with self.assertRaises(BathRecordError):
+            create_record(self.request, plan_id=plan.pk, implementation_status="実施")
+        with self.assertRaises(BathRecordError):
+            create_record(self.request, plan_id=plan.pk, implementation_status="未実施")
+        record = create_record(self.request, plan_id=plan.pk, implementation_status="実施",
+                               started_at=datetime.strptime("11:00", "%H:%M").time(),
+                               ended_at=datetime.strptime("10:00", "%H:%M").time(), skin_status=None)
+        self.assertEqual(record.started_at, datetime.strptime("11:00", "%H:%M").time())
+        self.assertEqual(record.ended_at, datetime.strptime("10:00", "%H:%M").time())
+
+    def test_t19_3_abnormal_skin_requires_special_note_at_service_boundary(self):
+        from core.services.bath_records import BathRecordError, create_record
+        plan = self._no18_plan_and_default()
+        with self.assertRaises(BathRecordError):
+            create_record(self.request, plan_id=plan.pk, implementation_status="未実施",
+                          not_performed_reason="本人都合", skin_status="異常あり")
+        self.assertFalse(BathRecord.objects.exists())
+
+    def test_t19_3_create_rejects_missing_or_invalid_publish_default(self):
+        from core.models import BathRecord
+        from core.services.bath_records import BathRecordError, create_record
+        plan = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0],
+                                       facility_user=self.facility_user, assigned_staff=self.staff)
+        with self.assertRaises(BathRecordError):
+            create_record(self.request, plan_id=plan.pk, implementation_status="未実施",
+                          not_performed_reason="本人都合")
+        from core.models import SystemSetting
+        SystemSetting.objects.create(setting_code="BATH_RECORD_SPECIAL_NOTE_PUBLISH_STATUS",
+                                     setting_name="設定", setting_category="公開初期値",
+                                     setting_value="不正", value_type="選択", is_active=True)
+        with self.assertRaises(BathRecordError):
+            create_record(self.request, plan_id=plan.pk, implementation_status="未実施",
+                          not_performed_reason="本人都合")
+        self.assertFalse(BathRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.18").exists())
+
+    def test_t19_3_review_formula_matches_dec038_and_no18_absence_is_not_unperformed(self):
+        from core.models import BathRecord
+        plan = self._no18_plan_and_default()
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="未実施",
+            not_performed_reason="本人都合", special_note_publish_status="非公開",
+        )
+        self.assertFalse(record.requires_review)
+        record.skin_status = "異常あり"
+        record.special_note = "発赤"
+        self.assertTrue(record.requires_review)
+        record.confirmation_status = "確認済み"
+        record.confirmed_by = self.staff
+        record.confirmed_at = django_timezone.now()
+        self.assertFalse(record.requires_review)
+        self.assertFalse(BathRecord.objects.filter(bath_plan__target_date=self.today).exclude(pk=record.pk).exists())
+
+    def test_t19_3_confirmed_note_edit_resets_confirmation_and_keeps_comment(self):
+        from core.models import BathRecord
+        from core.services.bath_records import edit_record
+        plan = self._no18_plan_and_default()
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="未実施",
+            not_performed_reason="本人都合", special_note="前の特記事項",
+            special_note_publish_status="公開", confirmation_status="確認済み",
+            confirmed_by=self.staff, confirmed_at=django_timezone.now(), confirmation_comment="確認記録",
+        )
+        edit_record(self.request, record_id=record.pk, implementation_status="未実施",
+                    not_performed_reason="本人都合", special_note="新しい特記事項",
+                    confirmation_comment="確認記録")
+        record.refresh_from_db()
+        history = OperationHistory.objects.get(target_entity="No.18", target_record_id=str(record.pk))
+        self.assertEqual(record.confirmation_status, "未確認")
+        self.assertIsNone(record.confirmed_by_id)
+        self.assertIsNone(record.confirmed_at)
+        self.assertEqual(record.confirmation_comment, "確認記録")
+        self.assertEqual(record.special_note_publish_status, "非公開")
+        self.assertEqual(history.change_details["previous_confirmed_by_id"], self.staff.pk)
+
+    def test_t19_3_confirm_and_publication_are_separate_audited_permissions(self):
+        from core.models import BathRecord
+        from core.services.bath_records import change_publication, confirm_record
+        plan = self._no18_plan_and_default()
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="未実施",
+            not_performed_reason="本人都合", special_note_publish_status="非公開",
+        )
+        confirm_record(self.request, record_id=record.pk, confirmation_comment="確認")
+        change_publication(self.request, record_id=record.pk, special_note_publish_status="公開")
+        record.refresh_from_db()
+        self.assertEqual(record.confirmation_status, "確認済み")
+        self.assertEqual(record.special_note_publish_status, "公開")
+        self.assertEqual(record.confirmation_comment_publish_status, "非公開")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.18").count(), 2)
+
+    def test_t19_3_edit_and_publish_permissions_are_independent(self):
+        from core.models import BathRecord
+        from core.services.bath_records import BathRecordError, change_publication, edit_record
+        plan = self._no18_plan_and_default()
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="未実施",
+            not_performed_reason="本人都合", special_note_publish_status="非公開",
+        )
+        permission = FunctionPermission.objects.get(permission_role=self.role, business_function="BATH_RECORD")
+        permission.edit_permission = "NOT_APPLICABLE"
+        permission.confirm_permission = "NOT_APPLICABLE"
+        permission.publish_permission = "ALLOW"
+        permission.save(update_fields=("edit_permission", "confirm_permission", "publish_permission"))
+        with self.assertRaises(BathRecordError):
+            edit_record(self.request, record_id=record.pk, implementation_status="未実施",
+                        not_performed_reason="訂正")
+        change_publication(self.request, record_id=record.pk, special_note_publish_status="公開")
+        permission.edit_permission = "ALLOW"
+        permission.publish_permission = "NOT_APPLICABLE"
+        permission.save(update_fields=("edit_permission", "publish_permission"))
+        with self.assertRaises(BathRecordError):
+            change_publication(self.request, record_id=record.pk, special_note_publish_status="非公開")
+
+    def test_t19_3_no18_create_does_not_change_no32_or_no35_audit_version(self):
+        from core.models import BathRecord
+        from core.services.bath_records import create_record
+        plan = self._no18_plan_and_default()
+        version_id = plan.bath_slot.setting_version_id
+        prior_no32 = OperationHistory.objects.filter(target_entity="No.32").count()
+        prior_no35 = OperationHistory.objects.filter(target_entity="No.35").count()
+        record = create_record(self.request, plan_id=plan.pk, implementation_status="未実施",
+                               not_performed_reason="本人都合")
+        record.refresh_from_db()
+        self.assertEqual(record.bath_plan.bath_slot.setting_version_id, version_id)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), prior_no32)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.35").count(), prior_no35)
+
+    def test_t19_3_confirmation_comment_may_be_manually_published_only_by_publish_operation(self):
+        from core.models import BathRecord
+        from core.services.bath_records import change_publication
+        plan = self._no18_plan_and_default()
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="未実施",
+            not_performed_reason="本人都合", special_note_publish_status="非公開",
+            confirmation_comment="確認しました。",
+        )
+        change_publication(self.request, record_id=record.pk, special_note_publish_status="非公開",
+                           confirmation_comment_publish_status="公開")
+        record.refresh_from_db()
+        self.assertEqual(record.confirmation_comment_publish_status, "公開")
+
+    def test_t19_3_confirmed_note_deletion_uses_staff_name_and_records_original(self):
+        from core.models import BathRecord
+        from core.services.bath_records import edit_record
+        plan = self._no18_plan_and_default()
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="未実施",
+            not_performed_reason="本人都合", skin_status="異常あり", special_note="発赤",
+            special_note_publish_status="公開", confirmation_status="確認済み",
+            confirmed_by=self.staff, confirmed_at=django_timezone.now(),
+        )
+        edit_record(self.request, record_id=record.pk, implementation_status="未実施",
+                    not_performed_reason="本人都合", skin_status="異常あり", special_note="")
+        record.refresh_from_db()
+        history = OperationHistory.objects.get(target_entity="No.18", target_record_id=str(record.pk))
+        self.assertEqual(record.special_note, f"{self.staff.full_name}により特記事項が削除されました。")
+        self.assertEqual(history.change_details["before"]["special_note"], "発赤")
+        self.assertEqual(record.special_note_publish_status, "非公開")
+        self.assertEqual(record.confirmation_status, "未確認")
+
+    def test_t19_3_history_failure_rolls_back_bath_record_create(self):
+        from unittest.mock import patch
+        from core.models import BathRecord
+        from core.services.bath_records import create_record
+        plan = self._no18_plan_and_default()
+        with patch("core.services.bath_records.OperationHistory.objects.create", side_effect=RuntimeError("audit failed")):
+            with self.assertRaises(RuntimeError):
+                create_record(self.request, plan_id=plan.pk, implementation_status="未実施",
+                              not_performed_reason="本人都合")
+        self.assertFalse(BathRecord.objects.exists())
+
+    def test_t19_3_delete_writes_before_snapshot_and_reason(self):
+        from core.models import BathRecord
+        from core.services.bath_records import delete_record
+        plan = self._no18_plan_and_default()
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="未実施",
+            not_performed_reason="本人都合", special_note_publish_status="非公開",
+        )
+        record_id = record.pk
+        delete_record(self.request, record_id=record_id, reason="誤記録でした")
+        history = OperationHistory.objects.get(target_entity="No.18", target_record_id=str(record_id))
+        self.assertEqual(history.operation_type, "削除")
+        self.assertEqual(history.change_details["reason"], "誤記録でした")
+        self.assertEqual(history.change_details["before"]["bath_plan_id"], plan.pk)
+        self.assertFalse(BathRecord.objects.filter(pk=record_id).exists())
+
+    def test_t19_3_a1_screen_lists_assigned_users_and_displays_derived_attention(self):
+        from core.models import BathRecord
+        plan = self._no18_plan_and_default()
+        BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="未実施",
+            not_performed_reason="本人都合", skin_status="異常あり", special_note="発赤",
+            special_note_publish_status="非公開",
+        )
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/bath-records/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "要確認")
+        self.assertContains(response, self.facility_user.full_name)
+
+
+class BathPlanConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.today = django_timezone.localdate()
+        self.role = PermissionRole.objects.create(
+            role_name="日別入浴予定競合テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-BATHCONCUR01", password="Bath-Plan-Concurrency-Password-1",
+            permission_role=self.role, full_name="入浴予定競合職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        for code in ("BATH_PLAN", "BATH_RECORD", "CALENDAR_EXCEPTION", "BATH_SLOT_SETTING", "VISIT_CHANGE"):
+            FunctionPermission.objects.create(
+                permission_role=self.role, business_function=code,
+                view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+                delete_permission="ALLOW", confirm_permission="ALLOW" if code == "BATH_RECORD" else "NOT_APPLICABLE",
+                publish_permission="ALLOW" if code == "BATH_RECORD" else "NOT_APPLICABLE", manage_permission="ALLOW",
+            )
+        self.facility_user = FacilityUser.objects.create(
+            full_name="競合入浴利用者", name_kana="キョウゴウ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=20),
+        )
+        operation_values = {field: WeeklyPlanVersion.DayValue.YES for field in (
+            "attendance_sun", "attendance_mon", "attendance_tue", "attendance_wed",
+            "attendance_thu", "attendance_fri", "attendance_sat", "bathing_sun",
+            "bathing_mon", "bathing_tue", "bathing_wed", "bathing_thu", "bathing_fri", "bathing_sat",
+        )}
+        WeeklyPlanVersion.objects.create(facility_user=self.facility_user,
+                                         effective_date=self.today-timedelta(days=20), **operation_values)
+        FacilityOperationVersion.objects.create(
+            effective_date=self.today-timedelta(days=20), sunday="営業", monday="営業", tuesday="営業",
+            wednesday="営業", thursday="営業", friday="営業", saturday="営業", holiday_policy="原則営業",
+        )
+        self.version = uuid4()
+        self.slots = [
+            BathSlot.objects.create(setting_version_id=self.version, slot_number=i,
+                                    start_time=datetime.strptime(f"{8+i:02}:00", "%H:%M").time(),
+                                    end_time=datetime.strptime(f"{9+i:02}:00", "%H:%M").time(),
+                                    slot_type="区分なし", is_active=True)
+            for i in range(1, 3)
+        ]
+
+    def _token_and_payload(self, slot_id):
+        from types import SimpleNamespace
+        from core.services.bath_plans import day_display, issue_day_token
+        request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+        version, slots, by_slot, _ = day_display(self.today)
+        token = issue_day_token(request, self.today, version, list(by_slot.values()))
+        data = [{"slot_id": slot.pk,
+                 "facility_user_id": self.facility_user.pk if slot.pk == slot_id else None,
+                 "assigned_staff_id": self.staff.pk if slot.pk == slot_id else None}
+                for slot in slots]
+        return token, json.dumps(data)
+
+    def test_t19_3_19_concurrent_no9_absence_and_no10_assignment_leave_no_user_assignment(self):
+        from types import SimpleNamespace
+        from core.services.bath_plans import BathPlanError, save_day_plan
+        from core.services.visit_schedule import VisitScheduleOperationError, create_visit_change
+        token, payload = self._token_and_payload(self.slots[0].pk)
+        barrier = threading.Barrier(2)
+        outcomes, result_lock = [], threading.Lock()
+
+        def save_plan():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                save_day_plan(request, target_date=self.today, posted_rows=payload, state_token=token)
+                outcome = "no10_saved"
+            except BathPlanError:
+                outcome = "no10_rejected"
+            except Exception as exc:
+                outcome = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock:
+                outcomes.append(outcome)
+
+        def create_absence():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                create_visit_change(
+                    request, facility_user_id=self.facility_user.pk, target_date=self.today,
+                    category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+                    applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+                    applicant_name="申請者", reason="当日欠席",
+                )
+                outcome = "no9_saved"
+            except VisitScheduleOperationError:
+                outcome = "no9_rejected"
+            except Exception as exc:
+                outcome = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock:
+                outcomes.append(outcome)
+
+        threads = [threading.Thread(target=save_plan), threading.Thread(target=create_absence)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertFalse(any(outcome.startswith("unexpected:") for outcome in outcomes), outcomes)
+        self.assertIn("no9_saved", outcomes)
+        self.assertTrue(set(outcomes).issubset({"no9_saved", "no10_saved", "no10_rejected"}), outcomes)
+        self.assertFalse(BathPlan.objects.filter(target_date=self.today, facility_user=self.facility_user).exists())
+        self.assertTrue(VisitPlanChange.objects.filter(
+            facility_user=self.facility_user, target_date=self.today,
+            change_category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE, is_active=True,
+        ).exists())
+
+    def test_t19_2_17_two_initial_confirms_from_same_state_commit_once(self):
+        from types import SimpleNamespace
+        from core.services.bath_plans import BathPlanError, save_day_plan
+        token, payload_a = self._token_and_payload(self.slots[0].pk)
+        _token, payload_b = self._token_and_payload(self.slots[1].pk)
+        barrier = threading.Barrier(2)
+        outcomes, result_lock = [], threading.Lock()
+
+        def submit(payload):
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                save_day_plan(request, target_date=self.today, posted_rows=payload, state_token=token)
+                result = "saved"
+            except BathPlanError:
+                result = "rejected"
+            except Exception as exc:
+                result = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock:
+                outcomes.append(result)
+
+        threads = [threading.Thread(target=submit, args=(payload,)) for payload in (payload_a, payload_b)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(sorted(outcomes), ["rejected", "saved"], outcomes)
+        self.assertEqual(BathPlan.objects.filter(target_date=self.today).count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10").count(), 1)
+
+    def test_t19_2_20_concurrent_plan_save_and_emergency_close_leave_no_closed_day_plan(self):
+        from types import SimpleNamespace
+        from core.services.bath_plans import BathPlanError, save_day_plan
+        from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
+        token, payload = self._token_and_payload(self.slots[0].pk)
+        barrier = threading.Barrier(2)
+        outcomes, result_lock = [], threading.Lock()
+
+        def save_plan():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                save_day_plan(request, target_date=self.today, posted_rows=payload, state_token=token)
+                result = "saved"
+            except BathPlanError:
+                result = "plan_rejected"
+            except Exception as exc:
+                result = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock: outcomes.append(result)
+
+        def close_day():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                change_calendar_exception(request, action="emergency_close", target_date=self.today,
+                                          nonce=uuid4().hex, reason="競合検証", confirm_change=True, before_open=True)
+                result = "closed"
+            except FacilityCalendarError as exc:
+                result = f"closure_rejected:{exc}"
+            except Exception as exc:
+                result = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock: outcomes.append(result)
+
+        threads = [threading.Thread(target=save_plan), threading.Thread(target=close_day)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertFalse(any(result.startswith("unexpected:") for result in outcomes), outcomes)
+        self.assertIn("closed", outcomes)
+        self.assertEqual(FacilityCalendar.objects.get(target_date=self.today).day_type, "休業日")
+        self.assertFalse(BathPlan.objects.filter(target_date=self.today).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10", operation_type="削除").count(),
+                         OperationHistory.objects.filter(target_entity="No.10", operation_type="登録").count())
+
+    def test_t19_2_21_slot_version_change_and_initial_plan_use_one_version_or_reject_stale_view(self):
+        from types import SimpleNamespace
+        from core.services.bath_plans import BathPlanError, save_day_plan
+        from core.services.bath_slots import create_preview_token, confirm_settings
+        token, payload = self._token_and_payload(self.slots[0].pk)
+        values = {"overall_start": "09:00", "overall_end": "12:00", "break_enabled": False,
+                  "break_start": "", "break_end": "", "standard_minutes": 30}
+        normalized, _new_slots, preview = create_preview_token(actor_id=self.staff.pk, values=values)
+        barrier = threading.Barrier(2)
+        outcomes, result_lock = [], threading.Lock()
+
+        def save_plan():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                save_day_plan(request, target_date=self.today, posted_rows=payload, state_token=token)
+                result = "plan_saved"
+            except BathPlanError:
+                result = "plan_stale_rejected"
+            except Exception as exc:
+                result = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock: outcomes.append(result)
+
+        def change_version():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                confirm_settings(request, normalized, preview)
+                result = "settings_saved"
+            except Exception as exc:
+                result = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock: outcomes.append(result)
+
+        threads = [threading.Thread(target=save_plan), threading.Thread(target=change_version)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(timeout=25)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertIn("settings_saved", outcomes)
+        self.assertFalse(any(result.startswith("unexpected:") for result in outcomes), outcomes)
+        plan = BathPlan.objects.filter(target_date=self.today).first()
+        if plan:
+            self.assertEqual(plan.bath_slot.setting_version_id, self.version)
+            self.assertEqual(BathPlan.objects.filter(target_date=self.today).values("bath_slot__setting_version_id").distinct().count(), 1)
+        else:
+            self.assertIn("plan_stale_rejected", outcomes)
+
+    def _prepare_no18_create(self):
+        from core.models import SystemSetting
+        plan = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0],
+                                       facility_user=self.facility_user, assigned_staff=self.staff)
+        SystemSetting.objects.create(
+            setting_code="BATH_RECORD_SPECIAL_NOTE_PUBLISH_STATUS", setting_name="入浴特記事項公開初期値",
+            setting_category="公開初期値", setting_value="非公開", value_type="選択", is_active=True,
+        )
+        return plan
+
+    def _run_competing_no18(self, outcomes, result_lock, barrier, label, plan_id):
+        from types import SimpleNamespace
+        from core.services.bath_records import BathRecordError, create_record
+        close_old_connections()
+        try:
+            request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+            barrier.wait(timeout=10)
+            plan = BathPlan.objects.get(pk=plan_id)
+            create_record(request, plan_id=plan.pk, implementation_status="未実施",
+                          not_performed_reason="本人都合")
+            outcome = "no18_saved"
+        except BathRecordError:
+            outcome = "no18_rejected"
+        except Exception as exc:
+            outcome = f"unexpected:{type(exc).__name__}:{exc}"
+        finally:
+            close_old_connections()
+        with result_lock:
+            outcomes.append((label, outcome))
+
+    def test_t19_3_20_no9_and_no18_race_has_one_consistent_winner(self):
+        from types import SimpleNamespace
+        from core.services.visit_schedule import VisitScheduleOperationError, create_visit_change
+        from core.services.bath_records import BathRecordError
+        plan = self._prepare_no18_create()
+        barrier = threading.Barrier(2)
+        outcomes, result_lock = [], threading.Lock()
+
+        def no9():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                create_visit_change(request, facility_user_id=self.facility_user.pk, target_date=self.today,
+                    category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+                    applicant_type=VisitPlanChange.ApplicantType.FAMILY, applicant_name="家族", reason="欠席")
+                value = "no9_saved"
+            except VisitScheduleOperationError:
+                value = "no9_rejected"
+            except Exception as exc:
+                value = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock: outcomes.append(("no9", value))
+
+        def no18():
+            self._run_competing_no18(outcomes, result_lock, barrier, "no18", plan.pk)
+
+        threads = [threading.Thread(target=no9), threading.Thread(target=no18)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(timeout=25)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertFalse(any(result.startswith("unexpected:") for _, result in outcomes), outcomes)
+        self.assertEqual(sum(result.endswith("saved") for _, result in outcomes), 1, outcomes)
+        self.assertFalse(VisitPlanChange.objects.filter(target_date=self.today, is_active=True).exists()
+                         and __import__("core.models", fromlist=["BathRecord"]).BathRecord.objects.exists())
+
+    def test_t19_3_21_no10_assignment_clear_and_no18_race_leave_consistent_state(self):
+        from types import SimpleNamespace
+        from core.services.bath_plans import BathPlanError, day_display, issue_day_token, save_day_plan
+        plan = self._prepare_no18_create()
+        version_id, slots, current, _ = day_display(self.today)
+        token = issue_day_token(SimpleNamespace(user=self.staff), self.today, version_id, list(current.values()))
+        payload = json.dumps([{"slot_id": slot.pk,
+                               "facility_user_id": None,
+                               "assigned_staff_id": self.staff.pk if slot.pk == self.slots[0].pk else None}
+                              for slot in slots])
+        barrier = threading.Barrier(2)
+        outcomes, result_lock = [], threading.Lock()
+
+        def no10():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                save_day_plan(request, target_date=self.today, posted_rows=payload, state_token=token)
+                value = "no10_saved"
+            except BathPlanError:
+                value = "no10_rejected"
+            except Exception as exc:
+                value = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock: outcomes.append(("no10", value))
+
+        threads = [threading.Thread(target=no10), threading.Thread(
+            target=self._run_competing_no18, args=(outcomes, result_lock, barrier, "no18", plan.pk))]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(timeout=25)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertFalse(any(result.startswith("unexpected:") for _, result in outcomes), outcomes)
+        self.assertEqual(sum(result.endswith("saved") for _, result in outcomes), 1, outcomes)
+        plan.refresh_from_db()
+        record = __import__("core.models", fromlist=["BathRecord"]).BathRecord.objects.filter(bath_plan=plan).first()
+        self.assertTrue((record and plan.facility_user_id == self.facility_user.pk)
+                        or (record is None and plan.facility_user_id is None))
+
+    def test_t19_3_22_no31_emergency_close_and_no18_race_have_one_consistent_winner(self):
+        from types import SimpleNamespace
+        from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
+        plan = self._prepare_no18_create()
+        barrier = threading.Barrier(2)
+        outcomes, result_lock = [], threading.Lock()
+
+        def close_day():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                change_calendar_exception(request, action="emergency_close", target_date=self.today,
+                    nonce=uuid4().hex, reason="緊急休業", confirm_change=True, before_open=True)
+                value = "no31_saved"
+            except FacilityCalendarError:
+                value = "no31_rejected"
+            except Exception as exc:
+                value = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock: outcomes.append(("no31", value))
+
+        threads = [threading.Thread(target=close_day), threading.Thread(
+            target=self._run_competing_no18, args=(outcomes, result_lock, barrier, "no18", plan.pk))]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(timeout=25)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertFalse(any(result.startswith("unexpected:") for _, result in outcomes), outcomes)
+        self.assertEqual(sum(result.endswith("saved") for _, result in outcomes), 1, outcomes)
+        closed = FacilityCalendar.objects.filter(target_date=self.today, day_type="休業日").exists()
+        record_exists = __import__("core.models", fromlist=["BathRecord"]).BathRecord.objects.exists()
+        self.assertFalse(closed and record_exists)

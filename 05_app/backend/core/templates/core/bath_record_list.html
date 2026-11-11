@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>本日の入浴 | Project A</title></head>
+<body><main>
+  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a> · <a href="{% url 'today-facility-users' %}">本日の利用者</a></p>
+  <h1>本日の入浴</h1><p>{{ today|date:"Y年n月j日" }}</p>
+  <p>担当職員のみの枠：{{ staff_only_count }}件（<a href="{% url 'bath-plan-calendar' %}">A-3入浴予定管理で確認</a>）</p>
+  <p>利用者のみの枠：{{ user_only_count }}件（実施待ち・担当未設定）</p>
+  {% if rows %}<table><thead><tr><th>予定時刻・枠</th><th>利用者</th><th>担当職員</th><th>実績</th><th>操作</th></tr></thead><tbody>
+  {% for row in rows %}<tr>
+    <td>{{ row.plan.bath_slot.start_time|time:"H:i" }}〜{{ row.plan.bath_slot.end_time|time:"H:i" }} · {{ row.plan.bath_slot.slot_number }}枠</td>
+    <td>{{ row.plan.facility_user.full_name }}</td><td>{{ row.plan.assigned_staff.full_name|default:"未設定" }}</td>
+    <td>{% if row.record %}{{ row.record.implementation_status }} · 確認：{{ row.record.confirmation_status }}{% if row.record.requires_review %} · 要確認{% endif %}{% elif row.has_record %}登録済み{% else %}－{% endif %}</td>
+    <td>{% if row.can_create %}<a href="{% url 'bath-record-create' row.plan.pk %}">実施・未実施を記録</a>{% elif row.record and permissions.view %}<a href="{% url 'bath-record-detail' row.record.pk %}">記録詳細</a>{% elif not row.has_record %}実施待ち{% endif %}</td>
+  </tr>{% endfor %}</tbody></table>{% else %}<p>本日の利用者割当済み入浴予定はありません。</p>{% endif %}
+</main></body></html>

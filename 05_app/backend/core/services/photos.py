@@ -12,7 +12,7 @@ from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from PIL import Image, UnidentifiedImageError
 
-from core.models import FacilityCalendar, FacilityUser, OperationHistory, Photo, PhotoFacilityUserRelation, SystemUser
+from core.models import BathRecord, FacilityCalendar, FacilityUser, OperationHistory, Photo, PhotoFacilityUserRelation, SystemUser
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -94,6 +94,7 @@ def _snapshot(photo):
     return {
         "photo_category": photo.photo_category,
         "recorder_id": photo.recorder_id,
+        "bathing_record_id": photo.bathing_record_id,
         "file_reference": photo.file_reference.name,
         "comment": photo.comment,
         "captured_at": photo.captured_at.isoformat() if photo.captured_at else None,
@@ -181,7 +182,8 @@ def _validate_image(uploaded):
         raise PhotoOperationError("正常なJPEGまたはPNG画像を確認できませんでした。") from exc
 
 
-def create_photo(request, *, token, uploaded, facility_users, comment="", captured_at=None):
+def create_photo(request, *, token, uploaded, facility_users, comment="", captured_at=None,
+                 photo_category=Photo.Category.GENERAL, bathing_record_id=None):
     _require_postgres()
     _require(request, "create")
     payload = _decode(request, token, "create")
@@ -190,6 +192,10 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
     facility_user_ids = sorted({int(user.pk) for user in selected_users})
     if len(facility_user_ids) != len(selected_users):
         raise PhotoOperationError("関連利用者が重複しています。")
+    if photo_category not in Photo.Category.values:
+        raise PhotoOperationError("写真区分を確認してください。")
+    if (photo_category == Photo.Category.BATHING_SKIN) != (bathing_record_id is not None):
+        raise PhotoOperationError("入浴・皮膚状態写真には対象の入浴記録が必要です。")
     stored_name = None
     photo = None
     try:
@@ -198,6 +204,24 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
             _lock("photo-request:" + payload["nonce"])
             if _nonce_seen(payload["nonce"]):
                 raise PhotoOperationError("この写真登録操作はすでに処理されています。")
+            bathing_record = None
+            if bathing_record_id is not None:
+                brief = BathRecord.objects.select_related("bath_plan").filter(pk=bathing_record_id).first()
+                if brief is None:
+                    raise PhotoOperationError("対象の入浴記録を確認できません。")
+                from core.services.bath_plans import lock_day
+                lock_day(brief.bath_plan.target_date)
+                bathing_record = BathRecord.objects.select_for_update(of=("self",)).select_related(
+                    "bath_plan__facility_user"
+                ).filter(pk=bathing_record_id).first()
+                if bathing_record is None:
+                    raise PhotoOperationError("対象の入浴記録が変更されています。")
+                parent_user_id = bathing_record.bath_plan.facility_user_id
+                if parent_user_id is None:
+                    raise PhotoOperationError("入浴記録の対象利用者を確認できません。")
+                if parent_user_id not in facility_user_ids:
+                    facility_user_ids.append(parent_user_id)
+                    facility_user_ids.sort()
             users = list(FacilityUser.objects.select_for_update().filter(pk__in=facility_user_ids).order_by("pk"))
             if len(users) != len(facility_user_ids):
                 raise PhotoOperationError("関連利用者を確認できません。")
@@ -205,7 +229,7 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
             if users and photo_date == timezone.localdate() and FacilityCalendar.objects.filter(
                     target_date=photo_date, day_type=FacilityCalendar.DayType.CLOSED).exists():
                 raise PhotoOperationError("施設が当日休業のため、利用者に関連付けた写真を登録できません。")
-            photo = Photo(recorder=actor, photo_category=Photo.Category.GENERAL,
+            photo = Photo(recorder=actor, bathing_record=bathing_record, photo_category=photo_category,
                           comment=(comment or "").strip(), captured_at=captured_at)
             stored_name = f"photos/{timezone.now():%Y/%m}/{uuid4().hex}{extension}"
             photo.file_reference.save(stored_name.rsplit("/", 1)[-1], uploaded, save=False)

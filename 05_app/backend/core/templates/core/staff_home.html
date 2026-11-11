@@ -21,6 +21,7 @@
       {% if can_view_roles %}<p><a href="{% url 'staff-role-list' %}">権限ロール管理</a></p>{% elif can_create_roles %}<p><a href="{% url 'staff-role-new' %}">職員系ロール登録</a></p>{% endif %}
       {% if can_manage_operation_settings %}<p><a href="{% url 'facility-operation-settings' %}">施設運営設定</a></p>{% endif %}
       {% if can_manage_bath_settings %}<p><a href="{% url 'water-cup-setting' %}">入浴・記録設定（水分・健康基準値）</a></p>{% endif %}
+      {% if can_view_bath_slot_settings %}<p><a href="{% url 'bath-slot-settings' %}">入浴枠設定</a></p>{% endif %}
       {% if can_view_facility_users %}<p><a href="{% url 'facility-user-list' %}">施設利用者管理</a></p>{% elif can_create_facility_users %}<p><a href="{% url 'facility-user-new' %}">施設利用者登録</a></p>{% endif %}
       {% if can_access_a1 %}<p><a href="{% url 'today-facility-users' %}">本日の利用者一覧</a></p>{% endif %}
       {% if can_access_meal_menus %}<p><a href="{% url 'meal-menu-list' %}">食事メニュー管理</a></p>{% endif %}
@@ -29,6 +30,8 @@
       {% if can_access_activity_master %}<p><a href="{% url 'activity-master-list' %}">活動マスタ管理</a></p>{% endif %}
       {% if can_access_activity_plans %}<p><a href="{% url 'activity-plan-calendar' %}">活動予定・カレンダー</a></p>{% endif %}
       {% if can_access_visit_schedule %}<p><a href="{% url 'visit-schedule' %}">来所予定・出欠管理</a></p>{% endif %}
+      {% if can_access_bath_plans %}<p><a href="{% url 'bath-plan-calendar' %}">入浴予定管理</a></p>{% endif %}
+      {% if can_access_bath_records %}<p><a href="{% url 'bath-record-list' %}">本日の入浴</a></p>{% endif %}
       {% if can_access_calendar_exceptions %}<p><a href="{% url 'facility-calendar-exceptions' %}">臨時営業・休業日設定</a></p>{% endif %}
       {% if can_access_activity_observations %}<p><a href="{% url 'activity-observation-list' %}">活動観察記録</a></p>{% endif %}
       {% if can_access_photos %}<p><a href="{% url 'photo-list' %}">写真管理</a></p>{% endif %}

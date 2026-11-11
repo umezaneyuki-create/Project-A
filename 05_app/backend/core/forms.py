@@ -1,11 +1,13 @@
 """Forms for the staff credential setup flow."""
 
+import json
+
 from django import forms
 from django.core.validators import FileExtensionValidator
 from django.core.validators import RegexValidator
 from django.utils import timezone
 
-from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, SystemUser, VisitPlanChange, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, Photo, SystemUser, VisitPlanChange, WeeklyPlanVersion
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
 
 
@@ -285,6 +287,94 @@ class FacilityOperationInitialForm(forms.Form):
 
 class WaterCupSettingForm(forms.Form):
     milliliters = forms.IntegerField(label="水分1杯の標準換算量（mL）", min_value=1, max_value=1000)
+
+
+class BathSlotSettingForm(forms.Form):
+    overall_start = forms.TimeField(label="入浴全体開始時刻", input_formats=("%H:%M",), widget=forms.TimeInput(format="%H:%M", attrs={"type": "time"}))
+    overall_end = forms.TimeField(label="入浴全体終了時刻", input_formats=("%H:%M",), widget=forms.TimeInput(format="%H:%M", attrs={"type": "time"}))
+    break_enabled = forms.BooleanField(label="昼休憩を設定する", required=False)
+    break_start = forms.TimeField(label="昼休憩開始時刻", required=False, input_formats=("%H:%M",), widget=forms.TimeInput(format="%H:%M", attrs={"type": "time"}))
+    break_end = forms.TimeField(label="昼休憩終了時刻", required=False, input_formats=("%H:%M",), widget=forms.TimeInput(format="%H:%M", attrs={"type": "time"}))
+    standard_minutes = forms.IntegerField(label="標準入浴時間（分）", min_value=1)
+
+
+class BathPlanDateForm(forms.Form):
+    target_date = forms.DateField(label="対象日", widget=forms.DateInput(attrs={"type": "date"}))
+
+
+class BathPlanSaveForm(forms.Form):
+    planned_rows = forms.CharField(widget=forms.HiddenInput())
+    state_token = forms.CharField(widget=forms.HiddenInput())
+    confirm_deletions = forms.BooleanField(required=False)
+
+
+class BathRecordForm(forms.Form):
+    implementation_status = forms.ChoiceField(label="実施状態", choices=BathRecord.ImplementationStatus.choices)
+    started_at = forms.TimeField(label="実施開始時刻", required=False, widget=forms.TimeInput(attrs={"type": "time"}))
+    ended_at = forms.TimeField(label="実施終了時刻", required=False, widget=forms.TimeInput(attrs={"type": "time"}))
+    not_performed_reason = forms.CharField(label="未実施理由", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+    skin_status = forms.ChoiceField(label="皮膚状態", choices=(("", "未選択"), *BathRecord.SkinStatus.choices), required=False)
+    special_note = forms.CharField(label="特記事項", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 3}))
+    confirmation_comment = forms.CharField(label="確認コメント（非公開）", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+    def __init__(self, *args, **kwargs):
+        instance = kwargs.pop("instance", None)
+        self.instance = instance
+        super().__init__(*args, **kwargs)
+        if instance:
+            for field, value in {
+                "implementation_status": instance.implementation_status,
+                "started_at": instance.started_at, "ended_at": instance.ended_at,
+                "not_performed_reason": instance.not_performed_reason,
+                "skin_status": instance.skin_status or "", "special_note": instance.special_note,
+                "confirmation_comment": instance.confirmation_comment,
+            }.items():
+                self.fields[field].initial = value
+
+    def clean(self):
+        data = super().clean()
+        performed = data.get("implementation_status") == BathRecord.ImplementationStatus.PERFORMED
+        if performed:
+            if data.get("started_at") is None:
+                self.add_error("started_at", "実施の場合は開始時刻を入力してください。")
+            if data.get("ended_at") is None:
+                self.add_error("ended_at", "実施の場合は終了時刻を入力してください。")
+            if data.get("not_performed_reason"):
+                self.add_error("not_performed_reason", "実施の場合、未実施理由は入力できません。")
+        else:
+            if not data.get("not_performed_reason"):
+                self.add_error("not_performed_reason", "未実施理由を入力してください。")
+            if data.get("started_at") is not None or data.get("ended_at") is not None:
+                self.add_error("started_at", "未実施の場合、実施時刻は入力できません。")
+        can_redact_confirmed_note = bool(
+            self.instance
+            and self.instance.confirmation_status == BathRecord.ConfirmationStatus.CONFIRMED
+            and self.instance.special_note
+        )
+        if (data.get("skin_status") == BathRecord.SkinStatus.ABNORMAL
+                and not data.get("special_note") and not can_redact_confirmed_note):
+            self.add_error("special_note", "皮膚状態が異常ありの場合は特記事項を入力してください。")
+        return data
+
+
+class BathRecordDeleteForm(forms.Form):
+    reason = forms.CharField(label="誤記録の削除理由", strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+    confirm_delete = forms.BooleanField(label="対象記録と関連情報を確認しました", required=True)
+
+
+class BathRecordPublishForm(forms.Form):
+    special_note_publish_status = forms.ChoiceField(label="特記事項公開状態", choices=BathRecord.PublishStatus.choices)
+    confirmation_comment_publish_status = forms.ChoiceField(label="確認コメント公開状態", choices=BathRecord.PublishStatus.choices)
+
+    def clean_planned_rows(self):
+        value = self.cleaned_data["planned_rows"]
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError) as exc:
+            raise forms.ValidationError("入浴予定の入力内容を確認してください。") from exc
+        if not isinstance(parsed, list) or any(not isinstance(row, dict) for row in parsed):
+            raise forms.ValidationError("入浴予定の入力内容を確認してください。")
+        return value
 
 
 class HealthThresholdForm(forms.Form):
@@ -656,6 +746,9 @@ class ActivityObservationDeleteForm(forms.Form):
 
 
 class PhotoCreateForm(forms.Form):
+    photo_category = forms.ChoiceField(label="写真区分", choices=Photo.Category.choices, required=False,
+                                       initial=Photo.Category.GENERAL)
+    bathing_record = forms.ModelChoiceField(label="入浴記録", queryset=BathRecord.objects.none(), required=False)
     photo_file = forms.FileField(
         label="写真（JPEG・PNG、10MB以下）",
         validators=[FileExtensionValidator(allowed_extensions=("jpg", "jpeg", "png"))],
@@ -674,7 +767,23 @@ class PhotoCreateForm(forms.Form):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.fields["bathing_record"].queryset = BathRecord.objects.select_related(
+            "bath_plan__facility_user", "bath_plan__bath_slot"
+        ).order_by("-bath_plan__target_date", "-pk")
+        self.fields["bathing_record"].label_from_instance = lambda row: (
+            f"{row.bath_plan.target_date:%Y-%m-%d} {row.bath_plan.facility_user.full_name} "
+            f"{row.bath_plan.bath_slot.slot_number}枠（No.18 ID:{row.pk}）"
+        )
         self.fields["facility_users"].queryset = FacilityUser.objects.order_by("name_kana", "full_name", "pk")
+
+    def clean(self):
+        cleaned = super().clean()
+        category = cleaned.get("photo_category") or Photo.Category.GENERAL
+        bathing_record = cleaned.get("bathing_record")
+        if (category == Photo.Category.BATHING_SKIN) != (bathing_record is not None):
+            self.add_error("bathing_record", "入浴・皮膚状態写真には対象の入浴記録を指定してください。")
+        cleaned["photo_category"] = category
+        return cleaned
 
     def clean_photo_file(self):
         uploaded = self.cleaned_data["photo_file"]

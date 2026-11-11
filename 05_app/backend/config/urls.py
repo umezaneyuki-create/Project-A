@@ -42,6 +42,11 @@ from core.views import (
     photo_image,
     visit_schedule,
     facility_calendar_exceptions,
+    bath_slot_settings,
+    bath_plan_calendar,
+    bath_plan_day,
+    bath_record_list,
+    bath_record_detail,
 )
 
 
@@ -79,6 +84,12 @@ urlpatterns = [
     path("staff/roles/<int:role_id>/", staff_role_detail, name="staff-role-detail"),
     path("staff/settings/facility-operation/", facility_operation_settings, name="facility-operation-settings"),
     path("staff/settings/water-cup/", water_cup_setting, name="water-cup-setting"),
+    path("staff/settings/bath-slots/", bath_slot_settings, name="bath-slot-settings"),
+    path("staff/bath-plans/", bath_plan_calendar, name="bath-plan-calendar"),
+    path("staff/bath-plans/day/", bath_plan_day, name="bath-plan-day"),
+    path("staff/bath-records/", bath_record_list, name="bath-record-list"),
+    path("staff/bath-records/plan/<int:plan_id>/", bath_record_detail, name="bath-record-create"),
+    path("staff/bath-records/<int:record_id>/", bath_record_detail, name="bath-record-detail"),
     path("staff/facility-users/", facility_user_list, name="facility-user-list"),
     path("staff/facility-users/new/", facility_user_new, name="facility-user-new"),
     path("staff/facility-users/<int:facility_user_id>/", facility_user_detail, name="facility-user-detail"),
