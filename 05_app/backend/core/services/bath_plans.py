@@ -74,17 +74,10 @@ def _slot_version(target_date, *, lock=False):
 
 
 def _open_for_date(target_date):
-    exception = FacilityCalendar.objects.filter(target_date=target_date).first()
-    if exception:
-        return exception.day_type == FacilityCalendar.DayType.EXTRA_OPEN
-    operation = FacilityOperationVersion.objects.filter(
-        effective_date__lte=target_date,
-        version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
-    ).order_by("-effective_date", "-pk").first()
-    if operation is None:
-        return False
-    day_field = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[target_date.weekday()]
-    return getattr(operation, day_field) == FacilityOperationVersion.DayValue.OPEN
+    from core.services.facility_operations import evaluate_facility_opening
+
+    decision = evaluate_facility_opening(target_date)
+    return decision.in_scope and decision.operating is True
 
 
 def candidates_for_day(target_date):

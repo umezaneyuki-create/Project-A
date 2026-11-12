@@ -46,14 +46,12 @@ def _lock_day(target_date):
 
 
 def _baseline_open(target_date):
-    version = FacilityOperationVersion.objects.filter(
-        version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
-        effective_date__lte=target_date,
-    ).order_by("-effective_date", "-pk").first()
-    if version is None:
+    from core.services.facility_operations import evaluate_facility_opening
+
+    decision = evaluate_facility_opening(target_date, include_calendar=False)
+    if not decision.in_scope or decision.operating is None:
         raise FacilityCalendarError("対象日の基本営業設定を確認できません。")
-    field = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[target_date.weekday()]
-    return getattr(version, field) == FacilityOperationVersion.DayValue.OPEN
+    return decision.operating
 
 
 def _write_history(record_id, operation, before, after, actor, nonce, reason=""):

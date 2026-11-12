@@ -186,7 +186,7 @@ def recheck_target_day(target_date=None):
     return changed
 
 
-def derive_daily_visit(facility_user, target_date, *, confirmed_holidays=(), holiday_data_confirmed=False):
+def derive_daily_visit(facility_user, target_date, *, confirmed_holidays=None, holiday_data_confirmed=None):
     """Derive attendance and bathing from No.4, No.37, No.9, and No.38/31."""
     decision = evaluate_facility_day(
         facility_user, target_date,

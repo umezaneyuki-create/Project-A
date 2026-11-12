@@ -5,10 +5,13 @@
 <main>
   <h1>入浴予定管理</h1>
   <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-  <form method="get" action="{% url 'bath-plan-day' %}">
-    {{ form.target_date.label_tag }} {{ form.target_date }} {{ form.target_date.errors }}
+  <form method="get" action="{% url 'bath-plan-calendar' %}">
+    <label for="bath-date">対象日</label> <input id="bath-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
     <button type="submit">対象日を表示</button>
   </form>
+  <p>営業状態：{% if opening.operating is True %}営業{% elif opening.operating is False %}休業{% else %}営業設定の適用対象外{% endif %}（{{ opening.reason }}）{% if opening.holiday_name %}／{{ opening.holiday_name }}{% endif %}</p>
+  {% if opening.holiday_unconfirmed %}<p role="status">祝日情報未確認のため、基本営業曜日による暫定判定です。</p>{% endif %}
+  <p><a href="{% url 'bath-plan-day' %}?date={{ target_date|date:'Y-m-d' }}">この日の入浴予定へ</a></p>
   <p>過去日は参照、当日は割当編集、未来日は入浴希望候補の確認を行います。</p>
 </main>
 </body>

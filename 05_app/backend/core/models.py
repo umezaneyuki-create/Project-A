@@ -1,4 +1,5 @@
 from django.contrib.auth.base_user import AbstractBaseUser
+from django.core.exceptions import ValidationError
 from django.core.validators import RegexValidator
 from django.db import models
 from django.db.models import F, Q, Value
@@ -681,6 +682,108 @@ class FacilityCalendar(models.Model):
         verbose_name = "施設カレンダー"
         verbose_name_plural = "施設カレンダー"
         constraints = [models.CheckConstraint(condition=Q(day_type__in=("休業日", "臨時営業日")), name="core_calendar_day_type")]
+
+
+class HolidayYear(models.Model):
+    """No.39: confirmation state for one official holiday-data year."""
+
+    class ConfirmationStatus(models.TextChoices):
+        UNCONFIRMED = "未確認", "未確認"
+        CONFIRMED = "確認済み", "確認済み"
+
+    class ImportSource(models.TextChoices):
+        OFFICIAL_CSV = "内閣府公式祝日CSV", "内閣府公式祝日CSV"
+        MANUAL_SUPPLEMENT = "手動補完", "手動補完"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="祝日年管理ID")
+    target_year = models.PositiveSmallIntegerField(unique=True, verbose_name="対象年")
+    confirmation_status = models.CharField(
+        max_length=4,
+        choices=ConfirmationStatus.choices,
+        default=ConfirmationStatus.UNCONFIRMED,
+        verbose_name="公式データ確認状態",
+    )
+    last_confirmed_at = models.DateTimeField(null=True, blank=True, verbose_name="最終確認日時")
+    import_source = models.CharField(
+        max_length=20,
+        choices=ImportSource.choices,
+        null=True,
+        blank=True,
+        verbose_name="取込元情報",
+    )
+
+    class Meta:
+        db_table = "core_holidayyear"
+        verbose_name = "祝日年管理"
+        verbose_name_plural = "祝日年管理"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(target_year__gte=1, target_year__lte=9999),
+                name="core_holidayyear_range",
+            ),
+            models.CheckConstraint(
+                condition=Q(confirmation_status__in=("未確認", "確認済み")),
+                name="core_holidayyear_confirmation_values",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(import_source__isnull=True)
+                    | Q(import_source__in=("内閣府公式祝日CSV", "手動補完"))
+                ),
+                name="core_holidayyear_import_source_values",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None and not self._state.adding:
+            previous_year = type(self).objects.filter(pk=self.pk).values_list("target_year", flat=True).first()
+            if previous_year is not None and self.target_year != previous_year:
+                raise ValidationError({"target_year": "登録済みの対象年は変更できません。"})
+        self.full_clean()
+        return super().save(*args, **kwargs)
+
+
+class HolidayDetail(models.Model):
+    """No.40: a dated holiday row belonging to one managed year."""
+
+    id = models.BigAutoField(primary_key=True, verbose_name="祝日・休日明細ID")
+    holiday_year = models.ForeignKey(
+        HolidayYear,
+        on_delete=models.PROTECT,
+        related_name="details",
+        verbose_name="祝日年管理ID",
+    )
+    target_date = models.DateField(unique=True, verbose_name="対象日")
+    holiday_name = models.CharField(max_length=100, verbose_name="祝日・休日名称")
+
+    class Meta:
+        db_table = "core_holidaydetail"
+        verbose_name = "祝日・休日明細"
+        verbose_name_plural = "祝日・休日明細"
+        constraints = [
+            models.CheckConstraint(
+                condition=~Q(holiday_name__regex=r"^[[:space:] 　]*$"),
+                name="core_holidaydetail_name_nonblank",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.holiday_name is not None and not self.holiday_name.strip():
+            errors["holiday_name"] = "祝日・休日名称は空欄または空白のみにはできません。"
+        if self.holiday_year_id and self.target_date:
+            target_year = HolidayYear.objects.filter(pk=self.holiday_year_id).values_list(
+                "target_year", flat=True
+            ).first()
+            if target_year is not None and self.target_date.year != target_year:
+                errors["target_date"] = "対象日は親の祝日年管理の対象年と一致させてください。"
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        return super().save(*args, **kwargs)
 
 
 class SystemSetting(models.Model):

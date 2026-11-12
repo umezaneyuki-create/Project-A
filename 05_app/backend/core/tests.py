@@ -1,4 +1,5 @@
 import hashlib
+import csv
 import json
 import re
 import threading
@@ -33,6 +34,8 @@ from .models import (
     BUSINESS_FUNCTION_CODES,
     FacilityUser,
     FunctionPermission,
+    HolidayDetail,
+    HolidayYear,
     HealthMeasurementRecord,
     HealthRecord,
     LoginAttemptState,
@@ -2051,6 +2054,8 @@ class DatabaseConstraintTests(TestCase):
             "core_bathslot",
             "core_bathplan",
             "core_bathrecord",
+            "core_holidayyear",
+            "core_holidaydetail",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -10357,3 +10362,828 @@ class BathPlanConcurrencyTests(TransactionTestCase):
         closed = FacilityCalendar.objects.filter(target_date=self.today, day_type="休業日").exists()
         record_exists = __import__("core.models", fromlist=["BathRecord"]).BathRecord.objects.exists()
         self.assertFalse(closed and record_exists)
+
+
+class HolidayDataModelTests(TestCase):
+    """21-1 checks for the No.39/40 physical storage model."""
+
+    def test_t01_schema_has_two_tables_and_nine_approved_fields(self):
+        self.assertEqual(HolidayYear._meta.db_table, "core_holidayyear")
+        self.assertEqual(HolidayDetail._meta.db_table, "core_holidaydetail")
+        self.assertEqual(len(HolidayYear._meta.local_fields), 5)
+        self.assertEqual(len(HolidayDetail._meta.local_fields), 4)
+        self.assertEqual(HolidayDetail._meta.get_field("holiday_year").remote_field.on_delete, models.PROTECT)
+        self.assertTrue(HolidayDetail._meta.get_field("holiday_year").null is False)
+
+    def test_t02_year_defaults_to_unconfirmed_with_optional_metadata_empty(self):
+        record = HolidayYear.objects.create(target_year=2026)
+        self.assertEqual(record.confirmation_status, HolidayYear.ConfirmationStatus.UNCONFIRMED)
+        self.assertIsNone(record.last_confirmed_at)
+        self.assertIsNone(record.import_source)
+
+    def test_t03_database_rejects_duplicate_year(self):
+        HolidayYear.objects.create(target_year=2026)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                HolidayYear.objects.bulk_create([HolidayYear(target_year=2026)])
+
+    def test_t04_state_source_and_year_range_are_validated_in_model_and_database(self):
+        from django.core.exceptions import ValidationError
+
+        for values in (
+            {"confirmation_status": "失敗"},
+            {"import_source": "手入力"},
+            {"target_year": 0},
+            {"target_year": 10000},
+        ):
+            with self.subTest(values=values):
+                data = {"target_year": 2026, **values}
+                with self.assertRaises(ValidationError):
+                    HolidayYear(**data).save()
+
+        invalid_rows = (
+            HolidayYear(target_year=2026, confirmation_status="失敗"),
+            HolidayYear(target_year=2027, import_source="手入力"),
+            HolidayYear(target_year=0),
+            HolidayYear(target_year=10000),
+        )
+        for row in invalid_rows:
+            with self.subTest(database_row=row.target_year, state=row.confirmation_status, source=row.import_source):
+                with self.assertRaises(IntegrityError):
+                    with transaction.atomic():
+                        HolidayYear.objects.bulk_create([row])
+
+    def test_t05_valid_parent_and_detail_are_retrievable_through_read_service(self):
+        from core.services.holiday_data import get_holiday_for_date, get_holiday_year_data
+
+        missing = get_holiday_year_data(2026)
+        self.assertIsNone(missing.year_record)
+        self.assertEqual(missing.confirmation_status, HolidayYear.ConfirmationStatus.UNCONFIRMED)
+        self.assertEqual(missing.details, ())
+        self.assertFalse(HolidayYear.objects.exists(), "lookup must not create a year record")
+
+        year = HolidayYear.objects.create(target_year=2026)
+        detail = HolidayDetail.objects.create(
+            holiday_year=year,
+            target_date=date(2026, 1, 1),
+            holiday_name="元日",
+        )
+        result = get_holiday_year_data(2026)
+        self.assertEqual(result.year_record, year)
+        self.assertEqual(result.details, (detail,))
+        self.assertEqual(get_holiday_for_date(date(2026, 1, 1)), detail)
+        self.assertIsNone(get_holiday_for_date(date(2026, 1, 2)))
+
+    def test_t06_database_rejects_duplicate_target_date_across_years(self):
+        from django.core.exceptions import ValidationError
+
+        first_year = HolidayYear.objects.create(target_year=2026)
+        second_year = HolidayYear.objects.create(target_year=2027)
+        HolidayDetail.objects.create(
+            holiday_year=first_year,
+            target_date=date(2026, 1, 1),
+            holiday_name="元日",
+        )
+        with self.assertRaises(ValidationError):
+            HolidayDetail(
+                holiday_year=first_year,
+                target_date=date(2026, 1, 1),
+                holiday_name="重複",
+            ).save()
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                HolidayDetail.objects.bulk_create([
+                    HolidayDetail(
+                        holiday_year=second_year,
+                        target_date=date(2026, 1, 1),
+                        holiday_name="重複",
+                    )
+                ])
+
+    def test_t07_model_save_rejects_date_outside_parent_year(self):
+        from django.core.exceptions import ValidationError
+
+        year = HolidayYear.objects.create(target_year=2026)
+        with self.assertRaises(ValidationError):
+            HolidayDetail(
+                holiday_year=year,
+                target_date=date(2027, 1, 1),
+                holiday_name="年不一致",
+            ).save()
+
+    def test_t08_required_values_name_length_and_database_whitespace_check(self):
+        from django.core.exceptions import ValidationError
+
+        year = HolidayYear.objects.create(target_year=2026)
+        for values in (
+            {"target_date": date(2026, 1, 1), "holiday_name": "元日"},
+            {"holiday_year": year, "holiday_name": "元日"},
+            {"holiday_year": year, "target_date": date(2026, 1, 1)},
+            {"holiday_year": year, "target_date": date(2026, 1, 1), "holiday_name": ""},
+            {"holiday_year": year, "target_date": date(2026, 1, 1), "holiday_name": " \t　 "},
+            {"holiday_year": year, "target_date": date(2026, 1, 1), "holiday_name": "祝" * 101},
+        ):
+            with self.subTest(values=values):
+                with self.assertRaises(ValidationError):
+                    HolidayDetail(**values).save()
+
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                HolidayDetail.objects.bulk_create([
+                    HolidayDetail(
+                        holiday_year=year,
+                        target_date=date(2026, 1, 1),
+                        holiday_name="  \t　 ",
+                    )
+                ])
+
+    def test_t09_parent_delete_is_protected_while_detail_exists(self):
+        year = HolidayYear.objects.create(target_year=2026)
+        HolidayDetail.objects.create(
+            holiday_year=year,
+            target_date=date(2026, 1, 1),
+            holiday_name="元日",
+        )
+        with self.assertRaises(ProtectedError):
+            year.delete()
+        self.assertTrue(HolidayYear.objects.filter(pk=year.pk).exists())
+
+    def test_t10_registered_target_year_cannot_be_changed(self):
+        from django.core.exceptions import ValidationError
+
+        year = HolidayYear.objects.create(target_year=2026)
+        year.target_year = 2027
+        with self.assertRaises(ValidationError):
+            year.save()
+        year.refresh_from_db()
+        self.assertEqual(year.target_year, 2026)
+
+
+class HolidayImportParserTests(SimpleTestCase):
+    @staticmethod
+    def csv_bytes(*rows):
+        output = StringIO(newline="")
+        writer = csv.writer(output, lineterminator="\r\n")
+        writer.writerow(("国民の祝日・休日月日", "国民の祝日・休日名称"))
+        writer.writerows(rows)
+        return output.getvalue().encode("cp932")
+
+    def test_official_cp932_csv_is_parsed_without_normalizing_values(self):
+        from core.services.holiday_import import parse_official_csv
+        parsed = parse_official_csv(self.csv_bytes(("2026/11/23", "勤労感謝の日"), ("2027/1/1", "元日")))
+        self.assertEqual([(row.target_date, row.holiday_name) for row in parsed], [
+            (date(2026, 11, 23), "勤労感謝の日"), (date(2027, 1, 1), "元日"),
+        ])
+
+    def test_invalid_dates_names_duplicates_and_headers_are_rejected(self):
+        from core.services.holiday_import import HolidayImportError, parse_official_csv
+        bad = (
+            self.csv_bytes(("2026/2/30", "休日")),
+            self.csv_bytes(("2026/11/23", "  \t　 ")),
+            self.csv_bytes(("2026/11/23", "祝" * 101)),
+            self.csv_bytes(("2026/11/23", "休日"), ("2026/11/23", "別の休日")),
+            "日付,名称\r\n2026/11/23,休日\r\n".encode("cp932"),
+            self.csv_bytes(("2026-11-23", "休日")),
+        )
+        for payload in bad:
+            with self.subTest(payload=payload[:32]), self.assertRaises(HolidayImportError):
+                parse_official_csv(payload)
+
+
+class HolidayImportServiceTests(TestCase):
+    as_of = date(2026, 11, 12)
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.role = PermissionRole.objects.create(
+            role_name="祝日取込管理テスト",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.admin = SystemUser.objects.create_user(
+            login_identifier="PA-HOLIDAY00001",
+            password="Holiday-Import-Test-Password-1",
+            permission_role=cls.role,
+            full_name="祝日取込管理者",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=cls.role,
+            business_function="FACILITY_OPERATION_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.ALLOW,
+        )
+
+    def setUp(self):
+        self.request = SimpleNamespace(user=self.admin)
+
+    @staticmethod
+    def csv_bytes(*rows):
+        output = StringIO(newline="")
+        writer = csv.writer(output, lineterminator="\r\n")
+        writer.writerow(("国民の祝日・休日月日", "国民の祝日・休日名称"))
+        writer.writerows(rows)
+        return output.getvalue().encode("cp932")
+
+    def create_no38(self):
+        return FacilityOperationVersion.objects.create(
+            effective_date=self.as_of,
+            sunday=FacilityOperationVersion.DayValue.OPEN,
+            monday=FacilityOperationVersion.DayValue.OPEN,
+            tuesday=FacilityOperationVersion.DayValue.OPEN,
+            wednesday=FacilityOperationVersion.DayValue.OPEN,
+            thursday=FacilityOperationVersion.DayValue.OPEN,
+            friday=FacilityOperationVersion.DayValue.OPEN,
+            saturday=FacilityOperationVersion.DayValue.OPEN,
+            holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_CLOSED,
+        )
+
+    def create_year(self, year, *, status=HolidayYear.ConfirmationStatus.UNCONFIRMED, source=None):
+        return HolidayYear.objects.create(target_year=year, confirmation_status=status, import_source=source)
+
+    def create_detail(self, year, day, name):
+        return HolidayDetail.objects.create(holiday_year=year, target_date=day, holiday_name=name)
+
+    def test_initial_import_saves_only_today_forward_for_public_years(self):
+        from core.services.holiday_import import run_initial_official_import
+        self.create_no38()
+        payload = self.csv_bytes(
+            ("2026/11/11", "過去日"), ("2026/11/12", "当日"),
+            ("2026/11/23", "勤労感謝の日"), ("2027/1/1", "元日"),
+        )
+        with (
+            patch("core.services.holiday_import.timezone.localdate", return_value=self.as_of),
+            patch("core.services.holiday_import.fetch_official_csv", return_value=payload),
+        ):
+            result = run_initial_official_import(self.request)
+        self.assertEqual(result["years"], 2)
+        self.assertEqual(
+            list(HolidayDetail.objects.order_by("target_date").values_list("target_date", "holiday_name")),
+            [(date(2026, 11, 12), "当日"), (date(2026, 11, 23), "勤労感謝の日"), (date(2027, 1, 1), "元日")],
+        )
+        self.assertEqual(set(HolidayYear.objects.values_list("target_year", flat=True)), {2026, 2027})
+        self.assertEqual(HolidayYear.objects.filter(confirmation_status="確認済み", import_source="内閣府公式祝日CSV").count(), 2)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.39").count(), 2)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.40").count(), 3)
+        self.assertTrue(SystemLog.objects.filter(log_level=SystemLog.LogLevel.INFO).exists())
+
+    def test_initial_registration_page_keeps_no38_when_automatic_download_fails(self):
+        from core.services.holiday_import import HolidayImportError
+        manual_year = self.create_year(2026, source=HolidayYear.ImportSource.MANUAL_SUPPLEMENT)
+        manual_detail = self.create_detail(manual_year, date(2026, 11, 23), "手動補完")
+        self.client.force_login(self.admin)
+        payload = {
+            "effective_date": self.as_of.isoformat(),
+            "sunday": "営業", "monday": "営業", "tuesday": "営業", "wednesday": "営業",
+            "thursday": "営業", "friday": "営業", "saturday": "営業",
+            "holiday_policy": "原則休業", "confirm": "on",
+        }
+        with (
+            patch("core.services.holiday_import.timezone.localdate", return_value=self.as_of),
+            patch("core.services.holiday_import.fetch_official_csv", side_effect=HolidayImportError("通信失敗")),
+        ):
+            response = self.client.post("/staff/settings/facility-operation/", payload)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(FacilityOperationVersion.objects.count(), 1)
+        self.assertEqual(HolidayYear.objects.count(), 1)
+        self.assertEqual(HolidayDetail.objects.get(pk=manual_detail.pk).holiday_name, "手動補完")
+        self.assertTrue(SystemLog.objects.filter(log_level=SystemLog.LogLevel.ERROR).exists())
+        self.assertContains(self.client.get("/staff/settings/facility-operation/"), "No.38登録は維持")
+
+    def test_existing_settings_url_handles_preview_and_explicit_confirm(self):
+        self.create_no38()
+        self.create_year(2026)
+        payload = self.csv_bytes(("2026/11/13", "祝日"))
+        self.client.force_login(self.admin)
+        with (
+            patch("core.services.holiday_import.timezone.localdate", return_value=self.as_of),
+            patch("core.services.holiday_import.fetch_official_csv", return_value=payload),
+        ):
+            preview = self.client.post(
+                "/staff/settings/facility-operation/", {"holiday_action": "preview"}
+            )
+            self.assertEqual(preview.status_code, 200)
+            self.assertContains(preview, "公式CSVとの差分確認")
+            self.assertContains(preview, "2026-11-13")
+            self.assertContains(preview, "name=\"confirm_import\"")
+            token = self.client.session["holiday_import_preview_token"]
+            response = self.client.post("/staff/settings/facility-operation/", {
+                "holiday_action": "confirm", "preview_token": token, "confirm_import": "yes",
+            })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(HolidayDetail.objects.get().holiday_name, "祝日")
+        self.assertTrue(OperationHistory.objects.filter(target_entity="No.40").exists())
+
+    def test_reimport_preview_and_confirm_apply_future_diff_only_and_warn_for_no31_and_plans(self):
+        from core.services.holiday_import import confirm_reimport, prepare_reimport_preview
+        self.create_no38()
+        year_2026 = self.create_year(2026, status=HolidayYear.ConfirmationStatus.CONFIRMED,
+                                     source=HolidayYear.ImportSource.OFFICIAL_CSV)
+        year_2027 = self.create_year(2027, status=HolidayYear.ConfirmationStatus.CONFIRMED,
+                                     source=HolidayYear.ImportSource.OFFICIAL_CSV)
+        self.create_detail(year_2026, date(2026, 11, 11), "昨日旧名称")
+        self.create_detail(year_2026, date(2026, 11, 12), "当日旧名称")
+        self.create_detail(year_2026, date(2026, 11, 13), "明日旧名称")
+        self.create_detail(year_2026, date(2026, 11, 15), "削除予定")
+        self.create_detail(year_2027, date(2027, 1, 1), "元日")
+        self.create_detail(year_2027, date(2027, 1, 2), "削除予定2")
+        FacilityCalendar.objects.create(
+            target_date=date(2026, 11, 13), day_type=FacilityCalendar.DayType.CLOSED,
+            name_reason="既存の休業例外",
+        )
+        facility_user = FacilityUser.objects.create(
+            full_name="祝日影響確認対象", name_kana="シュクジツエイキョウカクニンタイショウ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.as_of,
+        )
+        VisitPlanChange.objects.create(
+            facility_user=facility_user, target_date=date(2026, 11, 13),
+            change_category=VisitPlanChange.ChangeCategory.CONTENT_CHANGE,
+            bathing_preference=VisitPlanChange.BathingPreference.YES,
+            applicant_type=VisitPlanChange.ApplicantType.FACILITY_CORRECTION,
+            reason="影響警告テスト",
+        )
+        payload = self.csv_bytes(
+            ("2026/11/11", "過去CSV名称"), ("2026/11/12", "当日CSV名称"),
+            ("2026/11/13", "明日新名称"), ("2026/11/14", "新規"), ("2027/1/1", "元日"),
+        )
+        with (
+            patch("core.services.holiday_import.timezone.localdate", return_value=self.as_of),
+            patch("core.services.holiday_import.fetch_official_csv", return_value=payload),
+        ):
+            plan, token = prepare_reimport_preview(self.request)
+            self.assertEqual(plan.counts, {"追加": 1, "変更": 1, "削除": 2})
+            self.assertEqual([item["date"] for item in plan.no31_warnings], ["2026-11-13"])
+            self.assertEqual(plan.schedule_warnings, ({"date": "2026-11-13", "visit_plan": True, "bath_plan": False},))
+            result = confirm_reimport(self.request, token)
+        self.assertEqual(result["changes"], {"追加": 1, "変更": 1, "削除": 2})
+        details = {row.target_date: row.holiday_name for row in HolidayDetail.objects.all()}
+        self.assertEqual(details[date(2026, 11, 11)], "昨日旧名称")
+        self.assertEqual(details[date(2026, 11, 12)], "当日旧名称")
+        self.assertEqual(details[date(2026, 11, 13)], "明日新名称")
+        self.assertEqual(details[date(2026, 11, 14)], "新規")
+        self.assertNotIn(date(2026, 11, 15), details)
+        self.assertNotIn(date(2027, 1, 2), details)
+        self.assertTrue(FacilityCalendar.objects.filter(target_date=date(2026, 11, 13)).exists())
+        self.assertTrue(VisitPlanChange.objects.filter(target_date=date(2026, 11, 13), is_active=True).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.40").count(), 4)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.39").count(), 2)
+        self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.INFO).count(), 2)
+
+    def test_confirmation_rejects_changed_database_snapshot_without_applying_import(self):
+        from core.services.holiday_import import HolidayImportError, confirm_reimport, prepare_reimport_preview
+        self.create_no38()
+        year = self.create_year(2026, status=HolidayYear.ConfirmationStatus.CONFIRMED)
+        detail = self.create_detail(year, date(2026, 11, 13), "旧名称")
+        payload = self.csv_bytes(("2026/11/13", "新名称"))
+        with (
+            patch("core.services.holiday_import.timezone.localdate", return_value=self.as_of),
+            patch("core.services.holiday_import.fetch_official_csv", return_value=payload),
+        ):
+            _plan, token = prepare_reimport_preview(self.request)
+            HolidayDetail.objects.filter(pk=detail.pk).update(holiday_name="同時変更")
+            with self.assertRaises(HolidayImportError):
+                confirm_reimport(self.request, token)
+        self.assertEqual(HolidayDetail.objects.get(pk=detail.pk).holiday_name, "同時変更")
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.40").exists())
+        self.assertTrue(SystemLog.objects.filter(log_level=SystemLog.LogLevel.ERROR).exists())
+
+    def test_confirmation_rejects_official_csv_changed_after_preview(self):
+        from core.services.holiday_import import HolidayImportError, confirm_reimport, prepare_reimport_preview
+        self.create_no38()
+        self.create_year(2026)
+        first = self.csv_bytes(("2026/11/13", "祝日A"))
+        second = self.csv_bytes(("2026/11/13", "祝日B"))
+        with (
+            patch("core.services.holiday_import.timezone.localdate", return_value=self.as_of),
+            patch("core.services.holiday_import.fetch_official_csv", side_effect=(first, second)),
+        ):
+            _plan, token = prepare_reimport_preview(self.request)
+            with self.assertRaises(HolidayImportError):
+                confirm_reimport(self.request, token)
+        self.assertEqual(HolidayDetail.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.40").count(), 0)
+
+    def test_non_admin_cannot_fetch_preview(self):
+        from core.services.holiday_import import HolidayImportError, prepare_reimport_preview
+        self.create_no38()
+        role = PermissionRole.objects.create(
+            role_name="祝日取込閲覧のみ", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        limited = SystemUser.objects.create_user(
+            login_identifier="PA-HOLIDAY00002", password="Holiday-View-Test-Password-1",
+            permission_role=role, full_name="閲覧職員", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=role, business_function="FACILITY_OPERATION_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        with patch("core.services.holiday_import.fetch_official_csv") as fetch:
+            with self.assertRaises(HolidayImportError):
+                prepare_reimport_preview(SimpleNamespace(user=limited))
+        fetch.assert_not_called()
+        self.client.force_login(limited)
+        self.assertEqual(self.client.post("/staff/settings/facility-operation/", {"holiday_action": "preview"}).status_code, 403)
+
+    def test_audit_failure_rolls_back_every_holiday_change_and_logs_failure(self):
+        from core.services.holiday_import import HolidayImportError, run_initial_official_import
+        self.create_no38()
+        payload = self.csv_bytes(("2026/11/13", "祝日A"), ("2027/1/1", "元日"))
+        with (
+            patch("core.services.holiday_import.timezone.localdate", return_value=self.as_of),
+            patch("core.services.holiday_import.fetch_official_csv", return_value=payload),
+            patch("core.services.holiday_import.OperationHistory.objects.create", side_effect=RuntimeError("audit unavailable")),
+        ):
+            with self.assertRaises(HolidayImportError):
+                run_initial_official_import(self.request)
+        self.assertEqual(HolidayYear.objects.count(), 0)
+        self.assertEqual(HolidayDetail.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        self.assertTrue(SystemLog.objects.filter(log_level=SystemLog.LogLevel.ERROR).exists())
+
+    def test_initial_import_rejects_malformed_csv_without_mutating_holiday_rows(self):
+        from core.services.holiday_import import HolidayImportError, run_initial_official_import
+        self.create_no38()
+        payload = self.csv_bytes(("2026/2/30", "存在しない日"))
+        with (
+            patch("core.services.holiday_import.timezone.localdate", return_value=self.as_of),
+            patch("core.services.holiday_import.fetch_official_csv", return_value=payload),
+        ):
+            with self.assertRaises(HolidayImportError):
+                run_initial_official_import(self.request)
+        self.assertEqual(HolidayYear.objects.count(), 0)
+        self.assertEqual(HolidayDetail.objects.count(), 0)
+        self.assertEqual(FacilityOperationVersion.objects.count(), 1)
+
+    def test_tampered_confirmation_state_is_rejected(self):
+        from core.services.holiday_import import HolidayImportError, confirm_reimport
+        with self.assertRaises(HolidayImportError):
+            confirm_reimport(self.request, "tampered")
+
+
+class FacilityDayIntegrationTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.role = PermissionRole.objects.create(
+            role_name="21-3施設設定管理", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.admin = SystemUser.objects.create_user(
+            login_identifier="PA-OP21THREE000", password="Operation-21-3-Test-Password-1",
+            permission_role=cls.role, full_name="21-3管理者", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=cls.role, business_function="FACILITY_OPERATION_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.ALLOW,
+        )
+        for code in ("VISIT_CHANGE", "BATH_PLAN", "CALENDAR_EXCEPTION"):
+            FunctionPermission.objects.create(
+                permission_role=cls.role, business_function=code,
+                view_permission=FunctionPermission.PermissionValue.ALLOW,
+                create_permission=FunctionPermission.PermissionValue.ALLOW,
+                edit_permission=FunctionPermission.PermissionValue.ALLOW,
+                delete_permission=FunctionPermission.PermissionValue.ALLOW,
+                confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                manage_permission=FunctionPermission.PermissionValue.ALLOW,
+            )
+
+    def setUp(self):
+        self.today = django_timezone.localdate()
+        self.request = SimpleNamespace(user=self.admin)
+        self.client.force_login(self.admin)
+        self.initial = self.create_operation(self.today - timedelta(days=30))
+
+    @staticmethod
+    def create_operation(effective_date, *, weekday="営業", policy="原則営業"):
+        return FacilityOperationVersion.objects.create(
+            effective_date=effective_date,
+            sunday=weekday, monday=weekday, tuesday=weekday, wednesday=weekday,
+            thursday=weekday, friday=weekday, saturday=weekday, holiday_policy=policy,
+        )
+
+    def change_values(self, action, *, effective_date=None, version_id=None, weekday="休業", policy="原則休業"):
+        from core.services.facility_operations import OPERATION_FIELDS
+        return {
+            "effective_date": effective_date,
+            "version_id": version_id,
+            "reason": "承認済み訂正理由" if action == "correct_today" else "",
+            "holiday_policy": policy,
+            **{field: weekday for field in OPERATION_FIELDS},
+        }
+
+    def preview_and_confirm(self, action, values):
+        from core.services.facility_operations import confirm_operation_change, preview_operation_change
+        plan, token = preview_operation_change(self.request, action, values)
+        self.assertFalse(plan["blockers"])
+        return plan, confirm_operation_change(self.request, token)
+
+    def test_confirmed_holiday_policy_never_opens_basic_closed_weekday(self):
+        from core.services.facility_operations import evaluate_facility_opening
+        target = date(2026, 11, 23)  # Monday
+        year = HolidayYear.objects.create(
+            target_year=2026, confirmation_status=HolidayYear.ConfirmationStatus.CONFIRMED,
+            import_source=HolidayYear.ImportSource.OFFICIAL_CSV,
+        )
+        HolidayDetail.objects.create(holiday_year=year, target_date=target, holiday_name="祝日テスト")
+        version = self.create_operation(target - timedelta(days=30), weekday="休業", policy="原則営業")
+        decision = evaluate_facility_opening(target, operation_version=version, include_calendar=False)
+        self.assertFalse(decision.operating)
+        self.assertEqual(decision.holiday_name, "祝日テスト")
+        self.assertFalse(decision.holiday_unconfirmed)
+
+    def test_unconfirmed_year_uses_provisional_weekday_and_marks_unconfirmed(self):
+        from core.services.facility_operations import evaluate_facility_opening
+        target = date(2026, 11, 23)
+        year = HolidayYear.objects.create(target_year=2026, confirmation_status=HolidayYear.ConfirmationStatus.UNCONFIRMED)
+        HolidayDetail.objects.create(holiday_year=year, target_date=target, holiday_name="未確認補完")
+        version = self.create_operation(target - timedelta(days=30), weekday="営業", policy="原則休業")
+        decision = evaluate_facility_opening(target, operation_version=version, include_calendar=False)
+        self.assertTrue(decision.operating)
+        self.assertTrue(decision.holiday_unconfirmed)
+        self.assertEqual(decision.holiday_name, "")
+
+    def test_no31_exception_overrides_holiday_and_policy(self):
+        from core.services.facility_operations import evaluate_facility_opening
+        target = date(2026, 11, 23)
+        year = HolidayYear.objects.create(target_year=2026, confirmation_status=HolidayYear.ConfirmationStatus.CONFIRMED)
+        HolidayDetail.objects.create(holiday_year=year, target_date=target, holiday_name="祝日テスト")
+        self.create_operation(target - timedelta(days=30), weekday="休業", policy="原則休業")
+        exception = FacilityCalendar.objects.create(target_date=target, day_type=FacilityCalendar.DayType.EXTRA_OPEN)
+        decision = evaluate_facility_opening(target)
+        self.assertTrue(decision.operating)
+        self.assertEqual(decision.calendar_exception.pk, exception.pk)
+        self.assertEqual(decision.reason, "施設カレンダー例外")
+
+    def test_no38_effective_start_is_a_hard_boundary(self):
+        from core.services.facility_operations import evaluate_facility_opening
+        decision = evaluate_facility_opening(self.today - timedelta(days=31))
+        self.assertFalse(decision.in_scope)
+        self.assertIsNone(decision.operating)
+
+    def test_no31_baseline_uses_confirmed_holiday_state(self):
+        from core.services.facility_calendar import _baseline_open
+        target = date(2026, 11, 23)
+        year = HolidayYear.objects.create(target_year=2026, confirmation_status=HolidayYear.ConfirmationStatus.CONFIRMED)
+        HolidayDetail.objects.create(holiday_year=year, target_date=target, holiday_name="祝日テスト")
+        self.create_operation(target - timedelta(days=20), weekday="営業", policy="原則休業")
+        self.assertFalse(_baseline_open(target))
+
+    def test_operation_create_and_future_edit_preserve_audit_and_version_identity(self):
+        from core.services.facility_operations import OPERATION_FIELDS
+        first = self.today + timedelta(days=10)
+        create_values = self.change_values("create", effective_date=first, weekday="営業", policy="原則休業")
+        _plan, created = self.preview_and_confirm("create", create_values)
+        future = FacilityOperationVersion.objects.get(pk=created["version_id"])
+        self.assertEqual(future.effective_date, first)
+        self.assertEqual(future.holiday_policy, "原則休業")
+        edit_values = self.change_values("edit_future", version_id=future.pk, weekday="休業", policy="原則営業")
+        _plan, edited = self.preview_and_confirm("edit_future", edit_values)
+        future.refresh_from_db()
+        self.assertEqual(edited["version_id"], future.pk)
+        self.assertEqual(future.monday, "休業")
+        self.assertEqual(future.holiday_policy, "原則営業")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.38").count(), 2)
+        self.assertEqual(len(OPERATION_FIELDS), 7)
+
+    def test_future_retract_and_effective_date_change_keep_history(self):
+        from core.services.facility_operations import OPERATION_FIELDS
+        future = self.create_operation(self.today + timedelta(days=10))
+        move_values = self.change_values("change_future_date", version_id=future.pk,
+                                         effective_date=self.today + timedelta(days=15))
+        _plan, moved = self.preview_and_confirm("change_future_date", move_values)
+        future.refresh_from_db()
+        replacement = FacilityOperationVersion.objects.get(pk=moved["version_id"])
+        self.assertEqual(future.version_status, FacilityOperationVersion.VersionStatus.RETRACTED)
+        self.assertEqual(replacement.effective_date, self.today + timedelta(days=15))
+        retract_values = self.change_values("retract_future", version_id=replacement.pk)
+        self.preview_and_confirm("retract_future", retract_values)
+        replacement.refresh_from_db()
+        self.assertEqual(replacement.version_status, FacilityOperationVersion.VersionStatus.RETRACTED)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.38").count(), 3)
+
+    def test_today_correction_blocked_by_closed_no31_and_keeps_old_version(self):
+        from core.services.facility_operations import FacilityOperationError, OPERATION_FIELDS, preview_operation_change
+        FacilityOperationVersion.objects.filter(pk=self.initial.pk).update(effective_date=self.today)
+        self.initial.refresh_from_db()
+        FacilityCalendar.objects.create(target_date=self.today, day_type=FacilityCalendar.DayType.CLOSED)
+        values = self.change_values("correct_today", effective_date=self.today, weekday="営業", policy="原則営業")
+        plan, _token = preview_operation_change(self.request, "correct_today", values)
+        self.assertTrue(any("No.31" in reason for reason in plan["blockers"]))
+        with self.assertRaises(FacilityOperationError):
+            from core.services.facility_operations import confirm_operation_change
+            confirm_operation_change(self.request, _token)
+        self.initial.refresh_from_db()
+        self.assertEqual(self.initial.version_status, FacilityOperationVersion.VersionStatus.REGISTERED)
+        self.assertEqual(FacilityOperationVersion.objects.count(), 1)
+        self.assertEqual(len(OPERATION_FIELDS), 7)
+
+    def test_today_correction_does_not_treat_no9_alone_as_a_blocker(self):
+        from core.services.facility_operations import preview_operation_change
+        user = FacilityUser.objects.create(
+            full_name="No9判定", name_kana="ナイン", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today,
+        )
+        VisitPlanChange.objects.create(
+            facility_user=user, target_date=self.today, change_category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+            applicant_type="本人", applicant_name="本人", reason="テスト", is_active=True,
+        )
+        FacilityOperationVersion.objects.filter(pk=self.initial.pk).update(effective_date=self.today)
+        values = self.change_values("correct_today", effective_date=self.today, weekday="営業", policy="原則営業")
+        plan, _token = preview_operation_change(self.request, "correct_today", values)
+        self.assertEqual(plan["blockers"], [])
+
+    def test_today_correction_rejects_no16_record(self):
+        from core.services.facility_operations import preview_operation_change
+        user = FacilityUser.objects.create(
+            full_name="健康記録利用者", name_kana="ケンコウ", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today - timedelta(days=3),
+        )
+        HealthRecord.objects.create(facility_user=user, target_date=self.today)
+        FacilityOperationVersion.objects.filter(pk=self.initial.pk).update(effective_date=self.today)
+        values = self.change_values("correct_today", effective_date=self.today, weekday="営業", policy="原則営業")
+        plan, _token = preview_operation_change(self.request, "correct_today", values)
+        self.assertIn("当日のNo.16健康記録が存在します。", plan["blockers"])
+
+    def test_today_correction_rejects_no10_and_tagged_same_day_photo(self):
+        from datetime import time
+        from core.services.facility_operations import preview_operation_change
+        user = FacilityUser.objects.create(
+            full_name="予定・写真利用者", name_kana="ヨテイシャシン", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today - timedelta(days=3),
+        )
+        slot = BathSlot.objects.create(slot_number=1, start_time=time(9, 0), end_time=time(9, 30), slot_type="午前")
+        BathPlan.objects.create(target_date=self.today, bath_slot=slot, facility_user=user)
+        photo = Photo.objects.create(
+            recorder=self.admin, photo_category=Photo.Category.GENERAL, file_reference="photos/test.jpg",
+            captured_at=django_timezone.now(),
+        )
+        PhotoFacilityUserRelation.objects.create(photo=photo, facility_user=user)
+        FacilityOperationVersion.objects.filter(pk=self.initial.pk).update(effective_date=self.today)
+        values = self.change_values("correct_today", effective_date=self.today, weekday="営業", policy="原則営業")
+        plan, _token = preview_operation_change(self.request, "correct_today", values)
+        self.assertIn("当日のNo.10日別入浴予定が存在します。", plan["blockers"])
+        self.assertIn("当日撮影のNo.24写真にNo.25利用者タグがあります。", plan["blockers"])
+
+    def test_today_correction_checks_no17_through_no23_records(self):
+        from unittest.mock import patch
+        from core.services.facility_operations import _correct_today_blockers
+        cases = (
+            (HealthMeasurementRecord, "当日のNo.17健康測定記録が存在します。"),
+            (BathRecord, "当日のNo.18入浴記録が存在します。"),
+            (MealRecord, "当日のNo.19食事記録が存在します。"),
+            (WaterRecord, "当日のNo.20水分記録が存在します。"),
+            (ActivityRecord, "当日のNo.21活動記録が存在します。"),
+            (ActivityObservationRecord, "当日のNo.22活動観察記録が存在します。"),
+            (OtherRecord, "当日のNo.23その他記録が存在します。"),
+        )
+        values = self.change_values("correct_today", effective_date=self.today, weekday="営業", policy="原則営業")
+        for model, expected in cases:
+            with self.subTest(entity=model.__name__), patch.object(model.objects, "filter") as mocked_filter:
+                mocked_filter.return_value.exists.return_value = True
+                self.assertIn(expected, _correct_today_blockers(values))
+
+    def test_a3_visit_and_bath_views_use_confirmed_holiday_decision(self):
+        from core.services.facility_operations import WEEKLY_FIELDS
+        target = date(2026, 11, 23)
+        self.initial.holiday_policy = FacilityOperationVersion.HolidayPolicy.GENERALLY_CLOSED
+        self.initial.save(update_fields=("holiday_policy",))
+        user = FacilityUser.objects.create(
+            full_name="祝日判定利用者", name_kana="シュクジツ", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=target - timedelta(days=30),
+        )
+        WeeklyPlanVersion.objects.create(
+            facility_user=user, effective_date=target - timedelta(days=30),
+            **{field: "○" for field in WEEKLY_FIELDS},
+        )
+        year = HolidayYear.objects.create(
+            target_year=target.year, confirmation_status=HolidayYear.ConfirmationStatus.CONFIRMED,
+        )
+        HolidayDetail.objects.create(holiday_year=year, target_date=target, holiday_name="祝日連携確認")
+        calendar_target = target + timedelta(days=1)
+        HolidayDetail.objects.create(holiday_year=year, target_date=calendar_target, holiday_name="カレンダー祝日表示")
+        FacilityCalendar.objects.create(target_date=calendar_target, day_type=FacilityCalendar.DayType.CLOSED)
+        visit = self.client.get("/staff/visit-schedule/", {"date": target.isoformat()})
+        bath = self.client.get("/staff/bath-plans/day/", {"date": target.isoformat()})
+        calendar = self.client.get("/staff/calendar-exceptions/", {
+            "from": calendar_target.isoformat(), "to": calendar_target.isoformat(),
+        })
+        self.assertEqual(visit.status_code, 200)
+        self.assertEqual(bath.status_code, 200)
+        self.assertEqual(calendar.status_code, 200)
+        self.assertFalse(visit.context["holiday_unconfirmed"])
+        self.assertContains(visit, "祝日連携確認")
+        self.assertContains(bath, "祝日連携確認")
+        self.assertContains(calendar, "カレンダー祝日表示")
+
+    def test_no38_preview_reports_no31_and_schedule_impact_without_mutating_them(self):
+        from core.services.facility_operations import preview_operation_change
+        target = self.today + timedelta(days=10)
+        user = FacilityUser.objects.create(
+            full_name="影響確認利用者", name_kana="エイキョウ", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today - timedelta(days=30),
+        )
+        VisitPlanChange.objects.create(
+            facility_user=user, target_date=target, change_category=VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+            bathing_preference=VisitPlanChange.BathingPreference.YES, applicant_type="本人",
+            applicant_name="本人", reason="予定", is_active=True,
+        )
+        exception = FacilityCalendar.objects.create(target_date=target, day_type=FacilityCalendar.DayType.CLOSED)
+        values = self.change_values("create", effective_date=target, weekday="休業", policy="原則休業")
+        plan, _token = preview_operation_change(self.request, "create", values)
+        self.assertEqual(plan["no31_warnings"][0]["date"], target.isoformat())
+        self.assertEqual(plan["schedule_warnings"][0]["date"], target.isoformat())
+        self.assertTrue(plan["schedule_warnings"][0]["visit"])
+        self.assertTrue(FacilityCalendar.objects.filter(pk=exception.pk).exists())
+        self.assertTrue(VisitPlanChange.objects.filter(target_date=target, is_active=True).exists())
+
+    def test_stale_no38_preview_is_rejected_before_save(self):
+        from core.services.facility_operations import FacilityOperationError, confirm_operation_change, preview_operation_change
+        values = self.change_values("create", effective_date=self.today + timedelta(days=12))
+        _plan, token = preview_operation_change(self.request, "create", values)
+        self.initial.monday = FacilityOperationVersion.DayValue.CLOSED
+        self.initial.save(update_fields=("monday",))
+        with self.assertRaises(FacilityOperationError):
+            confirm_operation_change(self.request, token)
+        self.assertEqual(FacilityOperationVersion.objects.count(), 1)
+
+    def test_settings_page_exposes_operation_preview_and_holiday_modal_on_existing_url(self):
+        response = self.client.get("/staff/settings/facility-operation/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "祝日データ管理")
+        self.assertContains(response, "変更内容と影響を確認")
+        self.assertContains(response, "dialog")
+        tomorrow = self.today + timedelta(days=1)
+        post = {
+            "operation_action": "preview", "action": "create", "effective_date": tomorrow.isoformat(),
+            "version_id": "", "reason": "", "holiday_policy": "原則営業",
+            **{field: "営業" for field in ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")},
+        }
+        preview = self.client.post("/staff/settings/facility-operation/", post)
+        self.assertEqual(preview.status_code, 200)
+        self.assertContains(preview, "No.38設定変更を確定")
+        token = preview.context["operation_preview_token"]
+        unconfirmed = self.client.post("/staff/settings/facility-operation/", {
+            "operation_action": "confirm", "operation_preview_token": token,
+        })
+        self.assertEqual(unconfirmed.status_code, 200)
+        self.assertContains(unconfirmed, "変更内容を確認し、確定に同意してください")
+        self.assertContains(unconfirmed, "No.38設定変更を確定")
+        token = unconfirmed.context["operation_preview_token"]
+        confirmed = self.client.post("/staff/settings/facility-operation/", {
+            "operation_action": "confirm", "operation_preview_token": token, "confirm_operation": "yes",
+        })
+        self.assertEqual(confirmed.status_code, 302)
+        self.assertEqual(FacilityOperationVersion.objects.filter(version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
+                                                                  effective_date__gt=self.today).count(), 1)
+
+    def test_read_only_settings_user_can_open_holiday_status_but_sees_no_change_controls(self):
+        role = PermissionRole.objects.create(
+            role_name="21-3設定参照のみ", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        viewer = SystemUser.objects.create_user(
+            login_identifier="PA-OP21VIEW0000", password="Operation-21-3-Viewer-Password-1",
+            permission_role=role, full_name="設定参照職員", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=role, business_function="FACILITY_OPERATION_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        self.client.force_login(viewer)
+        response = self.client.get("/staff/settings/facility-operation/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "祝日データ管理")
+        self.assertContains(response, "設定版の変更は施設管理者")
+        self.assertNotContains(response, "変更内容と影響を確認")

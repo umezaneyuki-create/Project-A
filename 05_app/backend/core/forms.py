@@ -285,6 +285,46 @@ class FacilityOperationInitialForm(forms.Form):
     confirm = forms.BooleanField(label="初回設定内容を確認しました")
 
 
+class FacilityOperationChangeForm(forms.Form):
+    WEEKDAY_FIELDS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+    ACTIONS = (
+        ("create", "通常変更（翌日以降の新規版）"),
+        ("edit_future", "将来版の設定値編集"),
+        ("retract_future", "将来版の取下げ"),
+        ("change_future_date", "将来版の適用開始日変更"),
+        ("correct_today", "当日誤登録訂正"),
+    )
+    action = forms.ChoiceField(label="操作", choices=ACTIONS)
+    version_id = forms.IntegerField(label="将来版ID", required=False, min_value=1)
+    effective_date = forms.DateField(label="適用開始日", required=False,
+                                     widget=forms.DateInput(attrs={"type": "date"}))
+    sunday = forms.ChoiceField(label="日曜日", required=False, choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    monday = forms.ChoiceField(label="月曜日", required=False, choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    tuesday = forms.ChoiceField(label="火曜日", required=False, choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    wednesday = forms.ChoiceField(label="水曜日", required=False, choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    thursday = forms.ChoiceField(label="木曜日", required=False, choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    friday = forms.ChoiceField(label="金曜日", required=False, choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    saturday = forms.ChoiceField(label="土曜日", required=False, choices=(("", "選択してください"), *FacilityOperationVersion.DayValue.choices))
+    holiday_policy = forms.ChoiceField(label="祝日営業区分", required=False,
+                                       choices=(("", "選択してください"), *FacilityOperationVersion.HolidayPolicy.choices))
+    reason = forms.CharField(label="操作理由（当日訂正では必須）", required=False, max_length=300, strip=True)
+
+    def clean(self):
+        cleaned = super().clean()
+        action = cleaned.get("action")
+        if action in {"create", "correct_today", "edit_future"}:
+            missing = [field for field in (*self.WEEKDAY_FIELDS, "holiday_policy") if not cleaned.get(field)]
+            if missing:
+                raise forms.ValidationError("基本営業曜日7項目と祝日営業区分をすべて入力してください。")
+        if action in {"create", "change_future_date", "correct_today"} and not cleaned.get("effective_date"):
+            self.add_error("effective_date", "適用開始日を入力してください。")
+        if action in {"edit_future", "retract_future", "change_future_date"} and not cleaned.get("version_id"):
+            self.add_error("version_id", "対象の将来版IDを指定してください。")
+        if action == "correct_today" and not cleaned.get("reason"):
+            self.add_error("reason", "当日訂正の理由を入力してください。")
+        return cleaned
+
+
 class WaterCupSettingForm(forms.Form):
     milliliters = forms.IntegerField(label="水分1杯の標準換算量（mL）", min_value=1, max_value=1000)
 

@@ -13,7 +13,8 @@
   <form method="get" action="{% url 'bath-plan-day' %}"><label>対象日 <input type="date" name="date" value="{{ target_date|date:'Y-m-d' }}"></label><button>表示</button></form>
   <p class="status" role="status">{{ message }}</p>
   <h2>{{ target_date|date:'Y年m月d日' }}（{% if mode == 'past' %}過去日・参照{% elif mode == 'today' %}当日{% else %}未来日・候補参照{% endif %}）</h2>
-  {% if holiday_unconfirmed %}<p class="notice">祝日情報未確認のため、基本営業曜日による暫定判定を表示しています。</p>{% endif %}
+  <p>施設営業状態：{% if opening.operating is True %}営業{% elif opening.operating is False %}休業{% else %}営業設定の適用対象外{% endif %}（{{ opening.reason }}）{% if opening.holiday_name %}／{{ opening.holiday_name }}{% endif %}</p>
+  {% if holiday_unconfirmed %}<p class="notice">祝日情報未確認のため、No.31・No.38による暫定判定を表示しています。</p>{% endif %}
   {% if mode == 'past' %}
     <p class="notice">過去日は参照専用です。No.18未実装のため、実施・未実施は表示しません。</p>
     {% if rows %}<table><thead><tr><th>予定時刻</th><th>枠</th><th>利用者</th><th>担当職員</th></tr></thead><tbody>

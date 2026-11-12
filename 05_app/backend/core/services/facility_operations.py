@@ -1,18 +1,36 @@
 """Minimal, fail-closed operations for No.31, 32, 37 and 38."""
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import date
 
+from django.core import signing
 from django.db import IntegrityError, connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from core.models import (
+    ActivityObservationRecord,
+    ActivityPlan,
+    ActivityRecord,
+    BathPlan,
+    BathRecord,
     FacilityCalendar,
     FacilityOperationVersion,
+    HealthMeasurementRecord,
+    HealthRecord,
+    MealRecord,
     OperationHistory,
+    OtherRecord,
+    Photo,
+    PhotoFacilityUserRelation,
+    SystemLog,
     SystemSetting,
     SystemUser,
+    VisitPlanChange,
     WeeklyPlanVersion,
+    WaterRecord,
 )
 from core.services.staff_permissions import has_staff_permission
 
@@ -38,6 +56,10 @@ WEEKLY_FIELDS = tuple(f"attendance_{day}" for day in ("sun", "mon", "tue", "wed"
     f"bathing_{day}" for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
 )
 OPERATION_FIELDS = tuple(WEEKDAY_INDEX.values())
+OPERATION_CHANGE_FIELDS = (*OPERATION_FIELDS, "holiday_policy")
+_DATABASE_OPERATION = object()
+OPERATION_PREVIEW_SALT = "project-a-operation-version-preview-v1"
+OPERATION_PREVIEW_TTL_SECONDS = 15 * 60
 
 
 class FacilityOperationError(Exception):
@@ -122,6 +144,337 @@ def register_initial_operation_version(request, values):
             return obj
     except IntegrityError as exc:
         raise FacilityOperationError("同じ適用開始日の登録済み施設営業設定があります。") from exc
+
+
+def import_initial_holidays_after_operation_registration(request):
+    """Run the official holiday import only after No.38 has committed."""
+    from core.services.holiday_import import run_initial_official_import
+
+    return run_initial_official_import(request)
+
+
+def _operation_snapshot(row):
+    return {
+        "id": row.pk,
+        "effective_date": row.effective_date.isoformat(),
+        "version_status": row.version_status,
+        **{field: getattr(row, field) for field in OPERATION_CHANGE_FIELDS},
+    }
+
+
+def _operation_snapshots():
+    return [_operation_snapshot(row) for row in FacilityOperationVersion.objects.order_by("effective_date", "pk")]
+
+
+def _operation_from_snapshot(snapshot):
+    return FacilityOperationVersion(
+        id=snapshot.get("id"),
+        effective_date=date.fromisoformat(snapshot["effective_date"]),
+        version_status=snapshot["version_status"],
+        **{field: snapshot[field] for field in OPERATION_CHANGE_FIELDS},
+    )
+
+
+def _registered_version_for(snapshots, target_date):
+    eligible = [
+        row for row in snapshots
+        if row["version_status"] == FacilityOperationVersion.VersionStatus.REGISTERED
+        and row["effective_date"] <= target_date.isoformat()
+    ]
+    if not eligible:
+        return None
+    return _operation_from_snapshot(max(eligible, key=lambda row: (row["effective_date"], row["id"] or 0)))
+
+
+def _operation_impact_dates(start_date):
+    calendars = set(FacilityCalendar.objects.filter(target_date__gte=start_date).values_list("target_date", flat=True))
+    visits = set(VisitPlanChange.objects.filter(
+        target_date__gte=start_date, is_active=True,
+    ).values_list("target_date", flat=True))
+    baths = set(BathPlan.objects.filter(target_date__gte=start_date).values_list("target_date", flat=True))
+    return sorted(calendars | visits | baths), calendars, visits, baths
+
+
+def _operation_plan_warnings(before_snapshots, after_snapshots, action, values):
+    effective = date.fromisoformat(values["effective_date"]) if values.get("effective_date") else None
+    version_id = values.get("version_id")
+    if action in {"edit_future", "retract_future", "change_future_date"}:
+        old = next((row for row in before_snapshots if row["id"] == version_id), None)
+        if old is None:
+            raise FacilityOperationError("対象の施設営業設定版がありません。")
+        start = min(date.fromisoformat(old["effective_date"]), effective or date.fromisoformat(old["effective_date"]))
+    else:
+        start = effective or timezone.localdate()
+
+    impact_dates, calendar_dates, visit_dates, bath_dates = _operation_impact_dates(start)
+    schedule_warnings = []
+    no31_warnings = []
+    for target_date in impact_dates:
+        before_version = _registered_version_for(before_snapshots, target_date)
+        after_version = _registered_version_for(after_snapshots, target_date)
+        if before_version is None and after_version is None:
+            continue
+        before = evaluate_facility_opening(target_date, operation_version=before_version, include_calendar=False)
+        after = evaluate_facility_opening(target_date, operation_version=after_version, include_calendar=False)
+        if target_date in calendar_dates:
+            row = FacilityCalendar.objects.filter(target_date=target_date).first()
+            target_open = row.day_type == FacilityCalendar.DayType.EXTRA_OPEN
+            if after.in_scope and after.operating == target_open:
+                no31_warnings.append({
+                    "date": target_date.isoformat(), "day_type": row.day_type,
+                    "reason": "設定変更後はNo.31例外と通常営業状態が同じになります。必要性を確認してください。",
+                })
+        if before.operating != after.operating and (target_date in visit_dates or target_date in bath_dates):
+            schedule_warnings.append({
+                "date": target_date.isoformat(),
+                "before": "営業" if before.operating else "休業" if before.operating is False else "対象外",
+                "after": "営業" if after.operating else "休業" if after.operating is False else "対象外",
+                "visit": target_date in visit_dates, "bath": target_date in bath_dates,
+            })
+    return no31_warnings, schedule_warnings
+
+
+def _correct_today_blockers(values):
+    today = timezone.localdate()
+    blockers = []
+    if BathPlan.objects.filter(target_date=today).exists():
+        blockers.append("当日のNo.10日別入浴予定が存在します。")
+    if HealthRecord.objects.filter(target_date=today).exists():
+        blockers.append("当日のNo.16健康記録が存在します。")
+    if HealthMeasurementRecord.objects.filter(measured_at__date=today).exists():
+        blockers.append("当日のNo.17健康測定記録が存在します。")
+    if BathRecord.objects.filter(bath_plan__target_date=today).exists():
+        blockers.append("当日のNo.18入浴記録が存在します。")
+    if MealRecord.objects.filter(meal_menu__target_date=today).exists():
+        blockers.append("当日のNo.19食事記録が存在します。")
+    if WaterRecord.objects.filter(created_at__date=today).exists():
+        blockers.append("当日のNo.20水分記録が存在します。")
+    if ActivityRecord.objects.filter(Q(activity_plan__target_date=today) | Q(created_at__date=today)).exists():
+        blockers.append("当日のNo.21活動記録が存在します。")
+    if ActivityObservationRecord.objects.filter(created_at__date=today).exists():
+        blockers.append("当日のNo.22活動観察記録が存在します。")
+    if OtherRecord.objects.filter(Q(meal_menu__target_date=today) | Q(created_at__date=today)).exists():
+        blockers.append("当日のNo.23その他記録が存在します。")
+    if PhotoFacilityUserRelation.objects.filter(
+        Q(photo__captured_at__date=today) | Q(photo__captured_at__isnull=True, photo__created_at__date=today)
+    ).exists():
+        blockers.append("当日撮影のNo.24写真にNo.25利用者タグがあります。")
+    target_version = FacilityOperationVersion(
+        effective_date=today, version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
+        **{field: values[field] for field in OPERATION_CHANGE_FIELDS},
+    )
+    no31 = FacilityCalendar.objects.filter(target_date=today, day_type=FacilityCalendar.DayType.CLOSED).first()
+    if no31 and evaluate_facility_opening(today, operation_version=target_version, include_calendar=False).operating is True:
+        blockers.append("No.31が当日休業ですが、訂正後のNo.38では営業扱いになります。")
+    return blockers
+
+
+def _validate_operation_change(action, values, snapshots):
+    today = timezone.localdate()
+    future_versions = [
+        row for row in snapshots
+        if row["version_status"] == FacilityOperationVersion.VersionStatus.REGISTERED
+        and date.fromisoformat(row["effective_date"]) > today
+    ]
+    if len(future_versions) > 1:
+        raise FacilityOperationError("登録済みの将来版が複数あるため、安全に変更できません。管理者へ連絡してください。")
+    if action not in {"create", "edit_future", "retract_future", "change_future_date", "correct_today"}:
+        raise FacilityOperationError("施設営業設定の操作を確認してください。")
+    if action in {"create", "edit_future", "correct_today"}:
+        if any(values.get(field) not in FacilityOperationVersion.DayValue.values for field in OPERATION_FIELDS):
+            raise FacilityOperationError("基本営業曜日7項目を確認してください。")
+        if values.get("holiday_policy") not in FacilityOperationVersion.HolidayPolicy.values:
+            raise FacilityOperationError("祝日営業区分を確認してください。")
+    date_value = date.fromisoformat(values["effective_date"]) if values.get("effective_date") else None
+    if action in {"create", "change_future_date"} and (date_value is None or date_value <= today):
+        raise FacilityOperationError("通常変更・適用開始日の変更は翌日以降を指定してください。")
+    if action == "correct_today" and (date_value != today or not values.get("reason", "").strip()):
+        raise FacilityOperationError("当日訂正は当日適用版を対象とし、理由を入力してください。")
+
+    version_id = values.get("version_id")
+    target = next((row for row in snapshots if row["id"] == version_id), None) if version_id else None
+    if action in {"edit_future", "retract_future", "change_future_date"}:
+        if target is None or target["version_status"] != FacilityOperationVersion.VersionStatus.REGISTERED:
+            raise FacilityOperationError("対象の登録済み将来版を確認できません。")
+        if date.fromisoformat(target["effective_date"]) <= today:
+            raise FacilityOperationError("将来適用版以外は変更できません。")
+        if len(future_versions) != 1 or future_versions[0]["id"] != target["id"]:
+            raise FacilityOperationError("将来版の一意性を確認できないため、操作を中止しました。")
+    if action == "correct_today":
+        target = next((row for row in snapshots if row["version_status"] == FacilityOperationVersion.VersionStatus.REGISTERED
+                       and row["effective_date"] == today.isoformat()), None)
+        if target is None:
+            raise FacilityOperationError("当日適用中のNo.38設定版がないため訂正できません。")
+
+    if action == "create" and any(
+        row["version_status"] == FacilityOperationVersion.VersionStatus.REGISTERED
+        and date.fromisoformat(row["effective_date"]) > today for row in snapshots
+    ):
+        raise FacilityOperationError("将来適用版がすでにあります。既存の将来版を編集・取下げしてください。")
+    if action == "create" and not any(
+        row["version_status"] == FacilityOperationVersion.VersionStatus.REGISTERED
+        and date.fromisoformat(row["effective_date"]) <= today for row in snapshots
+    ):
+        raise FacilityOperationError("初回登録前の通常変更はできません。初回登録を行ってください。")
+    if action in {"create", "change_future_date"}:
+        if any(row["version_status"] == FacilityOperationVersion.VersionStatus.REGISTERED
+               and row["effective_date"] == date_value.isoformat()
+               and row["id"] != (target["id"] if action == "change_future_date" else None)
+               for row in snapshots):
+            raise FacilityOperationError("同じ適用開始日の登録済みNo.38設定版があります。")
+    return target
+
+
+def _build_operation_change_plan(action, values, before_snapshots):
+    target = _validate_operation_change(action, values, before_snapshots)
+    after = [dict(row) for row in before_snapshots]
+    next_id = max((row["id"] for row in after), default=0) + 1
+    if action == "create":
+        after.append({"id": next_id, "effective_date": values["effective_date"],
+                      "version_status": FacilityOperationVersion.VersionStatus.REGISTERED,
+                      **{field: values[field] for field in OPERATION_CHANGE_FIELDS}})
+    elif action == "edit_future":
+        for row in after:
+            if row["id"] == target["id"]:
+                row.update({field: values[field] for field in OPERATION_CHANGE_FIELDS})
+    elif action == "retract_future":
+        for row in after:
+            if row["id"] == target["id"]:
+                row["version_status"] = FacilityOperationVersion.VersionStatus.RETRACTED
+    elif action == "change_future_date":
+        replacement = dict(target)
+        replacement.update({"id": next_id, "effective_date": values["effective_date"]})
+        for row in after:
+            if row["id"] == target["id"]:
+                row["version_status"] = FacilityOperationVersion.VersionStatus.RETRACTED
+        after.append(replacement)
+    else:
+        for row in after:
+            if target and row["id"] == target["id"]:
+                row["version_status"] = FacilityOperationVersion.VersionStatus.RETRACTED
+        after.append({"id": next_id, "effective_date": values["effective_date"],
+                      "version_status": FacilityOperationVersion.VersionStatus.REGISTERED,
+                      **{field: values[field] for field in OPERATION_CHANGE_FIELDS}})
+
+    no31_warnings, schedule_warnings = _operation_plan_warnings(before_snapshots, after, action, values)
+    blockers = _correct_today_blockers(values) if action == "correct_today" else []
+    plan = {
+        "action": action, "values": values,
+        "before": before_snapshots, "after": after,
+        "no31_warnings": no31_warnings, "schedule_warnings": schedule_warnings,
+        "blockers": blockers,
+    }
+    plan["plan_sha256"] = hashlib.sha256(
+        json.dumps(plan, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return plan
+
+
+def preview_operation_change(request, action, values):
+    actor = _actor_for(request, "FACILITY_OPERATION_SETTING", "manage")
+    normalized = {key: value for key, value in values.items() if key in {
+        "version_id", "effective_date", "reason", *OPERATION_CHANGE_FIELDS,
+    }}
+    normalized["version_id"] = int(normalized["version_id"]) if normalized.get("version_id") else None
+    normalized["effective_date"] = normalized["effective_date"].isoformat() if isinstance(normalized.get("effective_date"), date) else normalized.get("effective_date")
+    normalized.setdefault("reason", "")
+    snapshots = _operation_snapshots()
+    plan = _build_operation_change_plan(action, normalized, snapshots)
+    token = signing.dumps({
+        "actor": actor.pk, "action": action, "values": normalized,
+        "plan_sha256": plan["plan_sha256"],
+    }, salt=OPERATION_PREVIEW_SALT, compress=True)
+    return plan, token
+
+
+def _operation_log(level, event, *, actor, data=None, error=None):
+    try:
+        SystemLog.objects.create(
+            occurred_at=timezone.now(), log_level=level, source="No.38施設営業設定版管理",
+            event_details=event[:1000], related_info={"actor_id": actor.pk, **(data or {})},
+            error_info={"error_type": type(error).__name__, "message": str(error)[:1000]} if error else None,
+        )
+    except Exception:
+        pass
+
+
+def confirm_operation_change(request, token):
+    actor = _actor_for(request, "FACILITY_OPERATION_SETTING", "manage")
+    try:
+        try:
+            state = signing.loads(token, salt=OPERATION_PREVIEW_SALT, max_age=OPERATION_PREVIEW_TTL_SECONDS)
+        except signing.BadSignature as exc:
+            raise FacilityOperationError("変更プレビューの期限が切れたか無効です。再確認してください。") from exc
+        if state.get("actor") != actor.pk:
+            raise FacilityOperationError("プレビューを作成した操作者と一致しません。")
+        action = state["action"]
+        values = state["values"]
+        if connection.vendor != "postgresql":
+            raise FacilityOperationError("施設営業設定の排他制御を利用できません。")
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_xact_lock(%s)", [OPERATION_SETTING_LOCK_ID])
+            list(FacilityOperationVersion.objects.select_for_update().order_by("effective_date", "pk"))
+            snapshots = _operation_snapshots()
+            plan = _build_operation_change_plan(action, values, snapshots)
+            if plan["blockers"]:
+                raise FacilityOperationError("保存できません：" + "／".join(plan["blockers"]))
+            if plan["plan_sha256"] != state.get("plan_sha256"):
+                raise FacilityOperationError("No.38設定または影響対象がプレビュー後に変更されています。再確認してください。")
+            target = _validate_operation_change(action, values, snapshots)
+            before_id = target["id"] if target else None
+            before_obj = FacilityOperationVersion.objects.select_for_update().filter(pk=before_id).first() if before_id else None
+            before_data = _operation_snapshot(before_obj) if before_obj else None
+            if action == "create":
+                obj = FacilityOperationVersion.objects.create(
+                    effective_date=date.fromisoformat(values["effective_date"]),
+                    **{field: values[field] for field in OPERATION_CHANGE_FIELDS},
+                )
+                _write_history(entity="No.38", record_id=obj.pk, operation=OperationHistory.OperationType.CREATE,
+                               before=None, after=_operation_snapshot(obj), actor=actor)
+            elif action == "edit_future":
+                for field in OPERATION_CHANGE_FIELDS:
+                    setattr(before_obj, field, values[field])
+                before_obj.save(update_fields=(*OPERATION_CHANGE_FIELDS,))
+                _write_history(entity="No.38", record_id=before_obj.pk, operation=OperationHistory.OperationType.UPDATE,
+                               before=before_data, after=_operation_snapshot(before_obj), actor=actor)
+            elif action == "retract_future":
+                before_obj.version_status = FacilityOperationVersion.VersionStatus.RETRACTED
+                before_obj.save(update_fields=("version_status",))
+                _write_history(entity="No.38", record_id=before_obj.pk, operation=OperationHistory.OperationType.STATUS_CHANGE,
+                               before=before_data, after=_operation_snapshot(before_obj), actor=actor)
+            elif action == "change_future_date":
+                before_obj.version_status = FacilityOperationVersion.VersionStatus.RETRACTED
+                before_obj.save(update_fields=("version_status",))
+                _write_history(entity="No.38", record_id=before_obj.pk, operation=OperationHistory.OperationType.STATUS_CHANGE,
+                               before=before_data, after=_operation_snapshot(before_obj), actor=actor)
+                obj = FacilityOperationVersion.objects.create(
+                    effective_date=date.fromisoformat(values["effective_date"]),
+                    **{field: before_data[field] for field in OPERATION_CHANGE_FIELDS},
+                )
+                _write_history(entity="No.38", record_id=obj.pk, operation=OperationHistory.OperationType.CREATE,
+                               before=None, after={**_operation_snapshot(obj), "replaces_version_id": before_obj.pk}, actor=actor)
+            else:
+                before_obj.version_status = FacilityOperationVersion.VersionStatus.RETRACTED
+                before_obj.save(update_fields=("version_status",))
+                _write_history(entity="No.38", record_id=before_obj.pk, operation=OperationHistory.OperationType.STATUS_CHANGE,
+                               before=before_data, after=_operation_snapshot(before_obj), actor=actor)
+                obj = FacilityOperationVersion.objects.create(
+                    effective_date=date.fromisoformat(values["effective_date"]),
+                    **{field: values[field] for field in OPERATION_CHANGE_FIELDS},
+                )
+                _write_history(entity="No.38", record_id=obj.pk, operation=OperationHistory.OperationType.CREATE,
+                               before=None, after={**_operation_snapshot(obj), "corrects_version_id": before_obj.pk,
+                                                   "reason": values["reason"]}, actor=actor)
+        _operation_log("INFO", "No.38施設営業設定版を確定しました。", actor=actor,
+                       data={"action": action, "new_version_id": getattr(locals().get("obj"), "pk", before_id)})
+        return {"action": action, "version_id": getattr(locals().get("obj"), "pk", before_id)}
+    except Exception as exc:
+        _operation_log("ERROR", "No.38施設営業設定版を確定できませんでした。", actor=actor,
+                       data={"action": locals().get("action", "unknown")}, error=exc)
+        if isinstance(exc, FacilityOperationError):
+            raise
+        raise FacilityOperationError("No.38施設営業設定版を確定できませんでした。変更は取り消されました。") from exc
 
 
 def save_water_cup_ml(request, raw_value):
@@ -256,9 +609,70 @@ class DayDecision:
     bathing: bool | None
     holiday_unconfirmed: bool
     reason: str
+    holiday_name: str = ""
 
 
-def evaluate_facility_day(facility_user, target_date, *, confirmed_holidays=(), holiday_data_confirmed=False):
+@dataclass(frozen=True)
+class FacilityOpeningDecision:
+    in_scope: bool
+    operating: bool | None
+    holiday_unconfirmed: bool
+    reason: str
+    holiday_name: str = ""
+    operation_version: FacilityOperationVersion | None = None
+    calendar_exception: FacilityCalendar | None = None
+
+
+def evaluate_facility_opening(target_date, *, operation_version=_DATABASE_OPERATION, include_calendar=True,
+                              confirmed_holidays=None, holiday_data_confirmed=None):
+    """Derive the facility-wide opening state from No.31, 38, 39 and 40."""
+    if operation_version is _DATABASE_OPERATION:
+        operation_version = FacilityOperationVersion.objects.filter(
+            effective_date__lte=target_date,
+            version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
+        ).order_by("-effective_date", "-pk").first()
+    if operation_version is None:
+        return FacilityOpeningDecision(False, None, False, "施設営業設定の適用開始日前")
+
+    holiday_name = ""
+    if confirmed_holidays is None or holiday_data_confirmed is None:
+        from core.services.holiday_data import get_holiday_year_data
+        year_data = get_holiday_year_data(target_date.year)
+        confirmed = year_data.confirmation_status == "確認済み"
+        if confirmed:
+            holiday_name = next(
+                (row.holiday_name for row in year_data.details if row.target_date == target_date), ""
+            )
+        is_holiday = bool(holiday_name)
+        holiday_unconfirmed = not confirmed
+    else:
+        confirmed = bool(holiday_data_confirmed)
+        holiday_unconfirmed = not confirmed
+        is_holiday = confirmed and target_date in confirmed_holidays
+
+    calendar_exception = FacilityCalendar.objects.filter(target_date=target_date).first() if include_calendar else None
+    if calendar_exception is not None:
+        operating = calendar_exception.day_type == FacilityCalendar.DayType.EXTRA_OPEN
+        reason = "施設カレンダー例外"
+    else:
+        weekday = WEEKDAY_INDEX[target_date.weekday()]
+        basic_open = getattr(operation_version, weekday) == FacilityOperationVersion.DayValue.OPEN
+        if is_holiday:
+            operating = (
+                operation_version.holiday_policy == FacilityOperationVersion.HolidayPolicy.GENERALLY_OPEN
+                and basic_open
+            )
+            reason = f"祝日営業区分・基本曜日（{holiday_name or '祝日・休日'}）"
+        else:
+            operating = basic_open
+            reason = "基本営業曜日" if confirmed else "基本営業曜日による暫定判定"
+    return FacilityOpeningDecision(
+        True, operating, holiday_unconfirmed, reason, holiday_name,
+        operation_version=operation_version, calendar_exception=calendar_exception,
+    )
+
+
+def evaluate_facility_day(facility_user, target_date, *, confirmed_holidays=None, holiday_data_confirmed=None):
     """Derive date status; no daily visit plan is persisted by this function."""
     if facility_user.start_date is None or target_date < facility_user.start_date:
         return DayDecision(False, None, None, None, False, "利用開始日前")
@@ -276,27 +690,14 @@ def evaluate_facility_day(facility_user, target_date, *, confirmed_holidays=(), 
         return DayDecision(False, None, None, None, False, "基本利用曜日設定が未登録")
     if target_date in {facility_user.start_date, facility_user.resumption_date} and weekly.effective_date != target_date:
         return DayDecision(False, None, None, None, False, "利用開始・再開日と同日の基本利用曜日設定が未登録")
-    operation = FacilityOperationVersion.objects.filter(
-        effective_date__lte=target_date,
-        version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
-    ).order_by("-effective_date", "-pk").first()
-    if operation is None:
-        return DayDecision(False, None, None, None, False, "施設営業設定の適用開始日前")
-    weekday = WEEKDAY_INDEX[target_date.weekday()]
-    calendar = FacilityCalendar.objects.filter(target_date=target_date).first()
-    if calendar:
-        operating = calendar.day_type == FacilityCalendar.DayType.EXTRA_OPEN
-        reason = "施設カレンダー例外"
-    elif holiday_data_confirmed and target_date in confirmed_holidays:
-        operating = (
-            operation.holiday_policy == FacilityOperationVersion.HolidayPolicy.GENERALLY_OPEN
-            and getattr(operation, weekday) == FacilityOperationVersion.DayValue.OPEN
-        )
-        reason = "祝日営業区分と基本曜日"
-    else:
-        operating = getattr(operation, weekday) == FacilityOperationVersion.DayValue.OPEN
-        reason = "基本営業曜日による暫定判定"
+    opening = evaluate_facility_opening(
+        target_date, confirmed_holidays=confirmed_holidays,
+        holiday_data_confirmed=holiday_data_confirmed,
+    )
+    if not opening.in_scope:
+        return DayDecision(False, None, None, None, False, opening.reason)
     short_day = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[target_date.weekday()]
     attendance = getattr(weekly, f"attendance_{short_day}") == WeeklyPlanVersion.DayValue.YES
     bathing = getattr(weekly, f"bathing_{short_day}") == WeeklyPlanVersion.DayValue.YES
-    return DayDecision(True, operating, attendance, bathing, not holiday_data_confirmed, reason)
+    return DayDecision(True, opening.operating, attendance, bathing,
+                       opening.holiday_unconfirmed, opening.reason, opening.holiday_name)

@@ -76,9 +76,10 @@ from core.forms import (
     BathRecordPublishForm,
     WeeklyPlanInitialForm,
     WeeklyPlanReviewForm,
+    FacilityOperationChangeForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, HolidayYear, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealMenuSource, MealRecord, OtherRecord
 from core.models import Photo
 from core.services.login_attempts import LoginResult, login_staff
@@ -130,6 +131,10 @@ from core.services.photos import (
 from core.services.facility_operations import (
     FacilityOperationError,
     WATER_CUP_ML_CODE,
+    evaluate_facility_opening,
+    confirm_operation_change,
+    import_initial_holidays_after_operation_registration,
+    preview_operation_change,
     register_initial_operation_version,
     register_weekly_plan,
     save_water_cup_ml,
@@ -411,14 +416,16 @@ def facility_calendar_exceptions(request):
     weekdays = ("月", "火", "水", "木", "金", "土", "日")
     display_rows = [{"row": row, "weekday": weekdays[row.target_date.weekday()],
                     "expected": json.dumps({"target_date": row.target_date.isoformat(), "day_type": row.day_type,
-                                            "name_reason": row.name_reason, "remarks": row.remarks}, ensure_ascii=False)}
+                                            "name_reason": row.name_reason, "remarks": row.remarks}, ensure_ascii=False),
+                    "opening": evaluate_facility_opening(row.target_date)}
                     for row in rows]
+    today_opening = evaluate_facility_opening(today)
     return render(request, "core/facility_calendar_exceptions.html", {
         "form": form, "rows": display_rows, "today": today, "message": message,
         "tomorrow": today + timedelta(days=1),
         "row_nonce": uuid.uuid4().hex,
         "period_from": period_from, "period_to": period_to, "day_type_filter": day_type_filter,
-        "operation": operation, "holiday_unconfirmed": True,
+        "operation": operation, "today_opening": today_opening,
         "can_create": _can(request, "CALENDAR_EXCEPTION", "create"),
         "can_edit": _can(request, "CALENDAR_EXCEPTION", "edit"),
         "can_delete": _can(request, "CALENDAR_EXCEPTION", "delete"),
@@ -483,10 +490,126 @@ def facility_operation_settings(request):
         current = FacilityOperationVersion.objects.filter(
             version_status=FacilityOperationVersion.VersionStatus.REGISTERED
         ).order_by("-effective_date", "-pk").first()
-        return render(request, "core/facility_operation_settings.html", {
-            "current": current,
-            "form": FacilityOperationInitialForm() if current is None else None,
-        })
+        return _render_facility_operation_settings(request, current)
+
+    current = FacilityOperationVersion.objects.filter(
+        version_status=FacilityOperationVersion.VersionStatus.REGISTERED
+    ).order_by("-effective_date", "-pk").first()
+    action = request.POST.get("operation_action")
+    if action in {"preview", "confirm"}:
+        if not _can(request, "FACILITY_OPERATION_SETTING", "manage"):
+            raise PermissionDenied("施設営業設定を変更する権限がありません。")
+        from core.services.facility_operations import FacilityOperationError
+        if action == "preview":
+            operation_form = FacilityOperationChangeForm(request.POST)
+            if operation_form.is_valid():
+                try:
+                    cleaned = dict(operation_form.cleaned_data)
+                    plan, token = preview_operation_change(request, cleaned["action"], cleaned)
+                    session_values = {key: value.isoformat() if isinstance(value, date) else value
+                                      for key, value in cleaned.items()}
+                    request.session["operation_change_values"] = session_values
+                    request.session["operation_change_token"] = token
+                    return _render_facility_operation_settings(
+                        request, current, operation_form=operation_form,
+                        operation_preview=plan, operation_preview_token=token,
+                    )
+                except FacilityOperationError as exc:
+                    operation_form.add_error(None, str(exc))
+            return _render_facility_operation_settings(request, current, operation_form=operation_form)
+
+        submitted_token = request.POST.get("operation_preview_token", "")
+        stored_token = request.session.get("operation_change_token", "")
+        values = request.session.get("operation_change_values", {})
+        if not submitted_token or submitted_token != stored_token:
+            message = "設定変更プレビューの期限が切れたか、確認情報が一致しません。再確認してください。"
+            operation_form = FacilityOperationChangeForm(initial=values) if values else None
+            if values:
+                try:
+                    plan, fresh_token = preview_operation_change(request, values.get("action", ""), values)
+                    request.session["operation_change_token"] = fresh_token
+                    return _render_facility_operation_settings(
+                        request, current, holiday_error=message, operation_form=operation_form,
+                        operation_preview=plan, operation_preview_token=fresh_token,
+                    )
+                except FacilityOperationError:
+                    pass
+            return _render_facility_operation_settings(request, current, holiday_error=message, operation_form=operation_form)
+        if request.POST.get("confirm_operation") != "yes":
+            operation_form = FacilityOperationChangeForm(initial=values)
+            try:
+                plan, fresh_token = preview_operation_change(request, values.get("action", ""), values)
+                request.session["operation_change_token"] = fresh_token
+                return _render_facility_operation_settings(
+                    request, current, holiday_error="変更内容を確認し、確定に同意してください。",
+                    operation_form=operation_form, operation_preview=plan,
+                    operation_preview_token=fresh_token,
+                )
+            except FacilityOperationError as exc:
+                operation_form.add_error(None, str(exc))
+                return _render_facility_operation_settings(request, current, operation_form=operation_form)
+        request.session.pop("operation_change_token", None)
+        try:
+            result = confirm_operation_change(request, submitted_token)
+            request.session.pop("operation_change_values", None)
+            request.session["operation_change_notice"] = f"No.38設定版の操作を確定しました（版ID {result['version_id']}）。"
+            return redirect("facility-operation-settings")
+        except FacilityOperationError as exc:
+            operation_form = FacilityOperationChangeForm(initial=values)
+            operation_form.add_error(None, str(exc))
+            try:
+                plan, fresh_token = preview_operation_change(request, values.get("action", ""), values)
+                request.session["operation_change_token"] = fresh_token
+                return _render_facility_operation_settings(
+                    request, current, operation_form=operation_form,
+                    operation_preview=plan, operation_preview_token=fresh_token,
+                )
+            except FacilityOperationError:
+                return _render_facility_operation_settings(request, current, operation_form=operation_form)
+
+    action = request.POST.get("holiday_action")
+    if action:
+        if not _can(request, "FACILITY_OPERATION_SETTING", "manage"):
+            raise PermissionDenied("この操作を実行する権限がありません。")
+        if current is None:
+            return _render_facility_operation_settings(
+                request, current, holiday_error="No.38初回登録後に祝日CSVを操作してください。"
+            )
+        from core.services.holiday_import import (
+            HolidayImportError,
+            confirm_reimport,
+            prepare_reimport_preview,
+        )
+        if action == "preview":
+            try:
+                plan, token = prepare_reimport_preview(request)
+                request.session["holiday_import_preview_token"] = token
+                return _render_facility_operation_settings(request, current, holiday_preview=plan, preview_token=token)
+            except HolidayImportError as exc:
+                return _render_facility_operation_settings(request, current, holiday_error=str(exc))
+        if action == "confirm":
+            submitted_token = request.POST.get("preview_token", "")
+            stored_token = request.session.get("holiday_import_preview_token", "")
+            if not submitted_token or not stored_token or submitted_token != stored_token:
+                return _render_facility_operation_settings(
+                    request, current, holiday_error="差分確認の有効期限が切れたか、確認情報が一致しません。CSVを再取得してください。"
+                )
+            if request.POST.get("confirm_import") != "yes":
+                return _render_facility_operation_settings(
+                    request, current, holiday_error="差分内容を確認し、確定に同意してください。"
+                )
+            request.session.pop("holiday_import_preview_token", None)
+            try:
+                result = confirm_reimport(request, submitted_token)
+                counts = result["changes"]
+                request.session["holiday_import_notice"] = (
+                    f"祝日CSVの再取込を確定しました。追加{counts['追加']}件、変更{counts['変更']}件、削除{counts['削除']}件。"
+                )
+                return redirect("facility-operation-settings")
+            except HolidayImportError as exc:
+                return _render_facility_operation_settings(request, current, holiday_error=str(exc))
+        return _render_facility_operation_settings(request, current, holiday_error="祝日CSVの操作を確認してください。")
+
     form = FacilityOperationInitialForm(request.POST)
     if form.is_valid():
         try:
@@ -494,6 +617,16 @@ def facility_operation_settings(request):
                 key: form.cleaned_data[key]
                 for key in ("effective_date", "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "holiday_policy")
             })
+            from core.services.holiday_import import HolidayImportError
+            try:
+                result = import_initial_holidays_after_operation_registration(request)
+                request.session["holiday_import_notice"] = (
+                    f"施設営業設定を登録し、公開済み年の祝日CSVを確認しました（対象年{result['years']}年）。"
+                    if result["years"] else
+                    "施設営業設定を登録しました。公式CSVに当日以降の公開対象年がなく、祝日年は未確認のままです。"
+                )
+            except HolidayImportError as exc:
+                request.session["holiday_import_notice"] = f"{exc} No.38登録は維持されています。"
             return redirect("facility-operation-settings")
         except FacilityOperationError as exc:
             form.add_error(None, str(exc))
@@ -504,9 +637,42 @@ def facility_operation_settings(request):
     current = FacilityOperationVersion.objects.filter(
         version_status=FacilityOperationVersion.VersionStatus.REGISTERED
     ).order_by("-effective_date", "-pk").first()
+    return _render_facility_operation_settings(request, current, form=form if current is None else None)
+
+
+def _render_facility_operation_settings(request, current, *, form=None, holiday_preview=None,
+                                        preview_token="", holiday_error="", operation_form=None,
+                                        operation_preview=None, operation_preview_token=""):
+    years = HolidayYear.objects.order_by("target_year")
+    if operation_form is None:
+        effective_today = timezone.localdate()
+        applicable = FacilityOperationVersion.objects.filter(
+            version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
+            effective_date__lte=effective_today,
+        ).order_by("-effective_date", "-pk").first()
+        initial_operation = {"action": "create", "effective_date": effective_today + timedelta(days=1)}
+        if applicable:
+            initial_operation.update({
+                field: getattr(applicable, field)
+                for field in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "holiday_policy")
+            })
+        operation_form = FacilityOperationChangeForm(initial=initial_operation)
     return render(request, "core/facility_operation_settings.html", {
         "current": current,
-        "form": form if current is None else None,
+        "operation_versions": FacilityOperationVersion.objects.order_by("effective_date", "pk"),
+        "can_manage_operation_settings": _can(request, "FACILITY_OPERATION_SETTING", "manage"),
+        "can_view_holidays": _can(request, "FACILITY_OPERATION_SETTING", "view"),
+        "operation_form": operation_form,
+        "operation_preview": operation_preview,
+        "operation_preview_token": operation_preview_token,
+        "operation_notice": request.session.pop("operation_change_notice", ""),
+        "form": form if form is not None else (FacilityOperationInitialForm() if current is None else None),
+        "holiday_years": [(year, year.details.count()) for year in years],
+        "can_manage_holidays": _can(request, "FACILITY_OPERATION_SETTING", "manage"),
+        "holiday_notice": request.session.pop("holiday_import_notice", ""),
+        "holiday_error": holiday_error,
+        "holiday_preview": holiday_preview,
+        "preview_token": preview_token,
     })
 
 
@@ -3202,8 +3368,17 @@ def photo_image(request, photo_id):
 @require_http_methods(["GET"])
 def bath_plan_calendar(request):
     _require_screen_permission(request, "BATH_PLAN", "view")
-    form = BathPlanDateForm(initial={"target_date": timezone.localdate()})
-    return render(request, "core/bath_plan_calendar.html", {"form": form})
+    today = timezone.localdate()
+    raw_date = request.GET.get("date")
+    try:
+        target_date = date.fromisoformat(raw_date) if raw_date else today
+    except (TypeError, ValueError):
+        target_date = today
+    opening = evaluate_facility_opening(target_date)
+    form = BathPlanDateForm(initial={"target_date": target_date})
+    return render(request, "core/bath_plan_calendar.html", {
+        "form": form, "target_date": target_date, "opening": opening,
+    })
 
 
 @require_http_methods(["GET", "POST"])
@@ -3276,13 +3451,15 @@ def bath_plan_day(request):
         staff.display_name = f"{staff.full_name}（無効・既存割当）"
     staff_options = active_staff + retired_staff
     state_token = issue_bath_plan_token(request, target_date, version_id, list(by_slot.values())) if mode == "today" and version_id else ""
+    opening = evaluate_facility_opening(target_date)
     return render(request, "core/bath_plan_day.html", {
         "target_date": target_date, "today": today, "mode": mode, "rows": rows,
         "candidates": candidates, "staff_options": staff_options,
         "active_staff_options": active_staff,
         "basic_count": sum(item["kind"] == "基本利用" for item in candidates),
         "additional_count": sum(item["kind"] == "追加利用" for item in candidates),
-        "holiday_unconfirmed": any(item["holiday_unconfirmed"] for item in candidates),
+        "holiday_unconfirmed": opening.holiday_unconfirmed,
+        "opening": opening,
         "state_token": state_token, "message": message, "version_id": version_id,
         "permissions": permissions, "save_form": save_form,
         "can_edit_today": mode == "today" and any(permissions[op] for op in ("create", "edit", "delete")),
@@ -3487,16 +3664,12 @@ def visit_schedule(request):
     visits = [visit for visit in visits if visit.status != "対象外" or visit.review_required]
     attendance_visits = [visit for visit in visits if visit.status in {"基本利用", "追加利用"}]
     absence_visits = [visit for visit in visits if visit.status in {"予定欠席", "当日欠席"}]
-    calendar_exception = FacilityCalendar.objects.filter(target_date=target_date).first()
-    operation_version = FacilityOperationVersion.objects.filter(
-        version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
-        effective_date__lte=target_date,
-    ).order_by("-effective_date", "-pk").first()
-    weekday_field = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[target_date.weekday()]
-    if calendar_exception:
-        operating_label = "営業" if calendar_exception.day_type == FacilityCalendar.DayType.EXTRA_OPEN else "休業"
-    else:
-        operating_label = getattr(operation_version, weekday_field, "基本営業設定未登録")
+    opening = evaluate_facility_opening(target_date)
+    calendar_exception = opening.calendar_exception
+    operating_label = (
+        "営業" if opening.operating is True else "休業" if opening.operating is False
+        else "基本営業設定未登録／適用開始日前"
+    )
     return render(request, "core/visit_schedule.html", {
         "target_date": target_date,
         "today": today,
@@ -3515,5 +3688,7 @@ def visit_schedule(request):
         "is_past": target_date < today,
         "operating_label": operating_label,
         "calendar_exception": calendar_exception,
-        "holiday_unconfirmed": True,
+        "operating_reason": opening.reason,
+        "holiday_unconfirmed": opening.holiday_unconfirmed,
+        "holiday_name": opening.holiday_name,
     })
