@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ source.document_name }} | Project A</title>
+</head>
+<body>
+  <main>
+    <p><a href="{% url 'meal-menu-source-list' %}?month={{ source.target_month }}">原本一覧へ戻る</a></p>
+    <h1>{{ source.document_name }}</h1>
+    {% if message %}<p role="status">{{ message }}</p>{% endif %}
+    <dl>
+      <dt>対象年月</dt><dd>{{ source.target_month }}</dd>
+      <dt>提供元名称</dt><dd>{{ source.provider_name|default:"－" }}</dd>
+      <dt>原本登録方法</dt><dd>{{ source.get_registration_method_display }}</dd>
+      <dt>備考</dt><dd>{{ source.notes|default:"－" }}</dd>
+      <dt>登録日時</dt><dd>{{ source.created_at }}</dd>
+      <dt>更新日時</dt><dd>{{ source.updated_at }}</dd>
+    </dl>
+    <p><a href="{% url 'meal-menu-source-file' source.pk %}" target="_blank" rel="noopener">原本をアプリ内で閲覧</a></p>
+  </main>
+</body>
+</html>

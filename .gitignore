@@ -3,6 +3,8 @@ node_modules/
 
 # Local / temporary work area
 .artifact-work/
+05_app/backend/private_photos/
+05_app/backend/private_meal_menu_sources/
 
 # Generated preview images
 *_preview.png
@@ -21,3 +23,9 @@ Desktop.ini
 *.temp
 *.bak
 *.log
+
+# Local OpenAI meal-menu evaluation secrets and generated run results
+05_app/backend/evaluations/meal_menu_ai/.env
+05_app/backend/evaluations/meal_menu_ai/.env.*
+!05_app/backend/evaluations/meal_menu_ai/.env.example
+05_app/backend/evaluations/meal_menu_ai/.results/

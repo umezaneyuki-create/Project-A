@@ -39,6 +39,8 @@ from core.forms import (
     MealMenuCreateForm,
     MealMenuDeleteForm,
     MealMenuEditForm,
+    MealMenuSourceCreateForm,
+    MealMenuCSVImportForm,
     MealRecordInputForm,
     MealRecordEditForm,
     MealRecordConfirmForm,
@@ -77,7 +79,7 @@ from core.forms import (
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
 from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
-from core.models import MealMenu, MealRecord, OtherRecord
+from core.models import MealMenu, MealMenuSource, MealRecord, OtherRecord
 from core.models import Photo
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
@@ -198,6 +200,29 @@ from core.services.meal_menus import (
     issue_meal_menu_create_token,
     issue_meal_menu_record_token,
     list_meal_menus,
+)
+from core.services.meal_menu_sources import (
+    MealMenuSourceError,
+    create_meal_menu_source,
+    get_meal_menu_source,
+    issue_source_create_token,
+    list_meal_menu_sources,
+    open_meal_menu_source,
+)
+from core.services.meal_menu_csv_import import (
+    CSVEncodingAmbiguous,
+    MealMenuCSVImportError,
+    IMPORT_SESSION_KEY as MEAL_MENU_CSV_SESSION_KEY,
+    commit_import as commit_meal_menu_csv_import,
+    final_counts as meal_menu_csv_final_counts,
+    get_import_state as get_meal_menu_csv_state,
+    issue_commit_token as issue_meal_menu_csv_commit_token,
+    issue_import_token as issue_meal_menu_csv_import_token,
+    issue_review_token as issue_meal_menu_csv_review_token,
+    start_import as start_meal_menu_csv_import,
+    update_review as update_meal_menu_csv_review,
+    _classify_rows as classify_meal_menu_csv_rows,
+    _state_errors as meal_menu_csv_state_errors,
 )
 from core.services.meal_records import (
     MealRecordOperationError,
@@ -1595,7 +1620,17 @@ def staff_role_detail(request, role_id):
 
 def _meal_menu_page_context(request, *, target_date, can_view, can_create, can_edit, can_delete,
                             form=None, message=None, existing_menu_id=None):
+    raw_month = request.GET.get("month") or target_date.strftime("%Y-%m")
+    try:
+        if len(raw_month) != 7 or raw_month[4] != "-":
+            raise ValueError
+        month_start = date.fromisoformat(raw_month + "-01")
+        target_month = month_start.strftime("%Y-%m")
+    except (TypeError, ValueError):
+        target_month = target_date.strftime("%Y-%m")
+        month_start = target_date.replace(day=1)
     rows = []
+    month_days = []
     if can_view:
         type_order = {value: index for index, (value, _label) in enumerate(MealMenu.MealType.choices)}
         menus = sorted(list(list_meal_menus(target_date)), key=lambda item: (type_order[item.meal_type], item.pk))
@@ -1606,10 +1641,28 @@ def _meal_menu_page_context(request, *, target_date, can_view, can_create, can_e
             "delete_token": issue_meal_menu_record_token(actor_id=request.user.pk, meal_menu=item, operation="delete")
                 if can_delete else None,
         } for item in menus]
+        last_day = calendar.monthrange(month_start.year, month_start.month)[1]
+        start_date = month_start
+        end_date = month_start.replace(day=last_day)
+        month_menus = MealMenu.objects.filter(target_date__gte=start_date, target_date__lte=end_date).order_by("target_date", "meal_type")
+        per_day = {}
+        for item in month_menus:
+            per_day.setdefault(item.target_date, []).append(item)
+        for week in calendar.Calendar(firstweekday=6).monthdatescalendar(month_start.year, month_start.month):
+            month_days.append([{
+                "date": day,
+                "in_month": day.month == month_start.month,
+                "items": per_day.get(day, []),
+                "selected": day == target_date,
+            } for day in week])
     if form is None and can_create:
         form = MealMenuCreateForm()
     return {
         "target_date": target_date,
+        "target_month": target_month,
+        "month_days": month_days,
+        "can_view_sources": can_view,
+        "can_create_sources": can_create,
         "can_view_meal_menus": can_view,
         "can_create_meal_menus": can_create,
         "can_edit_meal_menus": can_edit,
@@ -1644,6 +1697,9 @@ def meal_menu_list(request):
         "updated": "食事メニューを変更しました。",
         "deleted": "食事メニューを削除しました。",
         "delete_error": "削除できませんでした。権限・参照状態・最新状態を確認してください。",
+        "csv_created": "CSV内容を献立表原本として保存し、対象メニューへ反映しました。",
+        "csv_no_change": "反映対象なしのため、献立表原本・食事メニューは登録していません。",
+        "csv_replayed": "このCSV確定操作は処理済みです。重複登録・上書きはしていません。",
     }.get(request.GET.get("result"))
     existing_menu_id = None
 
@@ -1682,6 +1738,240 @@ def meal_menu_list(request):
         can_edit=can_edit, can_delete=can_delete, message=message,
     )
     return render(request, "core/meal_menu_list.html", context)
+
+
+@require_http_methods(["GET", "POST"])
+def meal_menu_source_list(request):
+    can_view = _can(request, "MEAL_MENU", "view")
+    can_create = _can(request, "MEAL_MENU", "create")
+    if not (can_view or can_create):
+        raise PermissionDenied("献立表資料を参照・登録する権限がありません。")
+    raw_month = request.GET.get("month", "")
+    if raw_month:
+        try:
+            date.fromisoformat(raw_month + "-01")
+        except ValueError as exc:
+            raise PermissionDenied("対象年月を確認できません。") from exc
+    form = MealMenuSourceCreateForm(include_provider_candidates=can_view)
+    message = {
+        "created": "献立表原本を登録しました。",
+        "replayed": "この登録操作はすでに処理されています。重複登録はしていません。",
+    }.get(request.GET.get("result"))
+    if request.method == "POST":
+        if not can_create:
+            raise PermissionDenied("献立表原本を登録する権限がありません。")
+        form = MealMenuSourceCreateForm(request.POST, request.FILES, include_provider_candidates=can_view)
+        if form.is_valid():
+            try:
+                result = create_meal_menu_source(
+                    request, token=request.POST.get("source_token", ""),
+                    target_month=form.cleaned_data["target_month"],
+                    document_name=form.cleaned_data["document_name"],
+                    provider_name=form.cleaned_data["resolved_provider_name"],
+                    uploaded=form.cleaned_data["original_file"],
+                    registration_method=form.cleaned_data["registration_method"],
+                    notes=form.cleaned_data["notes"],
+                )
+                result_code = "replayed" if result.replay else "created"
+                if can_view:
+                    return redirect(f"/staff/meal-menu-sources/{result.source.pk}/?result={result_code}")
+                return redirect(f"/staff/meal-menu-sources/?result={result_code}")
+            except MealMenuSourceError as exc:
+                form.add_error(None, str(exc))
+    sources = list_meal_menu_sources(target_month=raw_month or None) if can_view else []
+    return render(request, "core/meal_menu_source_list.html", {
+        "form": form if can_create else None,
+        "sources": sources,
+        "can_view": can_view,
+        "can_create": can_create,
+        "source_token": issue_source_create_token(actor_id=request.user.pk) if can_create else None,
+        "target_month": raw_month,
+        "message": message,
+    })
+
+
+@require_http_methods(["GET"])
+def meal_menu_source_detail(request, source_id):
+    if not _can(request, "MEAL_MENU", "view"):
+        raise PermissionDenied("献立表資料を参照する権限がありません。")
+    try:
+        source = get_meal_menu_source(request, source_id=source_id)
+    except MealMenuSourceError as exc:
+        raise Http404("献立表資料がありません。") from exc
+    return render(request, "core/meal_menu_source_detail.html", {
+        "source": source,
+        "message": {
+            "created": "献立表原本を登録しました。",
+            "replayed": "この登録操作はすでに処理されています。重複登録はしていません。",
+        }.get(request.GET.get("result")),
+    })
+
+
+@require_http_methods(["GET"])
+def meal_menu_source_file(request, source_id):
+    if not _can(request, "MEAL_MENU", "view"):
+        raise PermissionDenied("献立表原本を参照する権限がありません。")
+    try:
+        source, file_handle = open_meal_menu_source(request, source_id=source_id)
+    except MealMenuSourceError as exc:
+        if not MealMenuSource.objects.filter(pk=source_id).exists():
+            raise Http404("献立表原本がありません。") from exc
+        raise Http404("献立表原本を開けません。") from exc
+    extension = source.original_file_reference.rsplit(".", 1)[-1].lower()
+    content_type = {
+        "pdf": "application/pdf", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+        "png": "image/png", "csv": "text/csv",
+    }.get(extension)
+    if not content_type:
+        file_handle.close()
+        raise Http404("献立表原本を開けません。")
+    response = FileResponse(file_handle, content_type=content_type)
+    response["Cache-Control"] = "private, no-store, max-age=0"
+    response["Pragma"] = "no-cache"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Cross-Origin-Resource-Policy"] = "same-origin"
+    response["Content-Security-Policy"] = "sandbox"
+    response["Content-Disposition"] = content_disposition_header(
+        extension == "csv", f"meal-menu-source-{source.pk}.{extension}"
+    )
+    return response
+
+
+@require_http_methods(["GET", "POST"])
+def meal_menu_csv_start(request):
+    if not _can(request, "MEAL_MENU", "create"):
+        raise PermissionDenied("CSV取込を開始する権限がありません。")
+    can_view = _can(request, "MEAL_MENU", "view")
+    can_edit = _can(request, "MEAL_MENU", "edit")
+    form_ready_key = "meal_menu_csv_form_ready"
+    raw_month = request.GET.get("month") or timezone.localdate().strftime("%Y-%m")
+    try:
+        date.fromisoformat(raw_month + "-01")
+    except (TypeError, ValueError) as exc:
+        raise PermissionDenied("対象年月を確認できません。") from exc
+    form = MealMenuCSVImportForm(
+        include_provider_candidates=can_view,
+        initial={"target_month": raw_month, "encoding": "auto"},
+    )
+    error_message = None
+    if request.method == "POST" and request.POST.get("action") == "begin":
+        request.session[form_ready_key] = True
+        request.session.modified = True
+        return redirect(f"/staff/meal-menu-csv/?month={raw_month}")
+    form_ready = bool(request.session.get(form_ready_key))
+    if not form_ready:
+        return render(request, "core/meal_menu_csv_import.html", {
+            "form": None,
+            "import_token": None,
+            "target_month": raw_month,
+            "form_ready": False,
+        })
+    if request.method == "POST":
+        form = MealMenuCSVImportForm(
+            request.POST, request.FILES, include_provider_candidates=can_view,
+        )
+        if form.is_valid():
+            try:
+                state = start_meal_menu_csv_import(
+                    request, token=request.POST.get("import_token", ""),
+                    uploaded=form.cleaned_data["csv_file"],
+                    target_month=form.cleaned_data["target_month"],
+                    meal_type=form.cleaned_data["meal_type"],
+                    provider_name=form.cleaned_data["resolved_provider_name"],
+                    document_name=form.cleaned_data["document_name"],
+                    notes=form.cleaned_data["notes"], encoding=form.cleaned_data["encoding"],
+                    can_view=can_view, can_edit=can_edit,
+                )
+                return redirect("meal-menu-csv-review")
+            except CSVEncodingAmbiguous as exc:
+                form.add_error("encoding", str(exc))
+            except MealMenuCSVImportError as exc:
+                error_message = str(exc)
+    return render(request, "core/meal_menu_csv_import.html", {
+        "form": form,
+        "import_token": issue_meal_menu_csv_import_token(actor_id=request.user.pk),
+        "target_month": raw_month,
+        "error_message": error_message,
+        "form_ready": True,
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def meal_menu_csv_review(request):
+    can_view = _can(request, "MEAL_MENU", "view")
+    can_edit = _can(request, "MEAL_MENU", "edit")
+    if not (_can(request, "MEAL_MENU", "create") or can_view):
+        raise PermissionDenied("CSV取込内容を確認する権限がありません。")
+    try:
+        state = get_meal_menu_csv_state(request)
+    except MealMenuCSVImportError as exc:
+        raise Http404("CSV取込状態がありません。ファイルを再読み込みしてください。") from exc
+    error_message = None
+    if request.method == "POST":
+        action = request.POST.get("action", "review")
+        try:
+            state = update_meal_menu_csv_review(
+                request, action=action,
+                token=request.POST.get("confirm_token", "") if action == "confirm" else request.POST.get("review_token", ""),
+                can_view=can_view, can_edit=can_edit,
+            )
+        except MealMenuCSVImportError as exc:
+            error_message = str(exc)
+            state = request.session.get(MEAL_MENU_CSV_SESSION_KEY, state)
+    elif not state.get("confirmed"):
+        classify_meal_menu_csv_rows(request, state, can_view=can_view, can_edit=can_edit)
+        state["revision"] += 1
+        request.session[MEAL_MENU_CSV_SESSION_KEY] = state
+        request.session.modified = True
+    mode = "confirm" if state.get("confirmed") else "review"
+    return render(request, "core/meal_menu_csv_review.html", {
+        "state": state,
+        "rows": state["rows"],
+        "mode": mode,
+        "error_message": error_message,
+        "errors": meal_menu_csv_state_errors(state),
+        "counts": meal_menu_csv_final_counts(state),
+        "can_view": can_view,
+        "can_edit": can_edit,
+        "review_token": issue_meal_menu_csv_review_token(actor_id=request.user.pk, state=state, action="review"),
+        "confirm_token": issue_meal_menu_csv_review_token(actor_id=request.user.pk, state=state, action="confirm"),
+        "back_token": issue_meal_menu_csv_review_token(actor_id=request.user.pk, state=state, action="back"),
+        "commit_token": issue_meal_menu_csv_commit_token(actor_id=request.user.pk, state=state) if state.get("confirmed") else None,
+    })
+
+
+@require_POST
+def meal_menu_csv_commit(request):
+    if not _can(request, "MEAL_MENU", "create"):
+        raise PermissionDenied("CSV取込を確定する権限がありません。")
+    try:
+        state = get_meal_menu_csv_state(request)
+        result = commit_meal_menu_csv_import(
+            request, token=request.POST.get("commit_token", ""), can_edit=_can(request, "MEAL_MENU", "edit"),
+        )
+        result_code = "csv_replayed" if result.get("replay") else "csv_no_change" if result.get("no_change") else "csv_created"
+        return redirect(f"/staff/meal-menus/?date={state['target_month']}-01&month={state['target_month']}&result={result_code}")
+    except MealMenuCSVImportError as exc:
+        state = request.session.get(MEAL_MENU_CSV_SESSION_KEY)
+        if isinstance(state, dict) and state.get("actor_id") == request.user.pk:
+            state["confirmed"] = False
+            state["revision"] += 1
+            request.session[MEAL_MENU_CSV_SESSION_KEY] = state
+            request.session.modified = True
+            classify_meal_menu_csv_rows(request, state, can_view=_can(request, "MEAL_MENU", "view"),
+                                        can_edit=_can(request, "MEAL_MENU", "edit"))
+            state["revision"] += 1
+            request.session.modified = True
+            return render(request, "core/meal_menu_csv_review.html", {
+                "state": state, "rows": state["rows"], "mode": "review", "error_message": str(exc),
+                "errors": meal_menu_csv_state_errors(state), "counts": meal_menu_csv_final_counts(state),
+                "can_view": _can(request, "MEAL_MENU", "view"), "can_edit": _can(request, "MEAL_MENU", "edit"),
+                "review_token": issue_meal_menu_csv_review_token(actor_id=request.user.pk, state=state, action="review"),
+                "confirm_token": issue_meal_menu_csv_review_token(actor_id=request.user.pk, state=state, action="confirm"),
+                "back_token": issue_meal_menu_csv_review_token(actor_id=request.user.pk, state=state, action="back"),
+                "commit_token": None,
+            })
+        raise Http404("CSV取込状態がありません。ファイルを再読み込みしてください。") from exc
 
 
 @require_http_methods(["GET", "POST"])

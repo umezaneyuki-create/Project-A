@@ -7,7 +7,7 @@ from django.core.validators import FileExtensionValidator
 from django.core.validators import RegexValidator
 from django.utils import timezone
 
-from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealRecord, OtherRecord, PermissionRole, Photo, SystemUser, VisitPlanChange, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealMenuSource, MealRecord, OtherRecord, PermissionRole, Photo, SystemUser, VisitPlanChange, WeeklyPlanVersion
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
 
 
@@ -555,6 +555,92 @@ class MealMenuEditForm(forms.Form):
 
 class MealMenuDeleteForm(forms.Form):
     confirm_delete = forms.BooleanField(label="対象の食事メニューを削除することを確認しました", required=True)
+
+
+class MealMenuSourceCreateForm(forms.Form):
+    target_month = forms.RegexField(
+        regex=r"^\d{4}-(0[1-9]|1[0-2])$", label="対象年月",
+        error_messages={"invalid": "対象年月はYYYY-MM形式で入力してください。"},
+    )
+    document_name = forms.CharField(label="資料名", strip=True, max_length=300)
+    provider_name = forms.ChoiceField(label="提供元名称（候補）", required=False)
+    provider_name_new = forms.CharField(label="提供元名称（新規入力）", required=False, strip=True, max_length=300)
+    original_file = forms.FileField(label="原本ファイル（PDF・JPEG・PNG、20MB以下）")
+    registration_method = forms.ChoiceField(
+        label="原本登録方法",
+        choices=tuple((value, label) for value, label in MealMenuSource.RegistrationMethod.choices
+                      if value != MealMenuSource.RegistrationMethod.CSV),
+    )
+    notes = forms.CharField(label="備考", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+
+    def __init__(self, *args, include_provider_candidates=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        providers = (MealMenuSource.objects.exclude(provider_name="").values_list("provider_name", flat=True)
+                     .distinct().order_by("provider_name") if include_provider_candidates else ())
+        self.fields["provider_name"].choices = (("", "選択してください"), *((name, name) for name in providers))
+
+    def clean_original_file(self):
+        uploaded = self.cleaned_data["original_file"]
+        if uploaded.size <= 0:
+            raise forms.ValidationError("空のファイルは登録できません。")
+        if uploaded.size > 20 * 1024 * 1024:
+            raise forms.ValidationError("原本ファイルは20MB以下にしてください。")
+        return uploaded
+
+    def clean(self):
+        cleaned = super().clean()
+        choice = cleaned.get("provider_name", "")
+        new_name = cleaned.get("provider_name_new", "")
+        if choice and new_name:
+            self.add_error("provider_name_new", "既存候補または新規入力のどちらか一方を指定してください。")
+        cleaned["resolved_provider_name"] = new_name or choice
+        return cleaned
+
+
+class MealMenuCSVImportForm(forms.Form):
+    target_month = forms.RegexField(
+        regex=r"^\d{4}-(0[1-9]|1[0-2])$", label="対象年月",
+        error_messages={"invalid": "対象年月はYYYY-MM形式で入力してください。"},
+    )
+    meal_type = forms.ChoiceField(label="食事区分", choices=MealMenu.MealType.choices)
+    provider_name = forms.ChoiceField(label="提供元名称（候補）", required=False)
+    provider_name_new = forms.CharField(label="提供元名称（新規入力）", required=False, strip=True, max_length=300)
+    csv_file = forms.FileField(label="CSVファイル（UTF-8／BOM付きUTF-8／CP932、5MB以下）")
+    document_name = forms.CharField(label="資料名", required=False, strip=True, max_length=300)
+    notes = forms.CharField(label="備考", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+    encoding = forms.ChoiceField(
+        label="文字コード", required=False,
+        choices=(
+            ("auto", "自動判定（曖昧な場合は選択を求める）"),
+            ("utf-8", "UTF-8"),
+            ("utf-8-sig", "UTF-8 BOM付き"),
+            ("cp932", "CP932"),
+        ),
+        initial="auto",
+    )
+
+    def __init__(self, *args, include_provider_candidates=True, **kwargs):
+        super().__init__(*args, **kwargs)
+        providers = (MealMenuSource.objects.exclude(provider_name="").values_list("provider_name", flat=True)
+                     .distinct().order_by("provider_name") if include_provider_candidates else ())
+        self.fields["provider_name"].choices = (("", "選択してください"), *((name, name) for name in providers))
+
+    def clean_csv_file(self):
+        uploaded = self.cleaned_data["csv_file"]
+        if uploaded.size <= 0:
+            raise forms.ValidationError("空のCSVファイルは読み込めません。")
+        if uploaded.size > 5 * 1024 * 1024:
+            raise forms.ValidationError("CSVファイルは5MB以下にしてください。")
+        return uploaded
+
+    def clean(self):
+        cleaned = super().clean()
+        choice = cleaned.get("provider_name", "")
+        new_name = cleaned.get("provider_name_new", "")
+        if choice and new_name:
+            self.add_error("provider_name_new", "既存候補または新規入力のどちらか一方を指定してください。")
+        cleaned["resolved_provider_name"] = new_name or choice
+        return cleaned
 
 
 class MealRecordInputForm(forms.Form):

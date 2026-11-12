@@ -1,3 +1,67 @@
+## 2026-11-12
+### 第20作業単位20-4・全体のデモ版限定正式完了承認（DEC-147）
+
+- 2026-11-12、ユーザーが20-4の設計レビュー結果を承認し、20-4と第20作業単位全体を就職活動用デモ版の限定スコープとして正式完了承認した。20-1〜20-4の個別正式完了状態を維持する。
+- T01〜T09は全件合格。既存458件と追加統合テスト4件の計462件のPostgreSQL隔離テストが成功（失敗0件、スキップ0件）。
+- AI献立表読取は未実装。OpenAI API実通信・読取処理・精度評価は行っていない。No.7登録済み原本の編集・削除・成立済み原本ファイルの物理削除はデモ版で提供せず、登録失敗時の補償削除は維持する。
+- 第27作業単位でAI読取要件を未実装として照合し、第30作業単位でも未実装事項として明示する。Project A全体は未完了。ロードマップ上の次の検討対象は第21作業単位だが、着手は別途承認待ち。
+
+### 第20作業単位20-3正式完了承認・20-4限定統合検証（DEC-145・DEC-146）
+
+- 20-3は2026-11-12に正式完了承認済み。AI接続口と未実装表示までを完了範囲とし、AI読取・外部API通信・精度評価は未実施のまま維持する。評価用12資料、golden answer、runner、オフラインテスト、手順書を保全。
+- 20-4では既存テストを再利用し、不足分を `05_app/backend/core/test_meal_menu_integration.py` に4件追加。既存458件＋追加4件＝462件のPostgreSQL隔離テストが成功（失敗0件、スキップ0件）。テストDBは終了時に破棄。
+- T01 合格：`MealMenuSourceTests.test_pdf_source_and_audit_save_without_creating_no8_and_private_name_is_random`、`test_multiple_same_month_sources_and_png_jpeg_are_supported`、統合テスト `test_t01_t06_all_source_formats_are_stored_and_view_permission_controls_download`。PDF・JPEG・PNGの原本登録・取得、No.8非自動作成、閲覧権限を確認。
+- T02 合格：`MealMenuCSVImportTests.test_confirm_creates_one_csv_source_menus_and_complete_audit_atomically`、`test_http_review_confirmation_and_commit_use_distinct_signed_tokens`。未確定読込と職員確認後の明示確定、No.7・No.8・No.29の原子的整合を確認。
+- T03 合格：`test_no_edit_permission_keeps_existing_duplicate_and_all_noop_skips_source` と統合テスト `test_t03_abandoning_unconfirmed_csv_creates_no_records_or_original_file`。全件保持・未確定候補から離脱しても正式レコード・原本ファイルが作られないことを確認。
+- T04 合格：`test_duplicate_choices_preserve_or_explicitly_overwrite_existing_menu`、`test_edit_permission_revoked_after_review_blocks_overwrite`。保持／上書きの明示選択と確定時の編集権限再判定を確認。
+- T05 合格：`test_no19_and_no23_references_block_overwrite_and_create_only_hides_details`、`test_no23_reference_also_blocks_overwrite`、既存No.8保護テスト `MealMenuTests.test_no8_edit_and_delete_are_blocked_while_meal_record_references_it`、`test_no19_and_no23_references_both_protect_no8_until_both_are_released`。No.19／No.23参照中の変更・削除・CSV上書き拒否を確認。
+- T06 合格：`MealMenuSourceTests.test_creation_and_view_permissions_are_independent_and_view_checked_on_file_request`、`test_create_only_ui_does_not_list_existing_sources`、統合テスト `test_t01_t06_all_source_formats_are_stored_and_view_permission_controls_download`。作成権限と閲覧権限の分離、原本取得時のサーバー側権限拒否を確認。
+- T07 合格：`MealMenuSourceTests.test_fake_extension_empty_oversize_bad_pdf_and_csv_method_are_rejected`、`test_audit_failure_rolls_back_row_and_compensates_file`、`test_concurrent_submission_of_same_token_creates_one_source_and_one_audit_row`。CSV側の `MealMenuCSVImportTests` 不正入力、保存・監査失敗、競合、同一確定再送テストも実行。
+- T08 合格：統合テスト `test_t08_monthly_daily_views_show_csv_and_manual_menu_with_correct_source_link`。A-3月間・日別表示にCSV取込と手入力を出し、原本リンクをCSV由来レコードだけに表示することを確認。
+- T09 合格：統合テスト `test_t09_ai_reading_is_unavailable_and_has_no_application_route`。A-3の未実装案内、実行URLの不在、未実装インターフェースの明示例外を確認。外部API通信・AI読取・精度評価・疑似結果は行っていない。
+- 追加確認：`manage.py check` 正常、`makemigrations --check --dry-run` 差分なし、`git diff --check` 終了コード0。開発DB・独立デモDBと要件・データモデル・Traceabilityは変更していない。No.7編集・削除・成立済み原本の物理削除を提供せず、登録失敗時の補償削除は維持。
+- 20-4のT01〜T09検証を設計レビューへ提出する。20-4および第20作業単位全体は正式完了扱いとせず、ユーザー承認待ち。Gitのステージング・コミット・プッシュなし。
+
+## 2026-11-12
+### 第20作業単位20-3 方針転換後の限定実装（DEC-144）
+
+- 2026-11-11に承認されたA案「API接続口のみ」に基づき、将来入力・候補・要確認情報の型と明示的な未実装例外を追加。API通信、読取、候補生成、AI精度テストは追加していない。
+- A-3食事メニュー管理に「AI読取：今後対応予定」と操作不能な案内を表示。新規URL、POST、JavaScript通信は追加せず、既存の原本・CSV・手入力導線は変更していない。
+- DEC-143と評価資材12件・正解データ・ランナー等は履歴・保全対象として維持。現在有効な20-3範囲はDEC-144に従う。AI読取要件は未実装状態で残し、20-4の限定統合検証には含めない。
+- 既存458件のPostgreSQL隔離回帰テスト成功。`manage.py check`正常、`makemigrations --check --dry-run`差分なし、`git diff --check`成功。新規AI評価テストは作成・実行していない。開発DB・独立デモDB・モデル・URL・ビュー・No.7／No.8／No.29データ構造に変更なし。
+- 接続口の構文・import確認とURL／ビューからの未接続を静的確認。評価資材12件・golden answer・runner・既存単体テスト・手順書のハッシュを作業前後で照合し維持した。
+- 限定実装を設計レビューへ提出する。20-3・第20作業単位全体の正式完了とは扱わず、ユーザー判定待ちとする。
+
+## 2026-11-11
+### 第20作業単位20-3 AI献立表読取精度評価（隔離準備）
+
+- `05_app/backend/evaluations/meal_menu_ai/`にResponses API評価ランナー、合成資料生成・検証、12件の架空献立表、独立golden answer、APIなしの単体テスト、実行・保護手順を追加。対象資料は承認済み6分類各2件。評価用コードは業務アプリ・DBに接続しない。
+- ランナーは初期状態でオフライン。明示実行1回につき固定資料を1件だけ送る設計で、`store=false`、Files API不使用、HTTPS、タイムアウト、回数・ローカル費用停止、リトライ・自動モデル切替禁止を含む。
+- 作業環境にAPIキー・Project IDがなく、$5ハード上限／`Enforce a hard limit`とモデルアクセスを確認できないため、有料API呼出し・実読取評価は未実施。実精度・処理時間・使用量は未測定、20-3は準備段階とする（DEC-143）。
+
+### 第20作業単位20-2 正式完了承認（DEC-142）
+
+- ユーザーが20-2の正式完了を承認。PostgreSQL隔離テスト458件成功・失敗0件・スキップ0件であることを記録した。20-3・20-4と第20作業単位全体の完了とは区別する。
+
+### 第20作業単位20-2 CSV取込・候補確認・確定登録（実装・隔離検証）
+
+- DEC-141の承認範囲に沿い、A-3のCSV取込開始・候補確認・修正・重複分類・最終確認・確定画面を追加。CSVはUTF-8／BOM付きUTF-8／CP932、CRLF／LF、引用カンマ・改行に対応し、5MB・1,000行上限、標準3列、日付・月・必須項目を検査する。曖昧な文字コードは明示選択へ戻す。
+- 候補状態はセッションに一時保持し、読込だけではNo.7／No.8を作成しない。明示確定時に元CSVバイト列を非公開のNo.7原本として保存し、閲覧権限付きのCSV原本ダウンロード、変更対象No.8とNo.29履歴を一体確定する。既存保持・対象外だけの場合はNo.7／No.8を作成しない。
+- 既存No.8上書きに編集権限を要求し、閲覧権限がない場合に内容を隠す。No.19／No.23参照保護、CSV内重複整理、確定後の競合拒否、並行再送抑止、原本保存途中・DB・監査失敗時のロールバックとファイル補償削除を検証。
+- 追加15件を含む全458件のPostgreSQL隔離テストに成功（失敗0件、スキップ0件）。Djangoシステムチェック正常、`makemigrations --check --dry-run`差分なし、`git diff --check`正常。開発DB・独立デモDBは変更していない。
+- 20-2は2026-11-11正式完了承認済み（DEC-142）。20-3 AI読取実測・20-4統合検証は未完了。No.7原本の訂正・削除条件は未確定のまま維持。
+
+### 第20作業単位20-1 正式完了承認（DEC-140）
+
+- ユーザーが20-1「献立表原本の保存・参照、A-3管理基盤」の正式完了を承認。PostgreSQL隔離テスト443件成功、失敗0件、スキップ0件。
+- 次工程の20-2はCSV取込、20-3はAI／OCR、20-4は統合検証とし、個別の実装・完了扱いを維持する。
+## 2026-11-11
+### 第20作業単位20-1 献立表原本の保存・参照、A-3管理基盤（実装・隔離検証）
+
+- No.7原本のPDF・JPEG・PNG登録、20MB上限、内容検査、UUID名の非公開保存、権限付きインライン閲覧を追加。No.7登録とNo.29履歴はDBトランザクションで確定し、失敗時の原本補償削除、同一トークン再送・並行送信の重複抑止を実装。
+- A-3へ月間献立、日別メニュー、No.7原本一覧・登録・詳細を接続。No.7の保存だけでNo.8を生成しない。原本の編集・削除とCSV／AI処理は含めない。
+- 20-1専用8件と既存回帰435件を含むPostgreSQL隔離テスト443件が成功（失敗0件、スキップ0件）。Djangoシステムチェック正常、`makemigrations --check --dry-run`差分なし、`git diff --check`正常。
+- 開発DB・独立デモDBは変更せず、隔離テストDBのみを使用。20-1は設計レビュー・ユーザー正式完了承認待ち。DEC-139。
 ## 2026-11-11
 ### 第19作業単位19-3 No.18入浴記録・A-1本日の入浴・関連保護（実装・隔離検証）
 

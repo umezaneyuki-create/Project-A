@@ -1,0 +1,221 @@
+{
+  "target_month": "2026-12",
+  "fixtures": {
+    "MM-AI-01": {
+      "records": [
+        {
+          "target_date": "2026-12-01",
+          "meal_type": "朝食",
+          "menu_content": "鮭の塩焼き",
+          "notes": "ご飯・味噌汁",
+          "needs_review": false,
+          "review_reason": ""
+        },
+        {
+          "target_date": "2026-12-01",
+          "meal_type": "昼食",
+          "menu_content": "鶏肉の照り焼き",
+          "notes": "主菜、温かく提供",
+          "needs_review": false,
+          "review_reason": ""
+        },
+        {
+          "target_date": "2026-12-02",
+          "meal_type": "夕食",
+          "menu_content": "豆腐ハンバーグ",
+          "notes": "和風あん",
+          "needs_review": false,
+          "review_reason": ""
+        }
+      ]
+    },
+    "MM-AI-02": {
+      "records": [
+        {
+          "target_date": "2026-12-08",
+          "meal_type": "昼食",
+          "menu_content": "さばの味噌煮",
+          "notes": "骨に注意",
+          "needs_review": false,
+          "review_reason": ""
+        },
+        {
+          "target_date": "2026-12-09",
+          "meal_type": "おやつ",
+          "menu_content": "りんごのコンポート",
+          "notes": "冷やして提供",
+          "needs_review": false,
+          "review_reason": ""
+        }
+      ]
+    },
+    "MM-AI-03": {
+      "records": [
+        {
+          "target_date": "2026-12-03",
+          "meal_type": "朝食",
+          "menu_content": "卵焼き",
+          "notes": "刻みねぎ",
+          "needs_review": false,
+          "review_reason": ""
+        },
+        {
+          "target_date": "2026-12-03",
+          "meal_type": "昼食",
+          "menu_content": "豚肉と白菜の煮物",
+          "notes": "汁気を切る",
+          "needs_review": false,
+          "review_reason": ""
+        }
+      ]
+    },
+    "MM-AI-04": {
+      "records": [
+        {
+          "target_date": "2026-12-07",
+          "meal_type": "夕食",
+          "menu_content": "白身魚の野菜あんかけ",
+          "notes": "骨なし",
+          "needs_review": false,
+          "review_reason": ""
+        },
+        {
+          "target_date": "2026-12-08",
+          "meal_type": "おやつ",
+          "menu_content": "かぼちゃプリン",
+          "notes": "少量ずつ",
+          "needs_review": false,
+          "review_reason": ""
+        }
+      ]
+    },
+    "MM-AI-05": {
+      "records": [
+        {
+          "target_date": "2026-12-04",
+          "meal_type": "昼食",
+          "menu_content": "牛肉とごぼうのしぐれ煮",
+          "notes": "ごぼうは柔らかく煮る",
+          "needs_review": false,
+          "review_reason": ""
+        }
+      ]
+    },
+    "MM-AI-06": {
+      "records": [
+        {
+          "target_date": "2026-12-06",
+          "meal_type": "朝食",
+          "menu_content": "納豆と小松菜のおひたし",
+          "notes": "納豆は別皿",
+          "needs_review": false,
+          "review_reason": ""
+        },
+        {
+          "target_date": "2026-12-09",
+          "meal_type": "昼食",
+          "menu_content": "鶏団子の生姜スープ",
+          "notes": "生姜は控えめ",
+          "needs_review": false,
+          "review_reason": ""
+        }
+      ]
+    },
+    "MM-AI-07": {
+      "records": [
+        {
+          "target_date": "2026-12-10",
+          "meal_type": "昼食",
+          "menu_content": "鶏そぼろ丼",
+          "notes": "昼夕共通：すまし汁",
+          "needs_review": false,
+          "review_reason": ""
+        },
+        {
+          "target_date": "2026-12-10",
+          "meal_type": "夕食",
+          "menu_content": "鮭の西京焼き",
+          "notes": "昼夕共通：すまし汁",
+          "needs_review": false,
+          "review_reason": ""
+        }
+      ]
+    },
+    "MM-AI-08": {
+      "records": [
+        {
+          "target_date": "2026-12-11",
+          "meal_type": "朝食",
+          "menu_content": "かれいの煮付け",
+          "notes": "骨を除く",
+          "needs_review": false,
+          "review_reason": ""
+        },
+        {
+          "target_date": "2026-12-11",
+          "meal_type": "昼食",
+          "menu_content": "根菜の含め煮",
+          "notes": "だしは別添え",
+          "needs_review": false,
+          "review_reason": ""
+        }
+      ]
+    },
+    "MM-AI-09": {
+      "records": [
+        {
+          "target_date": "2026-12-13",
+          "meal_type": "昼食",
+          "menu_content": null,
+          "notes": "",
+          "needs_review": true,
+          "review_reason": "料理名欄が不鮮明"
+        }
+      ]
+    },
+    "MM-AI-10": {
+      "records": [
+        {
+          "target_date": "2026-12-14",
+          "meal_type": "夕食",
+          "menu_content": null,
+          "notes": "",
+          "needs_review": true,
+          "review_reason": "料理名の文字欠損"
+        }
+      ]
+    },
+    "MM-AI-11": {
+      "records": [
+        {
+          "target_date": "2026-11-30",
+          "meal_type": "夕食",
+          "menu_content": "月末の炊き込みご飯",
+          "notes": "対象月外の行",
+          "needs_review": true,
+          "review_reason": "対象年月外"
+        },
+        {
+          "target_date": "2026-12-15",
+          "meal_type": "昼食",
+          "menu_content": "豆腐と野菜の中華煮",
+          "notes": "通常行",
+          "needs_review": false,
+          "review_reason": ""
+        }
+      ]
+    },
+    "MM-AI-12": {
+      "records": [
+        {
+          "target_date": null,
+          "meal_type": "朝食",
+          "menu_content": "里芋の煮物",
+          "notes": "日付欄が欠落",
+          "needs_review": true,
+          "review_reason": "対象日不足"
+        }
+      ]
+    }
+  }
+}

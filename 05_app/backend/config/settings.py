@@ -89,6 +89,9 @@ SESSION_COOKIE_SAMESITE = "Lax"
 PROJECT_A_PRIVATE_PHOTO_ROOT = Path(
     os.environ.get("PROJECT_A_PRIVATE_PHOTO_ROOT", BASE_DIR / "private_photos")
 )
+PROJECT_A_PRIVATE_MEAL_MENU_SOURCE_ROOT = Path(
+    os.environ.get("PROJECT_A_PRIVATE_MEAL_MENU_SOURCE_ROOT", BASE_DIR / "private_meal_menu_sources")
+)
 
 # Credential email settings are intentionally empty until a deployment supplies
 # encrypted SMTP details and facility-specific message content through env vars.

@@ -1,0 +1,136 @@
+{
+  "target_month": "2026-12",
+  "prompt_version": "meal-menu-ai-v1",
+  "schema_version": "meal-menu-ai-output-v1",
+  "fixture_count": 12,
+  "fixtures": [
+    {
+      "id": "MM-AI-01",
+      "filename": "MM-AI-01-text-pdf.pdf",
+      "format": "pdf",
+      "category": "文字入りPDF",
+      "difficulty": "easy",
+      "page_count": 1,
+      "size_bytes": 109280,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-02",
+      "filename": "MM-AI-02-text-pdf.pdf",
+      "format": "pdf",
+      "category": "文字入りPDF",
+      "difficulty": "easy",
+      "page_count": 1,
+      "size_bytes": 93321,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-03",
+      "filename": "MM-AI-03-scan-pdf.pdf",
+      "format": "pdf",
+      "category": "スキャンPDF",
+      "difficulty": "medium",
+      "page_count": 1,
+      "size_bytes": 115576,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-04",
+      "filename": "MM-AI-04-scan-pdf.pdf",
+      "format": "pdf",
+      "category": "スキャンPDF",
+      "difficulty": "medium",
+      "page_count": 1,
+      "size_bytes": 117133,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-05",
+      "filename": "MM-AI-05-photo.jpg",
+      "format": "jpeg",
+      "category": "JPEG／PNG",
+      "difficulty": "medium",
+      "page_count": null,
+      "size_bytes": 104187,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-06",
+      "filename": "MM-AI-06-photo.png",
+      "format": "png",
+      "category": "JPEG／PNG",
+      "difficulty": "medium",
+      "page_count": null,
+      "size_bytes": 75750,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-07",
+      "filename": "MM-AI-07-merged-cells.pdf",
+      "format": "pdf",
+      "category": "複雑な表",
+      "difficulty": "hard",
+      "page_count": 1,
+      "size_bytes": 82783,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-08",
+      "filename": "MM-AI-08-vertical-note.jpg",
+      "format": "jpeg",
+      "category": "複雑な表",
+      "difficulty": "hard",
+      "page_count": null,
+      "size_bytes": 109463,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-09",
+      "filename": "MM-AI-09-unreadable.pdf",
+      "format": "pdf",
+      "category": "不鮮明・読取困難",
+      "difficulty": "very_hard",
+      "page_count": 1,
+      "size_bytes": 39950,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-10",
+      "filename": "MM-AI-10-low-resolution.jpg",
+      "format": "jpeg",
+      "category": "不鮮明・読取困難",
+      "difficulty": "very_hard",
+      "page_count": null,
+      "size_bytes": 49491,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-11",
+      "filename": "MM-AI-11-out-of-month.pdf",
+      "format": "pdf",
+      "category": "例外資料",
+      "difficulty": "hard",
+      "page_count": 1,
+      "size_bytes": 96281,
+      "target_month": "2026-12"
+    },
+    {
+      "id": "MM-AI-12",
+      "filename": "MM-AI-12-missing-date.png",
+      "format": "png",
+      "category": "例外資料",
+      "difficulty": "hard",
+      "page_count": null,
+      "size_bytes": 58396,
+      "target_month": "2026-12"
+    }
+  ],
+  "category_counts": {
+    "文字入りPDF": 2,
+    "スキャンPDF": 2,
+    "JPEG／PNG": 2,
+    "複雑な表": 2,
+    "不鮮明・読取困難": 2,
+    "例外資料": 2
+  }
+}

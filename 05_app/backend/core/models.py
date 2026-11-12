@@ -1068,7 +1068,7 @@ class HealthMeasurementRecord(TimestampedModel):
 
 
 class MealMenuSource(TimestampedModel):
-    """No.7: source document metadata; original-file registration is deferred."""
+    """No.7: source document metadata and private original-file reference."""
 
     class RegistrationMethod(models.TextChoices):
         CSV = "CSVデータ取込", "CSVデータ取込"

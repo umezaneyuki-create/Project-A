@@ -9,8 +9,38 @@
   <main>
     <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
     <h1>食事メニュー管理</h1>
+    <aside aria-labelledby="meal-menu-ai-status" role="note">
+      <h2 id="meal-menu-ai-status">AI読取</h2>
+      <p>今後対応予定です。現在は未実装のため、AI読取は実行できません。</p>
+    </aside>
+    {% if can_view_sources or can_create_sources %}
+      <p><a href="{% url 'meal-menu-source-list' %}">献立表原本一覧・登録</a></p>
+    {% endif %}
+    {% if can_create_sources %}
+      <p><a href="{% url 'meal-menu-csv-start' %}?month={{ target_month }}">CSVデータから食事メニューを作成</a></p>
+    {% endif %}
+    {% if can_view_sources %}
+      <form method="get">
+        <label for="menu-month">対象月</label>
+        <input id="menu-month" type="month" name="month" value="{{ target_month }}" required>
+        <button type="submit">月間献立を見る</button>
+      </form>
+      <table>
+        <caption>{{ target_month }} 月間献立</caption>
+        <thead><tr><th>日</th><th>月</th><th>火</th><th>水</th><th>木</th><th>金</th><th>土</th></tr></thead>
+        <tbody>
+        {% for week in month_days %}<tr>{% for cell in week %}
+          <td{% if not cell.in_month %} aria-disabled="true"{% endif %}{% if cell.selected %} aria-current="date"{% endif %}>
+            {% if cell.in_month %}<a href="?date={{ cell.date|date:'Y-m-d' }}&month={{ target_month }}">{{ cell.date.day }}</a>{% else %}{{ cell.date.day }}{% endif %}
+            {% for item in cell.items %}<div>{{ item.get_meal_type_display }}：{{ item.menu_content|truncatechars:28 }}</div>{% empty %}{% if cell.in_month %}<div>未登録</div>{% endif %}{% endfor %}
+          </td>
+        {% endfor %}</tr>{% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
     <form method="get">
-      <label for="menu-date">対象日</label>
+      <input type="hidden" name="month" value="{{ target_month }}">
+      <label for="menu-date">対象日の詳細</label>
       <input id="menu-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
       <button type="submit">この日のメニューを見る</button>
     </form>
@@ -39,7 +69,7 @@
               <td>{{ row.item.get_meal_type_display }}</td>
               <td>{{ row.item.menu_content }}</td>
               <td>{{ row.item.notes|default:"－" }}</td>
-              <td>{% if row.item.source_document %}{{ row.item.source_document.provider_name|default:row.item.source_document.document_name }}{% else %}施設作成{% endif %}</td>
+              <td>{% if row.item.source_document %}<a href="{% url 'meal-menu-source-detail' row.item.source_document.pk %}">{{ row.item.source_document.provider_name|default:row.item.source_document.document_name }}</a>{% else %}施設作成{% endif %}</td>
               <td>
                 {% if can_edit_meal_menus %}<a href="{% url 'meal-menu-edit' row.item.pk %}">編集</a>{% endif %}
                 {% if can_delete_meal_menus %}

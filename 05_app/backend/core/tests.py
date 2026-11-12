@@ -6547,6 +6547,617 @@ class MealMenuTests(TestCase):
         self.assertEqual(item.source_document_id, source.pk)
 
 
+class MealMenuSourceTests(TransactionTestCase):
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+        from django.test import RequestFactory
+        from django.core.files.storage import FileSystemStorage
+        from unittest.mock import patch
+        from .services import meal_menu_sources
+
+        self.tempdir = TemporaryDirectory()
+        self.storage = FileSystemStorage(location=self.tempdir.name, base_url=None)
+        self.storage_patch = patch.object(meal_menu_sources, "private_meal_menu_source_storage", self.storage)
+        self.storage_patch.start()
+        self.addCleanup(self.storage_patch.stop)
+        self.addCleanup(self.tempdir.cleanup)
+        self.role = PermissionRole.objects.create(
+            role_name="献立表原本テスト職員", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-SOURCE000001", full_name="架空の献立表原本テスト職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR, permission_role=self.role,
+        )
+        self.permission = FunctionPermission.objects.create(
+            permission_role=self.role, business_function="MEAL_MENU",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.ALLOW,
+            edit_permission=FunctionPermission.PermissionValue.ALLOW,
+            delete_permission=FunctionPermission.PermissionValue.ALLOW,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+        self.request = RequestFactory().post("/staff/meal-menu-sources/")
+        self.request.user = self.staff
+
+    @staticmethod
+    def _pdf(name="menu.pdf"):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        parts = [b"%PDF-1.4\n"]
+        offsets = [0]
+        for number, body in (
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"),
+            (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"),
+            (4, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>"),
+        ):
+            offsets.append(sum(map(len, parts)))
+            parts.append(f"{number} 0 obj\n".encode() + body + b"\nendobj\n")
+        xref_offset = sum(map(len, parts))
+        xref = b"xref\n0 5\n0000000000 65535 f \n" + b"".join(
+            f"{offset:010d} 00000 n \n".encode() for offset in offsets[1:]
+        )
+        parts.extend((xref, b"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n",
+                      str(xref_offset).encode(), b"\n%%EOF\n"))
+        body = b"".join(parts)
+        return SimpleUploadedFile(name, body, content_type="application/pdf")
+
+    @staticmethod
+    def _image(name="menu.png", image_format="PNG"):
+        from io import BytesIO
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        stream = BytesIO()
+        Image.new("RGB", (2, 2), "white").save(stream, format=image_format)
+        mime = "image/png" if image_format == "PNG" else "image/jpeg"
+        return SimpleUploadedFile(name, stream.getvalue(), content_type=mime)
+
+    def _create(self, *, token=None, uploaded=None, target_month="2026-11", document_name="2026年11月献立表"):
+        from .services.meal_menu_sources import create_meal_menu_source, issue_source_create_token
+        return create_meal_menu_source(
+            self.request, token=token or issue_source_create_token(actor_id=self.staff.pk),
+            target_month=target_month, document_name=document_name,
+            registration_method=MealMenuSource.RegistrationMethod.PDF,
+            uploaded=uploaded or self._pdf(), provider_name="架空給食センター", notes="テスト原本",
+        )
+
+    def test_pdf_source_and_audit_save_without_creating_no8_and_private_name_is_random(self):
+        result = self._create()
+        self.assertTrue(self.storage.exists(result.source.original_file_reference))
+        self.assertRegex(result.source.original_file_reference.rsplit("/", 1)[-1], r"^[0-9a-f]{32}\.pdf$")
+        self.assertEqual(MealMenuSource.objects.count(), 1)
+        self.assertEqual(MealMenu.objects.count(), 0)
+        history = OperationHistory.objects.get(target_entity="No.7", target_record_id=str(result.source.pk))
+        self.assertEqual(history.operation_type, OperationHistory.OperationType.CREATE)
+        self.assertEqual(history.actor, self.staff)
+        self.assertEqual(history.change_details["after"]["document_name"], "2026年11月献立表")
+
+    def test_multiple_same_month_sources_and_png_jpeg_are_supported(self):
+        from .services.meal_menu_sources import create_meal_menu_source, issue_source_create_token
+        one = self._create()
+        two = create_meal_menu_source(
+            self.request, token=issue_source_create_token(actor_id=self.staff.pk), target_month="2026-11",
+            document_name="追加資料", registration_method=MealMenuSource.RegistrationMethod.IMAGE,
+            uploaded=self._image(), provider_name="新規提供元",
+        )
+        three = create_meal_menu_source(
+            self.request, token=issue_source_create_token(actor_id=self.staff.pk), target_month="2026-11",
+            document_name="JPEG資料", registration_method=MealMenuSource.RegistrationMethod.SCAN,
+            uploaded=self._image("menu.jpg", "JPEG"),
+        )
+        self.assertEqual(MealMenuSource.objects.filter(target_month="2026-11").count(), 3)
+        self.assertTrue(all(self.storage.exists(row.original_file_reference) for row in (one.source, two.source, three.source)))
+        self.assertTrue(two.source.original_file_reference.endswith(".png"))
+        self.assertTrue(three.source.original_file_reference.endswith(".jpg"))
+
+    def test_fake_extension_empty_oversize_bad_pdf_and_csv_method_are_rejected(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .services.meal_menu_sources import MealMenuSourceError, create_meal_menu_source, issue_source_create_token
+        bad_uploads = [
+            SimpleUploadedFile("fake.pdf", b"not a pdf"),
+            SimpleUploadedFile("empty.pdf", b""),
+            SimpleUploadedFile("large.pdf", b"%PDF-" + b"0" * (20 * 1024 * 1024)),
+            SimpleUploadedFile("broken.pdf", b"%PDF-1.4\n%%EOF"),
+            self._image("mismatch.png", "JPEG"),
+        ]
+        for upload in bad_uploads:
+            with self.subTest(name=upload.name), self.assertRaises(MealMenuSourceError):
+                self._create(uploaded=upload)
+        with self.assertRaises(MealMenuSourceError):
+            create_meal_menu_source(
+                self.request, token=issue_source_create_token(actor_id=self.staff.pk),
+                target_month="2026-11", document_name="CSVは禁止", registration_method="CSVデータ取込",
+                uploaded=self._pdf(),
+            )
+        self.assertEqual(MealMenuSource.objects.count(), 0)
+
+    def test_retry_with_same_token_is_idempotent_and_removes_extra_file(self):
+        from .services.meal_menu_sources import issue_source_create_token
+        token = issue_source_create_token(actor_id=self.staff.pk)
+        first = self._create(token=token)
+        replay = self._create(token=token, document_name="再送資料")
+        self.assertTrue(replay.replay)
+        self.assertEqual(replay.source.pk, first.source.pk)
+        self.assertEqual(MealMenuSource.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.7").count(), 1)
+        import os
+        self.assertEqual(sum(len(files) for _root, _dirs, files in os.walk(self.tempdir.name)), 1)
+
+    def test_audit_failure_rolls_back_row_and_compensates_file(self):
+        from unittest.mock import patch
+        from django.db import IntegrityError
+        from .services.meal_menu_sources import MealMenuSourceError, _write_history
+        with patch("core.services.meal_menu_sources._write_history", side_effect=IntegrityError("audit unavailable")):
+            with self.assertRaises(MealMenuSourceError):
+                self._create()
+        self.assertEqual(MealMenuSource.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.7").count(), 0)
+        import os
+        self.assertEqual(sum(len(files) for _root, _dirs, files in os.walk(self.tempdir.name)), 0)
+
+    def test_creation_and_view_permissions_are_independent_and_view_checked_on_file_request(self):
+        from .services.meal_menu_sources import MealMenuSourceError, get_meal_menu_source
+        from django.test import Client
+        self.permission.view_permission = FunctionPermission.PermissionValue.DENY
+        self.permission.save(update_fields=("view_permission",))
+        source = self._create().source
+        with self.assertRaises(MealMenuSourceError):
+            get_meal_menu_source(self.request, source_id=source.pk)
+        client = Client()
+        client.force_login(self.staff)
+        self.assertEqual(client.get(f"/staff/meal-menu-sources/{source.pk}/").status_code, 403)
+        self.assertEqual(client.get(f"/staff/meal-menu-sources/{source.pk}/original/").status_code, 403)
+
+    def test_create_only_ui_does_not_list_existing_sources(self):
+        from django.test import Client
+        self._create()
+        self.permission.view_permission = FunctionPermission.PermissionValue.DENY
+        self.permission.save(update_fields=("view_permission",))
+        client = Client()
+        client.force_login(self.staff)
+        response = client.get("/staff/meal-menu-sources/")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "2026年11月献立表")
+        self.assertNotContains(response, "架空給食センター")
+        self.assertContains(response, "原本を登録")
+
+    def test_concurrent_submission_of_same_token_creates_one_source_and_one_audit_row(self):
+        from threading import Barrier, Thread
+        from types import SimpleNamespace
+        from django.db import close_old_connections
+        from .services.meal_menu_sources import create_meal_menu_source, issue_source_create_token
+
+        token = issue_source_create_token(actor_id=self.staff.pk)
+        barrier = Barrier(2)
+        outcomes = []
+
+        def submit():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                result = create_meal_menu_source(
+                    request, token=token, target_month="2026-11", document_name="並行送信",
+                    registration_method=MealMenuSource.RegistrationMethod.PDF, uploaded=self._pdf(),
+                )
+                outcomes.append(("ok", result.source.pk, result.replay))
+            except Exception as exc:
+                outcomes.append(("error", type(exc).__name__, str(exc)))
+            finally:
+                close_old_connections()
+
+        threads = [Thread(target=submit), Thread(target=submit)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual([item[0] for item in outcomes], ["ok", "ok"])
+        self.assertEqual(len({item[1] for item in outcomes}), 1)
+        self.assertEqual(MealMenuSource.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.7").count(), 1)
+
+
+class MealMenuCSVImportTests(TransactionTestCase):
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.core.files.storage import FileSystemStorage
+        from django.test import RequestFactory
+        from core.services import meal_menu_csv_import
+        from core.services import meal_menu_sources
+
+        self.tempdir = TemporaryDirectory()
+        self.storage = FileSystemStorage(location=self.tempdir.name, base_url=None)
+        self.storage_patch = patch.object(meal_menu_csv_import, "private_meal_menu_source_storage", self.storage)
+        self.storage_patch.start()
+        self.addCleanup(self.storage_patch.stop)
+        self.source_storage_patch = patch.object(meal_menu_sources, "private_meal_menu_source_storage", self.storage)
+        self.source_storage_patch.start()
+        self.addCleanup(self.source_storage_patch.stop)
+        self.addCleanup(self.tempdir.cleanup)
+        self.role = PermissionRole.objects.create(
+            role_name="献立CSV取込テスト職員", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-CSVIMPORT001", full_name="架空の献立CSV取込テスト職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR, permission_role=self.role,
+        )
+        self.permission = FunctionPermission.objects.create(
+            permission_role=self.role, business_function="MEAL_MENU",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+            delete_permission="ALLOW", confirm_permission="NOT_APPLICABLE",
+            publish_permission="NOT_APPLICABLE", manage_permission="NOT_APPLICABLE",
+        )
+        self.factory = RequestFactory()
+        self.request = self.factory.post("/staff/meal-menu-csv/")
+        self.request.user = self.staff
+        self.request.session = SessionStore()
+        from core.services.meal_menu_csv_import import IMPORT_SESSION_KEY
+        self.session_key = IMPORT_SESSION_KEY
+
+    def _start(self, content, *, encoding="auto", name="menu.csv", month="2026-11", can_view=True, can_edit=True):
+        from core.services.meal_menu_csv_import import start_import, issue_import_token
+        return start_import(
+            self.request, token=issue_import_token(actor_id=self.staff.pk),
+            uploaded=SimpleUploadedFile(name, content), target_month=month,
+            meal_type=MealMenu.MealType.LUNCH, provider_name="架空給食センター",
+            document_name=name, notes="取込テスト", encoding=encoding, can_view=can_view, can_edit=can_edit,
+        )
+
+    def _review(self, state, *, action="confirm", changes=None, can_view=True, can_edit=True):
+        from core.services.meal_menu_csv_import import update_review, issue_review_token
+        post = {"action": action}
+        for index, row in enumerate(state["rows"]):
+            post[f"row_{index}_target_date"] = row["target_date"]
+            post[f"row_{index}_menu_content"] = row["menu_content"]
+            post[f"row_{index}_notes"] = row["notes"]
+            post[f"row_{index}_disposition"] = row.get("disposition") or "include"
+            post[f"row_{index}_duplicate_action"] = row.get("duplicate_action", "")
+        post.update(changes or {})
+        request = self.factory.post("/staff/meal-menu-csv/review/", post)
+        request.user = self.staff
+        request.session = self.request.session
+        return update_review(
+            request, action=action,
+            token=issue_review_token(actor_id=self.staff.pk, state=state, action=action),
+            can_view=can_view, can_edit=can_edit,
+        )
+
+    def _commit(self, *, request=None):
+        from core.services.meal_menu_csv_import import commit_import, issue_commit_token
+        request = request or self.request
+        state = request.session[self.session_key]
+        return commit_import(
+            request, token=issue_commit_token(actor_id=self.staff.pk, state=state), can_edit=True,
+        )
+
+    def test_utf8_bom_cp932_crlf_lf_quotes_and_multiline_are_parsed(self):
+        bom = "対象日,料理名・内容,備考\r\n2026-11-01,\"魚,煮付け\",\"温めて提供\"\r\n".encode("utf-8-sig")
+        state = self._start(bom)
+        self.assertEqual(state["encoding"], "utf-8")
+        self.assertEqual(state["rows"][0]["menu_content"], "魚,煮付け")
+        self.assertEqual(state["rows"][0]["notes"], "温めて提供")
+        multiline = "対象日,料理名・内容,備考\n2026-11-02,\"豆腐\nハンバーグ\",\n".encode("cp932")
+        second_request = self.factory.post("/staff/meal-menu-csv/")
+        second_request.user = self.staff
+        from django.contrib.sessions.backends.db import SessionStore
+        second_request.session = SessionStore()
+        self.request = second_request
+        second = self._start(multiline, encoding="cp932")
+        self.assertIn("\n", second["rows"][0]["menu_content"])
+        self.assertEqual(second["rows"][0]["notes"], "")
+
+    def test_ambiguous_encoding_requires_explicit_selection_and_read_has_no_persistent_rows(self):
+        from core.services.meal_menu_csv_import import CSVEncodingAmbiguous, _decode_content
+        content = "対象日,料理名・内容,備考\n2026-11-03,鯖の味噌煮,\u00a0\n".encode("utf-8")
+        with self.assertRaises(CSVEncodingAmbiguous):
+            _decode_content(b"\xc2\xa0", "auto")
+        state = self._start(content, encoding="utf-8")
+        self.assertEqual(state["rows"][0]["classification"], "新規登録")
+        self.assertEqual(MealMenuSource.objects.count(), 0)
+        self.assertEqual(MealMenu.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_header_shape_encoding_size_and_row_limits_are_rejected(self):
+        from core.services.meal_menu_csv_import import MealMenuCSVImportError, MAX_CSV_BYTES
+        invalid = [
+            (b"date,menu,notes\n2026-11-01,x,\n", "utf-8"),
+            ("対象日,料理名・内容,備考\n2026-11-01,\"broken,\n".encode(), "utf-8"),
+            ("対象日,料理名・内容,備考\n2026-11-01,x,\n".encode(), "cp932"),
+            (b"\xff\xfe\xff", "auto"),
+            (b"x" * (MAX_CSV_BYTES + 1), "utf-8"),
+            (("対象日,料理名・内容,備考\n" + "2026-11-01,x,\n" * 1001).encode(), "utf-8"),
+        ]
+        for content, encoding in invalid:
+            with self.subTest(encoding=encoding, length=len(content)), self.assertRaises(MealMenuCSVImportError):
+                self._start(content, encoding=encoding)
+        self.assertEqual(MealMenuSource.objects.count(), 0)
+        self.assertEqual(MealMenu.objects.count(), 0)
+
+    def test_invalid_date_month_and_short_columns_can_be_fixed_or_excluded(self):
+        from core.services.meal_menu_csv_import import MealMenuCSVImportError
+        state = self._start("対象日,料理名・内容,備考\n2026-13-40,,\n2026-10-01,月違い,\n".encode(), encoding="utf-8")
+        self.assertEqual([row["classification"] for row in state["rows"]], ["要確認", "要確認"])
+        with self.assertRaises(MealMenuCSVImportError):
+            self._review(state)
+        state = self._review(state, action="review", changes={
+            "row_0_target_date": "2026-11-04", "row_0_menu_content": "修正済み", "row_0_notes": "",
+            "row_1_disposition": "exclude",
+        })
+        self._review(state)
+        result = self._commit()
+        self.assertEqual(result["created"], 1)
+        self.assertEqual(MealMenu.objects.get().menu_content, "修正済み")
+
+    def test_confirm_creates_one_csv_source_menus_and_complete_audit_atomically(self):
+        from core.services.meal_menu_csv_import import MealMenuCSVImportError
+        content = "対象日,料理名・内容,備考\n2026-11-05,鶏の照り焼き,主菜\n2026-11-06,野菜スープ,\n".encode()
+        state = self._start(content, encoding="utf-8")
+        with self.assertRaises(MealMenuCSVImportError):
+            self._commit()
+        state = self._review(state)
+        result = self._commit()
+        self.assertEqual((result["created"], result["updated"]), (2, 0))
+        self.assertEqual(MealMenuSource.objects.count(), 1)
+        source = MealMenuSource.objects.get()
+        self.assertEqual(source.registration_method, MealMenuSource.RegistrationMethod.CSV)
+        self.assertEqual(source.original_file_reference.rsplit("/", 1)[-1][-4:], ".csv")
+        self.assertEqual(self.storage.open(source.original_file_reference).read(), content)
+        menus = list(MealMenu.objects.order_by("target_date"))
+        self.assertEqual([menu.source_document_id for menu in menus], [source.pk, source.pk])
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.7").count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.8").count(), 2)
+        histories = list(OperationHistory.objects.filter(target_entity__in=("No.7", "No.8")))
+        self.assertTrue(all(history.actor_id == self.staff.pk and history.change_details.get("request_nonce") for history in histories))
+
+    def test_http_review_confirmation_and_commit_use_distinct_signed_tokens(self):
+        from django.test import Client
+        client = Client()
+        client.force_login(self.staff)
+        start = client.get("/staff/meal-menu-csv/?month=2026-11")
+        self.assertEqual(start.status_code, 200)
+        self.assertContains(start, "はじめる")
+        begin = client.post("/staff/meal-menu-csv/?month=2026-11", {"action": "begin"})
+        self.assertEqual(begin.status_code, 302)
+        start = client.get(begin.url)
+        self.assertEqual(start.status_code, 200)
+        self.assertContains(start, "ファイルを読み込む")
+        response = client.post("/staff/meal-menu-csv/", {
+            "import_token": start.context["import_token"], "target_month": "2026-11",
+            "meal_type": MealMenu.MealType.LUNCH, "provider_name_new": "",
+            "document_name": "http.csv", "notes": "", "encoding": "utf-8",
+            "csv_file": SimpleUploadedFile("http.csv", "対象日,料理名・内容,備考\n2026-11-12,HTTP昼食,\n".encode()),
+        })
+        self.assertEqual(response.status_code, 302)
+        review = client.get(response.url)
+        self.assertEqual(review.status_code, 200)
+        response = client.post("/staff/meal-menu-csv/review/", {
+            "action": "confirm", "review_token": review.context["review_token"],
+            "confirm_token": review.context["confirm_token"],
+            "row_0_target_date": "2026-11-12", "row_0_menu_content": "HTTP昼食",
+            "row_0_notes": "", "row_0_disposition": "include", "row_0_duplicate_action": "",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["mode"], "confirm")
+        response = client.post("/staff/meal-menu-csv/commit/", {"commit_token": response.context["commit_token"]})
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(MealMenu.objects.get().menu_content, "HTTP昼食")
+        source = MealMenuSource.objects.get()
+        original = client.get(f"/staff/meal-menu-sources/{source.pk}/original/")
+        self.assertEqual(original.status_code, 200)
+        self.assertEqual(b"".join(original.streaming_content),
+                         "対象日,料理名・内容,備考\n2026-11-12,HTTP昼食,\n".encode())
+        self.assertTrue(original["Content-Disposition"].startswith("attachment;"))
+
+    def test_duplicate_choices_preserve_or_explicitly_overwrite_existing_menu(self):
+        from core.services.meal_menu_csv_import import MealMenuCSVImportError
+        existing = MealMenu.objects.create(
+            target_date=date(2026, 11, 7), meal_type=MealMenu.MealType.LUNCH,
+            menu_content="既存の昼食", notes="既存備考",
+        )
+        state = self._start("対象日,料理名・内容,備考\n2026-11-07,新しい昼食,新備考\n".encode(), encoding="utf-8")
+        self.assertEqual(state["rows"][0]["classification"], "重複確認")
+        with self.assertRaises(MealMenuCSVImportError):
+            self._review(state)
+        state = self._review(state, action="review", changes={"row_0_duplicate_action": "overwrite"})
+        self._review(state)
+        result = self._commit()
+        existing.refresh_from_db()
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(existing.menu_content, "新しい昼食")
+        self.assertIsNotNone(existing.source_document_id)
+        history = OperationHistory.objects.get(target_entity="No.8", target_record_id=str(existing.pk))
+        self.assertEqual(history.change_details["before"]["menu_content"], "既存の昼食")
+        self.assertEqual(history.change_details["after"]["menu_content"], "新しい昼食")
+
+    def test_csv_internal_duplicate_requires_exactly_one_explicitly_included_row(self):
+        from core.services.meal_menu_csv_import import MealMenuCSVImportError
+        state = self._start(
+            "対象日,料理名・内容,備考\n2026-11-14,候補A,\n2026-11-14,候補B,\n".encode(), encoding="utf-8",
+        )
+        self.assertEqual([row["classification"] for row in state["rows"]], ["CSV内重複", "CSV内重複"])
+        with self.assertRaises(MealMenuCSVImportError):
+            self._review(state)
+        state = self._review(state, action="review", changes={"row_1_disposition": "exclude"})
+        self.assertEqual(state["rows"][0]["classification"], "新規登録")
+        self.assertEqual(state["rows"][1]["classification"], "取込対象外")
+        self._review(state)
+        result = self._commit()
+        self.assertEqual(result["created"], 1)
+        self.assertEqual(MealMenu.objects.get().menu_content, "候補A")
+
+    def test_edit_permission_revoked_after_review_blocks_overwrite(self):
+        from core.services.meal_menu_csv_import import MealMenuCSVImportError
+        existing = MealMenu.objects.create(
+            target_date=date(2026, 11, 17), meal_type=MealMenu.MealType.LUNCH, menu_content="変更前",
+        )
+        state = self._start("対象日,料理名・内容,備考\n2026-11-17,変更後,\n".encode(), encoding="utf-8")
+        state = self._review(state, action="review", changes={"row_0_duplicate_action": "overwrite"})
+        self._review(state)
+        self.permission.edit_permission = "DENY"
+        self.permission.save(update_fields=("edit_permission",))
+        with self.assertRaises(MealMenuCSVImportError):
+            self._commit()
+        existing.refresh_from_db()
+        self.assertEqual(existing.menu_content, "変更前")
+        self.assertEqual(MealMenuSource.objects.count(), 0)
+        self.assertFalse(OperationHistory.objects.exists())
+
+    def test_no_edit_permission_keeps_existing_duplicate_and_all_noop_skips_source(self):
+        existing = MealMenu.objects.create(
+            target_date=date(2026, 11, 15), meal_type=MealMenu.MealType.LUNCH, menu_content="既存の献立",
+        )
+        self.permission.edit_permission = "DENY"
+        self.permission.save(update_fields=("edit_permission",))
+        state = self._start(
+            "対象日,料理名・内容,備考\n2026-11-15,上書き候補,\n2026-11-16,\n".encode(),
+            encoding="utf-8", can_edit=False,
+        )
+        self.assertEqual(state["rows"][0]["duplicate_action"], "keep")
+        self.assertTrue(state["rows"][0]["protected_reason"])
+        state = self._review(state, action="review", can_edit=False, changes={"row_1_disposition": "exclude"})
+        self._review(state, can_edit=False)
+        result = self._commit()
+        existing.refresh_from_db()
+        self.assertTrue(result["no_change"])
+        self.assertEqual(existing.menu_content, "既存の献立")
+        self.assertEqual(MealMenuSource.objects.count(), 0)
+        self.assertEqual(MealMenu.objects.count(), 1)
+
+    def test_no19_and_no23_references_block_overwrite_and_create_only_hides_details(self):
+        from core.services.meal_menu_csv_import import MealMenuCSVImportError
+        target = date(2026, 11, 8)
+        menu = MealMenu.objects.create(target_date=target, meal_type=MealMenu.MealType.LUNCH, menu_content="機微な既存内容")
+        user = FacilityUser.objects.create(
+            full_name="架空のCSV参照保護利用者", name_kana="カクウノCSV", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=target,
+        )
+        MealRecord.objects.create(
+            facility_user=user, meal_menu=menu, recorder=self.staff,
+            main_portion=MealRecord.Portion.FULL, side_portion=MealRecord.Portion.FULL,
+            note_publish_status=MealRecord.PublishStatus.PRIVATE,
+        )
+        state = self._start("対象日,料理名・内容,備考\n2026-11-08,変更案,\n".encode(), encoding="utf-8", name="meal.csv")
+        row = state["rows"][0]
+        self.assertEqual(row["classification"], "重複確認")
+        self.assertTrue(row["protected_reason"])
+        self.assertEqual(row["duplicate_action"], "keep")
+        self.permission.view_permission = "DENY"
+        self.permission.save(update_fields=("view_permission",))
+        hidden = self._start("対象日,料理名・内容,備考\n2026-11-08,変更案,\n".encode(), encoding="utf-8", name="meal2.csv", month="2026-11", can_view=False)
+        self.assertIsNone(hidden["rows"][0]["existing_menu_content"])
+        with self.assertRaises(MealMenuCSVImportError):
+            hidden["rows"][0]["duplicate_action"] = "overwrite"
+            hidden["rows"][0]["protected_reason"] = "食事記録から参照中"
+            hidden["confirmed"] = True
+            self.request.session[self.session_key] = hidden
+            self._commit()
+
+    def test_no23_reference_also_blocks_overwrite(self):
+        target = date(2026, 11, 9)
+        menu = MealMenu.objects.create(target_date=target, meal_type=MealMenu.MealType.LUNCH, menu_content="既存のおやつ")
+        user = FacilityUser.objects.create(
+            full_name="架空のNo23参照利用者", name_kana="カクウノNo23", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=target,
+        )
+        OtherRecord.objects.create(
+            record_category=OtherRecord.RecordCategory.MEAL, meal_menu=menu, facility_user=user,
+            recorder=self.staff, content="食事の気づき", publish_status=OtherRecord.PublishStatus.PRIVATE,
+        )
+        state = self._start("対象日,料理名・内容,備考\n2026-11-09,変更案,\n".encode(), encoding="utf-8")
+        self.assertTrue(state["rows"][0]["protected_reason"])
+        self.assertEqual(state["rows"][0]["duplicate_action"], "keep")
+
+    def test_rejected_save_and_audit_failure_leave_no_db_rows_or_file(self):
+        from core.services.meal_menu_csv_import import MealMenuCSVImportError
+        state = self._start("対象日,料理名・内容,備考\n2026-11-10,原本失敗,\n".encode(), encoding="utf-8")
+        self._review(state)
+        save_original = self.storage.save
+        def partial_save(name, content):
+            save_original(name, content)
+            raise OSError("storage failed after writing bytes")
+        with patch.object(self.storage, "save", side_effect=partial_save):
+            with self.assertRaises(MealMenuCSVImportError):
+                self._commit()
+        self.assertEqual(MealMenuSource.objects.count(), 0)
+        self.assertEqual(MealMenu.objects.count(), 0)
+        state = self.request.session[self.session_key]
+        state["confirmed"] = True
+        self.request.session[self.session_key] = state
+        with patch("core.services.meal_menu_csv_import._write_menu_history", side_effect=IntegrityError("audit unavailable")):
+            with self.assertRaises(MealMenuCSVImportError):
+                self._commit()
+        self.assertEqual(MealMenuSource.objects.count(), 0)
+        self.assertEqual(MealMenu.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+        import os
+        self.assertEqual(sum(len(files) for _root, _dirs, files in os.walk(self.tempdir.name)), 0)
+
+    def test_existing_menu_race_after_preview_is_rejected_without_partial_source(self):
+        from core.services.meal_menu_csv_import import MealMenuCSVImportError
+        state = self._start("対象日,料理名・内容,備考\n2026-11-11,候補の昼食,\n".encode(), encoding="utf-8")
+        self._review(state)
+        MealMenu.objects.create(
+            target_date=date(2026, 11, 11), meal_type=MealMenu.MealType.LUNCH, menu_content="別操作で先に登録",
+        )
+        with self.assertRaises(MealMenuCSVImportError):
+            self._commit()
+        self.assertEqual(MealMenuSource.objects.count(), 0)
+        self.assertEqual(MealMenu.objects.count(), 1)
+        import os
+        self.assertEqual(sum(len(files) for _root, _dirs, files in os.walk(self.tempdir.name)), 0)
+
+    def test_parallel_resubmission_of_same_confirmation_is_idempotent(self):
+        from copy import deepcopy
+        from threading import Barrier, Thread
+        from types import SimpleNamespace
+        from django.db import close_old_connections
+        from core.services.meal_menu_csv_import import issue_commit_token
+
+        state = self._start("対象日,料理名・内容,備考\n2026-11-13,並行昼食,\n".encode(), encoding="utf-8")
+        state = self._review(state)
+        token = issue_commit_token(actor_id=self.staff.pk, state=state)
+        barrier = Barrier(2)
+        outcomes = []
+
+        class Session(dict):
+            modified = False
+
+        def submit():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(
+                    user=SystemUser.objects.get(pk=self.staff.pk),
+                    session=Session({self.session_key: deepcopy(state)}),
+                )
+                barrier.wait(timeout=10)
+                result = self._commit(request=request)
+                outcomes.append(("ok", result.get("replay", False)))
+            except Exception as exc:
+                outcomes.append(("error", type(exc).__name__, str(exc)))
+            finally:
+                close_old_connections()
+
+        threads = [Thread(target=submit), Thread(target=submit)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual([item[0] for item in outcomes], ["ok", "ok"])
+        self.assertEqual(sum(bool(item[1]) for item in outcomes), 1)
+        self.assertEqual(MealMenuSource.objects.count(), 1)
+        self.assertEqual(MealMenu.objects.count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.7").count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.8").count(), 1)
+
+
 class MealRecordTests(TestCase):
     def setUp(self):
         from django.test import RequestFactory
