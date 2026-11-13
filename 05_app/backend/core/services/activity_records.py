@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from core.models import ActivityMaster, ActivityPlan, ActivityRecord, FacilityCalendar, FacilityUser, OperationHistory, SystemUser
 from core.services.facility_user_management import derive_facility_user_status
+from core.services.notebooks import lock_notebook_publication_day, require_notebook_delete_allowed
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -132,6 +133,12 @@ def create_activity_records(request, *, token):
     payload = _decode(request, token, "create")
     try:
         with transaction.atomic():
+            target_date_hint = (ActivityPlan.objects.filter(pk=payload["activity_id"]).values_list(
+                "target_date", flat=True
+            ).first() if payload["planned"] else timezone.localdate())
+            if target_date_hint is None:
+                raise ActivityRecordOperationError("対象の活動予定を確認できません。")
+            lock_notebook_publication_day(target_date_hint)
             actor = _actor(request, "create")
             _lock("activity-record-request:" + payload["nonce"])
             if _nonce_used(payload["nonce"]):
@@ -189,6 +196,11 @@ def update_activity_record(request, *, record_id, token, attendance, supplement)
     payload = _decode(request, token, "edit", record_id)
     try:
         with transaction.atomic():
+            record_hint = ActivityRecord.objects.select_related("activity_plan").filter(pk=record_id).first()
+            if record_hint is None:
+                raise ActivityRecordOperationError("対象の活動記録を確認できません。")
+            target_date = record_hint.activity_plan.target_date if record_hint.activity_plan_id else timezone.localdate(record_hint.created_at)
+            lock_notebook_publication_day(target_date)
             _lock(f"activity-record:{record_id}")
             record = ActivityRecord.objects.select_for_update(of=("self",)).select_related(
                 "activity_plan__activity_master", "activity_master", "facility_user", "recorder"
@@ -227,28 +239,13 @@ def _future_observation_references(record):
 
 
 def _notebook_delete_state(record):
-    """Check a future No.26 by user/day without adding its model or changing its state."""
     record_day = record.activity_plan.target_date if record.activity_plan_id else timezone.localdate(record.created_at)
-    warning = False
-    for model in apps.get_models():
-        if str(model._meta.verbose_name) != "連絡帳":
-            continue
-        fields = {field.name for field in model._meta.get_fields() if getattr(field, "concrete", False)}
-        if not {"facility_user", "target_date"}.issubset(fields):
-            raise ActivityRecordOperationError("No.26との影響を確認できないため、削除を保留しました。")
-        rows = model._base_manager.filter(facility_user_id=record.facility_user_id, target_date=record_day)
-        for notebook in rows:
-            state_field = next((name for name in ("notebook_status", "status", "confirmation_status") if name in fields), None)
-            if state_field is None:
-                raise ActivityRecordOperationError("No.26の状態別影響を確認できないため、削除を保留しました。")
-            state = str(getattr(notebook, state_field, ""))
-            if state in {"下書き", "DRAFT", "draft"}:
-                warning = True
-            elif state in {"確認済み", "公開済み", "公開", "CONFIRMED", "PUBLISHED", "confirmed", "published"}:
-                raise ActivityRecordOperationError("確認済み・公開済み連絡帳への影響が解消されるまで削除を保留してください。")
-            else:
-                raise ActivityRecordOperationError("No.26の状態別影響を確認できないため、削除を保留しました。")
-    return "下書き影響あり・警告" if warning else "影響なし／No.26未作成"
+    state = require_notebook_delete_allowed(
+        facility_user_id=record.facility_user_id,
+        target_date=record_day,
+        error_type=ActivityRecordOperationError,
+    )
+    return "下書き影響あり・警告" if state == "下書き" else "影響なし／No.26未作成"
 
 
 def preview_activity_record_delete(record):
@@ -266,6 +263,11 @@ def delete_activity_record(request, *, record_id, token, reason):
         raise ActivityRecordOperationError("誤登録理由を入力してください。")
     try:
         with transaction.atomic():
+            record_hint = ActivityRecord.objects.select_related("activity_plan").filter(pk=record_id).first()
+            if record_hint is None:
+                raise ActivityRecordOperationError("対象の活動記録を確認できません。")
+            target_date = record_hint.activity_plan.target_date if record_hint.activity_plan_id else timezone.localdate(record_hint.created_at)
+            lock_notebook_publication_day(target_date)
             _lock(f"activity-record:{record_id}")
             record = ActivityRecord.objects.select_for_update(of=("self",)).select_related(
                 "activity_plan__activity_master", "activity_master", "facility_user", "recorder"

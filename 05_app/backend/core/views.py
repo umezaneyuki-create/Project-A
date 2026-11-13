@@ -77,11 +77,13 @@ from core.forms import (
     WeeklyPlanInitialForm,
     WeeklyPlanReviewForm,
     FacilityOperationChangeForm,
+    NotebookBodyForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
 from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, HolidayYear, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealMenuSource, MealRecord, OtherRecord
-from core.models import Photo
+from core.models import Notebook, NotebookPhotoRelation, Photo, PhotoFacilityUserRelation
+from core.services.notebooks import NotebookOperationError, confirm_notebook, create_notebook, current_vitals, edit_notebook, get_published_display, publish_notebook, reconfirm_notebook_vitals, save_and_confirm_notebook, start_notebook_edit
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
     DuplicateStaffCandidates,
@@ -127,6 +129,7 @@ from core.services.photos import (
     issue_photo_create_token,
     issue_photo_token,
     remove_photo_tag,
+    set_notebook_photo_publication,
 )
 from core.services.facility_operations import (
     FacilityOperationError,
@@ -361,6 +364,7 @@ def _staff_home_links(request):
               and _can(request, "ACTIVITY_OBSERVATION", "publish")),
         "can_access_photos": any(_can(request, "PHOTO_MANAGE", operation)
                                   for operation in ("view", "create", "edit", "delete")),
+        "can_access_notebooks": _can(request, "NOTEBOOK_MANAGE", "view"),
     }
 
 
@@ -475,6 +479,395 @@ def staff_home(request):
     if not getattr(getattr(request, "user", None), "is_authenticated", False):
         return redirect("staff-login")
     return render(request, "core/staff_home.html", _staff_home_links(request))
+
+
+def _notebook_pending(request, facility_user_id, target_date):
+    from core.services.notebooks import _unresolved_reviews
+    return _unresolved_reviews(request, facility_user_id, target_date)
+
+
+def _notebook_pending_payload(request, facility_user_id, target_date):
+    payload = []
+    for kind, record_id, url_name, object_id, _record_date in _notebook_pending(
+        request, facility_user_id, target_date,
+    ):
+        if url_name == "bath-record-detail":
+            url = reverse(url_name, args=(object_id,))
+        elif url_name in {"health-measurements", "water-record-list"}:
+            url = f"{reverse(url_name, args=(object_id,))}?date={target_date.isoformat()}"
+        elif url_name in {"meal-record-list", "insight-record-list", "activity-observation-list"}:
+            url = f"{reverse(url_name)}?facility_user_id={object_id}&date={target_date.isoformat()}"
+        else:
+            continue
+        payload.append({"kind": kind, "id": record_id, "url": url})
+    return payload
+
+
+@require_http_methods(["GET"])
+def notebook_list(request):
+    _require_screen_permission(request, "NOTEBOOK_MANAGE", "view")
+    today = timezone.localdate()
+    state_order = {"未作成": 0, **{s: i for i, s in enumerate(Notebook.Status.values, 1)}}
+    rows = []
+    from core.services.visit_schedule import derive_daily_visit
+    for user in FacilityUser.objects.all().order_by("name_kana", "full_name", "pk"):
+        if derive_facility_user_status(user, today) != "利用中":
+            continue
+        daily = derive_daily_visit(user, today)
+        if daily.status not in {"基本利用", "追加利用"}:
+            continue
+        notebook = Notebook.objects.filter(facility_user=user, target_date=today).select_related("confirmer").first()
+        state = notebook.notebook_status if notebook else "未作成"
+        pending_targets = _notebook_pending(request, user.pk, today)
+        pending = len(pending_targets)
+        last_updated = notebook.updated_at if notebook else None
+        for kind, record_id, *_ in pending_targets:
+            model = {"健康記録": HealthRecord, "入浴記録": BathRecord,
+                     "食事記録": MealRecord, "水分記録": WaterRecord,
+                     "気づき・その他記録": OtherRecord}.get(kind)
+            if model is None:
+                continue
+            timestamp_field = "created_at" if kind in {"水分記録", "気づき・その他記録"} else "updated_at"
+            timestamp = model.objects.filter(pk=record_id).values_list(timestamp_field, flat=True).first()
+            if timestamp is not None and (last_updated is None or timestamp > last_updated):
+                last_updated = timestamp
+        rows.append({"facility_user": user, "notebook": notebook, "state": state,
+                     "pending": pending, "last_updated": last_updated})
+    rows.sort(key=lambda row: (state_order.get(row["state"], 9), row["pending"] == 0,
+                               row["facility_user"].name_kana, row["facility_user"].pk))
+    counts = {state: sum(row["state"] == state for row in rows)
+              for state in ("未作成", *Notebook.Status.values)}
+    return render(request, "core/notebook_list.html", {"rows": rows, "counts": counts, "today": today})
+
+
+@require_http_methods(["GET", "POST"])
+def notebook_detail(request, facility_user_id):
+    can_notebook_view = _can(request, "NOTEBOOK_MANAGE", "view")
+    can_photo_publish = _can(request, "PHOTO_PUBLISH", "publish")
+    photo_publish_only = not can_notebook_view
+    if not can_notebook_view and not can_photo_publish:
+        raise PermissionDenied("この画面を表示する権限がありません。")
+    raw_date = request.POST.get("target_date") if request.method == "POST" else request.GET.get("date")
+    try:
+        target_date = date.fromisoformat(raw_date) if raw_date else timezone.localdate()
+    except (TypeError, ValueError):
+        raise PermissionDenied("対象日を確認できません。")
+    user = get_object_or_404(FacilityUser, pk=facility_user_id)
+    if derive_facility_user_status(user, target_date) != "利用中":
+        raise PermissionDenied("対象日はNo.4の利用可能期間外です。")
+    review_from = "list" if request.GET.get("review_from") == "list" else "detail"
+    if request.method == "GET" and request.GET.get("partial") == "pending":
+        pending_payload = _notebook_pending_payload(request, user.pk, target_date)
+        return_url = reverse("notebook-list") if review_from == "list" else (
+            f"{reverse('notebook-detail', args=(user.pk,))}?date={target_date.isoformat()}"
+        )
+        return JsonResponse({
+            "pending": pending_payload,
+            "pending_count": len(pending_payload),
+            "return_url": return_url,
+        })
+    notebook = Notebook.objects.filter(facility_user=user, target_date=target_date).first()
+    if photo_publish_only and notebook is None:
+        raise PermissionDenied("連絡帳がない対象の写真公開画面は利用できません。")
+    form = NotebookBodyForm(initial={"body": notebook.body if notebook else ""})
+    error = None
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "photo_publication":
+            if not can_photo_publish:
+                raise PermissionDenied("連絡帳写真の公開権限がありません。")
+            try:
+                set_notebook_photo_publication(
+                    request,
+                    relation_id=int(request.POST.get("relation_id", "")),
+                    facility_user_id=user.pk,
+                    target_date=target_date,
+                    publish_status=request.POST.get("publish_status", ""),
+                    expected_status=request.POST.get("expected_status", ""),
+                )
+                return redirect(f"{request.path}?date={target_date.isoformat()}")
+            except (PhotoOperationError, TypeError, ValueError) as exc:
+                error = str(exc) or "写真の公開状態を確認できません。"
+        elif photo_publish_only:
+            raise PermissionDenied("連絡帳写真以外の操作権限がありません。")
+        elif action in {"create", "save", "save_confirm"}:
+            form = NotebookBodyForm(request.POST)
+            permitted = _can(request, "NOTEBOOK_MANAGE", "create" if action == "create" else "edit")
+            if not permitted:
+                raise PermissionDenied("連絡帳の操作権限がありません。")
+            if form.is_valid():
+                try:
+                    if action == "create":
+                        create_notebook(request, facility_user_id=user.pk, target_date=target_date,
+                                        body=form.cleaned_data["body"])
+                        return redirect(f"{request.path}?date={target_date.isoformat()}")
+                    if notebook is None:
+                        raise NotebookOperationError("連絡帳はすでにありません。再読み込みしてください。")
+                    if action == "save_confirm":
+                        save_and_confirm_notebook(
+                            request, notebook_id=notebook.pk, body=form.cleaned_data["body"],
+                            expected_updated_at=request.POST.get("updated_at", ""),
+                        )
+                        return redirect("notebook-list")
+                    edit_notebook(request, notebook_id=notebook.pk, body=form.cleaned_data["body"],
+                                  expected_updated_at=request.POST.get("updated_at", ""))
+                    return redirect("notebook-list")
+                except NotebookOperationError as exc:
+                    error = str(exc)
+        elif action == "begin_edit" and notebook:
+            try:
+                start_notebook_edit(request, notebook_id=notebook.pk,
+                                    expected_updated_at=request.POST.get("updated_at", ""))
+                return redirect(f"{request.path}?date={target_date.isoformat()}")
+            except NotebookOperationError as exc:
+                error = str(exc)
+        elif action in {"confirm", "reconfirm"} and notebook:
+            try:
+                operation = confirm_notebook if action == "confirm" else reconfirm_notebook_vitals
+                operation(request, notebook_id=notebook.pk,
+                          expected_updated_at=request.POST.get("updated_at", ""))
+                return redirect("notebook-list" if action == "confirm" else f"{request.path}?date={target_date.isoformat()}")
+            except NotebookOperationError as exc:
+                error = str(exc)
+        else:
+            raise PermissionDenied("操作または対象を確認できません。")
+        notebook = Notebook.objects.filter(facility_user=user, target_date=target_date).first()
+
+    permissions = {"health": _can(request, "HEALTH_RECORD", "view"),
+                   "bath": _can(request, "BATH_RECORD", "view"),
+                   "meal": _can(request, "MEAL_RECORD", "view"),
+                   "water": _can(request, "WATER_RECORD", "view"),
+                   "activity": _can(request, "ACTIVITY_RECORD", "view"),
+                   "observation": _can(request, "ACTIVITY_OBSERVATION", "view"),
+                   "photo": _can(request, "PHOTO_MANAGE", "view"),
+                   "photo_publish": can_photo_publish}
+    health = HealthRecord.objects.filter(facility_user=user, target_date=target_date).first() if permissions["health"] else None
+    baths = list(BathPlan.objects.filter(facility_user=user, target_date=target_date)
+                 .select_related("bath_slot", "bath_record").order_by("bath_slot__slot_number", "pk")
+                 if permissions["bath"] else [])
+    menus = list(MealMenu.objects.filter(target_date=target_date).order_by("meal_type", "pk")
+                 if permissions["meal"] else [])
+    meal_records = {row.meal_menu_id: row for row in MealRecord.objects.filter(
+        facility_user=user, meal_menu__target_date=target_date
+    ).select_related("meal_menu")} if permissions["meal"] else {}
+    meals = [{"menu": menu, "record": meal_records.get(menu.pk)} for menu in menus]
+    water = list(WaterRecord.objects.filter(facility_user=user, created_at__date=target_date)
+                 if permissions["water"] else [])
+    water_total_ml = sum((row.cup_count or 0) * (row.cup_ml or 0) for row in water)
+    activities = list(ActivityRecord.objects.filter(facility_user=user).filter(
+        Q(activity_plan__target_date=target_date) |
+        Q(activity_plan__isnull=True, created_at__date=target_date)
+    ).select_related("activity_plan", "activity_master") if permissions["activity"] else [])
+    observations = list(ActivityObservationRecord.objects.filter(
+        activity_record__facility_user=user, activity_record__activity_plan__target_date=target_date)
+        if permissions["observation"] else [])
+    insight_categories = allowed_insight_categories(request, "view")
+    insights = list(OtherRecord.objects.filter(facility_user=user, created_at__date=target_date,
+                     record_category__in=insight_categories) if insight_categories else [])
+    photos = []
+    if notebook is not None and can_photo_publish:
+        for relation in NotebookPhotoRelation.objects.filter(notebook=notebook).select_related("photo").order_by("pk"):
+            photo = relation.photo
+            tagged = PhotoFacilityUserRelation.objects.filter(
+                photo_id=photo.pk, facility_user_id=user.pk
+            ).exists()
+            if (tagged and timezone.localdate(photo.captured_at or photo.created_at) == target_date
+                    and (photo_publish_only or not permissions["photo"])):
+                photos.append({"photo": photo, "relation": relation})
+    if permissions["photo"]:
+        for tag in PhotoFacilityUserRelation.objects.filter(facility_user=user).select_related("photo"):
+            photo = tag.photo
+            if timezone.localdate(photo.captured_at or photo.created_at) == target_date:
+                relation = NotebookPhotoRelation.objects.filter(notebook=notebook, photo=photo).first() if notebook else None
+                if not any(item["photo"].pk == photo.pk for item in photos):
+                    photos.append({"photo": photo, "relation": relation})
+    pending = [] if photo_publish_only else _notebook_pending(request, user.pk, target_date)
+    if review_from == "list" and not pending:
+        return redirect("notebook-list")
+    pending_refresh_url = f"{request.path}?date={target_date.isoformat()}&review_from={review_from}"
+    latest = current_vitals(user.pk, target_date)
+    vital_difference = bool(notebook and notebook.notebook_status == Notebook.Status.CONFIRMED
+                            and any(getattr(notebook, k) != v for k, v in latest.items()))
+    public_health = None
+    if notebook and notebook.notebook_status in {
+        Notebook.Status.CONFIRMED, Notebook.Status.PUBLISHED,
+    }:
+        public_health = {
+            "temperature": notebook.confirmed_temperature,
+            "systolic": notebook.confirmed_systolic_blood_pressure,
+            "diastolic": notebook.confirmed_diastolic_blood_pressure,
+            "pulse": notebook.confirmed_pulse,
+            "oxygen_saturation": notebook.confirmed_oxygen_saturation,
+            "notes": [],
+        }
+        if (permissions["health"] and health
+                and health.special_note_publish_status == "公開" and health.special_note.strip()):
+            public_health["notes"].append(("特記事項", health.special_note))
+        if (permissions["health"] and health
+                and health.confirmation_comment_publish_status == "公開"
+                and health.confirmation_comment.strip()):
+            public_health["notes"].append(("確認コメント", health.confirmation_comment))
+    public_baths = []
+    if permissions["bath"]:
+        for plan in baths:
+            try:
+                record = plan.bath_record
+            except BathRecord.DoesNotExist:
+                record = None
+            if not record:
+                continue
+            public_baths.append({
+                "status": record.implementation_status,
+                "skin": record.skin_status,
+                "notes": [("特記事項", record.special_note)]
+                         if record.special_note_publish_status == "公開" and record.special_note.strip() else [],
+                "comments": [("確認コメント", record.confirmation_comment)]
+                            if record.confirmation_comment_publish_status == "公開"
+                            and record.confirmation_comment.strip() else [],
+            })
+    public_meals = []
+    if permissions["meal"]:
+        for item in meals:
+            record = item["record"]
+            if record:
+                public_meals.append({
+                    "menu": item["menu"].meal_type,
+                    "menu_content": item["menu"].menu_content,
+                    "main": record.main_portion,
+                    "side": record.side_portion,
+                    "notes": [("特記事項", record.special_note)]
+                             if record.note_publish_status == "公開" and record.special_note.strip() else [],
+                    "comments": [("確認コメント", record.confirmation_comment)]
+                                if record.comment_publish_status == "公開" and record.confirmation_comment.strip() else [],
+                })
+    public_water = {
+        "total_ml": water_total_ml,
+        "notes": [(row.special_note, row.drink_type) for row in water
+                  if row.note_publish_status == "公開" and row.special_note.strip()],
+    } if permissions["water"] else None
+    public_observations = [row for row in observations if row.publish_status == "公開"]
+    public_insights = [row for row in insights if row.publish_status == "公開"]
+    public_photos = [item for item in photos if item["relation"]
+                     and item["relation"].publish_status == NotebookPhotoRelation.PublishStatus.PUBLISHED]
+    public_display_error = None
+    if notebook and notebook.notebook_status == Notebook.Status.PUBLISHED:
+        try:
+            saved_display = get_published_display(notebook)
+        except (NotebookOperationError, KeyError, TypeError, AttributeError, IndexError) as exc:
+            saved_display = None
+            public_display_error = str(exc)
+        if saved_display is not None:
+            public_health = {
+                "temperature": notebook.confirmed_temperature,
+                "systolic": notebook.confirmed_systolic_blood_pressure,
+                "diastolic": notebook.confirmed_diastolic_blood_pressure,
+                "pulse": notebook.confirmed_pulse,
+                "oxygen_saturation": notebook.confirmed_oxygen_saturation,
+                "notes": [(item["label"], item["text"]) for item in saved_display["health_notes"]],
+            }
+            public_baths = [
+                {"state": item["state"], "status": item.get("implementation_status", ""),
+                 "skin": item.get("skin_status", ""),
+                 "reason": item.get("not_performed_reason", ""),
+                 "notes": [(note["label"], note["text"]) for note in item.get("notes", [])],
+                 "comments": []}
+                for item in saved_display["bath"]["items"]
+            ]
+            public_meals = [
+                {"state": item["state"], "menu": item.get("meal_type", ""),
+                 "menu_content": item.get("menu_content", ""),
+                 "main": item.get("main_portion", ""), "side": item.get("side_portion", ""),
+                 "notes": [(note["label"], note["text"]) for note in item.get("notes", [])],
+                 "comments": []}
+                for item in saved_display["meals"]["items"]
+            ]
+            public_water = {
+                "state": saved_display["water"]["state"],
+                "total_ml": saved_display["water"]["estimated_ml"],
+                "notes": [(item["text"], item.get("drink_type", ""))
+                          for item in saved_display["water"]["notes"]],
+            }
+            public_observations = [
+                {**item, "record_category": item["category"]}
+                for item in saved_display["observations"]
+            ]
+            public_insights = [
+                {**item, "record_category": item["category"]}
+                for item in saved_display["insights"]
+            ]
+            published_relation_ids = {item["relation_id"] for item in saved_display["photos"]}
+            public_photos = [item for item in photos if item["relation"]
+                             and item["relation"].pk in published_relation_ids]
+            if ((can_photo_publish or permissions["photo"])
+                    and {item["relation"].pk for item in public_photos} != published_relation_ids):
+                public_display_error = "公開時点の写真参照を確認できません。写真を除外して代用表示しません。"
+            if not permissions["health"]:
+                public_health = None
+            if not permissions["bath"]:
+                public_baths = []
+            if not permissions["meal"]:
+                public_meals = []
+            if not permissions["water"]:
+                public_water = None
+            if not permissions["observation"]:
+                public_observations = []
+            if not insight_categories:
+                public_insights = []
+            if not permissions["photo"] and not can_photo_publish:
+                public_photos = []
+    return render(request, "core/notebook_detail.html", {
+        "facility_user": user, "target_date": target_date, "notebook": notebook, "form": form,
+        "error": error, "permissions": permissions, "health": health, "baths": baths,
+        "meals": meals, "water": water, "water_total_ml": water_total_ml,
+        "activities": activities, "observations": observations,
+        "insights": insights, "photos": photos, "pending": pending, "vital_difference": vital_difference,
+        "review_from": review_from, "pending_refresh_url": pending_refresh_url,
+        "review_storage_key": f"notebook-review-return:{user.pk}:{target_date.isoformat()}:{review_from}",
+        "photo_publish_only": photo_publish_only,
+        "can_publish_photo": can_photo_publish and bool(notebook)
+                              and notebook.notebook_status != Notebook.Status.PUBLISHED,
+        "publication_blocked": bool(notebook and notebook.notebook_status == Notebook.Status.PUBLISHED),
+        "publication_preview_available": bool(notebook),
+        "public_display_error": public_display_error,
+        "saved_display": saved_display if notebook and notebook.notebook_status == Notebook.Status.PUBLISHED else None,
+        "public_health": public_health, "public_baths": public_baths,
+        "public_meals": public_meals, "public_water": public_water,
+        "public_observations": public_observations, "public_insights": public_insights,
+        "public_photos": public_photos,
+        "can_create": _can(request, "NOTEBOOK_MANAGE", "create"),
+        "can_edit": _can(request, "NOTEBOOK_MANAGE", "edit"),
+        "can_confirm": _can(request, "NOTEBOOK_MANAGE", "confirm"),
+    })
+
+
+@require_http_methods(["GET"])
+def notebook_photo_image(request, relation_id):
+    if not getattr(getattr(request, "user", None), "is_authenticated", False) or not _can(
+        request, "PHOTO_PUBLISH", "publish"
+    ):
+        raise PermissionDenied("写真公開判断の対象画像を参照する権限がありません。")
+    relation = get_object_or_404(
+        NotebookPhotoRelation.objects.select_related("notebook", "photo"), pk=relation_id
+    )
+    notebook = relation.notebook
+    photo = relation.photo
+    if (timezone.localdate(photo.captured_at or photo.created_at) != notebook.target_date
+            or not PhotoFacilityUserRelation.objects.filter(
+                photo_id=photo.pk, facility_user_id=notebook.facility_user_id
+            ).exists()):
+        raise Http404("写真がありません。")
+    try:
+        response = FileResponse(photo.file_reference.open("rb"), content_type=(
+            "image/png" if photo.file_reference.name.lower().endswith(".png") else "image/jpeg"
+        ))
+    except (OSError, ValueError) as exc:
+        raise Http404("写真ファイルがありません。") from exc
+    response["Cache-Control"] = "private, no-store, max-age=0"
+    response["Pragma"] = "no-cache"
+    response["X-Content-Type-Options"] = "nosniff"
+    response["Cross-Origin-Resource-Policy"] = "same-origin"
+    response["Content-Disposition"] = content_disposition_header(False, f"photo-{photo.pk}")
+    return response
 
 
 @require_POST

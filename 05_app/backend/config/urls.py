@@ -46,6 +46,7 @@ from core.views import (
     activity_observation_list,
     photo_list,
     photo_image,
+    notebook_photo_image,
     visit_schedule,
     facility_calendar_exceptions,
     bath_slot_settings,
@@ -53,10 +54,15 @@ from core.views import (
     bath_plan_day,
     bath_record_list,
     bath_record_detail,
+    notebook_list,
+    notebook_detail,
 )
 
 
 urlpatterns = [
+    path("staff/notebooks/", notebook_list, name="notebook-list"),
+    path("staff/notebooks/<int:facility_user_id>/", notebook_detail, name="notebook-detail"),
+    path("staff/notebook-photos/<int:relation_id>/image/", notebook_photo_image, name="notebook-photo-image"),
     path("staff/login/", staff_login, name="staff-login"),
     path("staff/", staff_home, name="staff-home"),
     path("staff/today/", today_facility_users, name="today-facility-users"),

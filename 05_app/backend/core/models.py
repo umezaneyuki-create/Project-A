@@ -1466,6 +1466,109 @@ class PhotoFacilityUserRelation(models.Model):
         ]
 
 
+class Notebook(TimestampedModel):
+    """No.26: one staff-created family notebook per facility user and day."""
+
+    class Status(models.TextChoices):
+        DRAFT = "下書き", "下書き"
+        CONFIRMED = "確認済み", "確認済み"
+        PUBLISHED = "公開済み", "公開済み"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="連絡帳ID")
+    facility_user = models.ForeignKey(
+        FacilityUser, on_delete=models.PROTECT, related_name="notebooks", verbose_name="施設利用者ID"
+    )
+    target_date = models.DateField(verbose_name="対象日")
+    body = models.TextField(verbose_name="本文")
+    notebook_status = models.CharField(
+        max_length=4, choices=Status, default=Status.DRAFT, verbose_name="連絡帳状態"
+    )
+    confirmer = models.ForeignKey(
+        "SystemUser", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="confirmed_notebooks", verbose_name="確認職員ID",
+    )
+    confirmed_at = models.DateTimeField(null=True, blank=True, verbose_name="確認日時")
+    confirmed_temperature = models.DecimalField(
+        max_digits=5, decimal_places=1, null=True, blank=True, verbose_name="確認時確定体温"
+    )
+    confirmed_systolic_blood_pressure = models.PositiveIntegerField(
+        null=True, blank=True, verbose_name="確認時確定収縮期血圧"
+    )
+    confirmed_diastolic_blood_pressure = models.PositiveIntegerField(
+        null=True, blank=True, verbose_name="確認時確定拡張期血圧"
+    )
+    confirmed_pulse = models.PositiveIntegerField(null=True, blank=True, verbose_name="確認時確定脈拍")
+    confirmed_oxygen_saturation = models.PositiveSmallIntegerField(
+        null=True, blank=True, verbose_name="確認時確定酸素飽和度"
+    )
+
+    class Meta:
+        verbose_name = "連絡帳"
+        verbose_name_plural = "連絡帳"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("facility_user", "target_date"), name="core_notebook_user_day_uniq"
+            ),
+            models.CheckConstraint(
+                condition=Q(body__regex=r"[^[:space:]]"), name="core_notebook_body_nonblank"
+            ),
+            models.CheckConstraint(
+                condition=Q(notebook_status__in=("下書き", "確認済み", "公開済み")),
+                name="core_notebook_status_values",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(notebook_status="下書き", confirmer__isnull=True, confirmed_at__isnull=True)
+                    | Q(notebook_status__in=("確認済み", "公開済み"),
+                        confirmer__isnull=False, confirmed_at__isnull=False)
+                ),
+                name="core_notebook_confirmation_fields",
+            ),
+            models.CheckConstraint(
+                condition=(Q(confirmed_systolic_blood_pressure__isnull=True,
+                             confirmed_diastolic_blood_pressure__isnull=True)
+                           | Q(confirmed_systolic_blood_pressure__isnull=False,
+                               confirmed_diastolic_blood_pressure__isnull=False)),
+                name="core_notebook_confirmed_bp_pair",
+            ),
+            models.CheckConstraint(
+                condition=Q(confirmed_oxygen_saturation__isnull=True)
+                | Q(confirmed_oxygen_saturation__lte=100),
+                name="core_notebook_confirmed_spo2_max",
+            ),
+        ]
+
+
+class NotebookPhotoRelation(models.Model):
+    """No.27: per-notebook publication state for an existing No.24 photo."""
+
+    class PublishStatus(models.TextChoices):
+        PUBLISHED = "公開", "公開"
+        PRIVATE = "非公開", "非公開"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="連絡帳写真関連ID")
+    notebook = models.ForeignKey(
+        Notebook, on_delete=models.PROTECT, related_name="photo_relations", verbose_name="連絡帳ID"
+    )
+    photo = models.ForeignKey(
+        Photo, on_delete=models.PROTECT, related_name="notebook_relations", verbose_name="写真ID"
+    )
+    publish_status = models.CharField(
+        max_length=3, choices=PublishStatus, default=PublishStatus.PRIVATE, verbose_name="公開状態"
+    )
+
+    class Meta:
+        verbose_name = "連絡帳－写真関連"
+        verbose_name_plural = "連絡帳－写真関連"
+        constraints = [
+            models.UniqueConstraint(fields=("notebook", "photo"), name="core_notebook_photo_uniq"),
+            models.CheckConstraint(
+                condition=Q(publish_status__in=("公開", "非公開")),
+                name="core_notebook_photo_publish_values",
+            ),
+        ]
+
+
 class MealRecord(TimestampedModel):
     """No.19: facility-user intake record for one No.8 meal menu."""
 

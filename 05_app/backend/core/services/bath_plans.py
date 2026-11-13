@@ -12,6 +12,7 @@ from core.models import (
     OperationHistory, SystemUser, VisitPlanChange,
 )
 from core.services.facility_user_management import applicable_weekly_plan
+from core.services.notebooks import lock_notebook_publication_day
 from core.services.staff_permissions import has_staff_permission
 from core.services.visit_schedule import derive_daily_visit
 
@@ -29,6 +30,7 @@ def lock_day(target_date):
     """Use the same transaction lock as No.31 so closure and No.10 serialize."""
     if connection.vendor != "postgresql":
         raise BathPlanError("日別入浴予定の排他制御を利用できません。")
+    lock_notebook_publication_day(target_date)
     with connection.cursor() as cursor:
         cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [f"{DAY_LOCK_PREFIX}{target_date.isoformat()}"])
 
@@ -315,6 +317,7 @@ def release_user_assignment(target_date, facility_user, *, actor, reason):
     """Clear today's No.10 user assignment after an approved No.9 change."""
     if target_date != timezone.localdate():
         return 0
+    lock_day(target_date)
     rows = list(BathPlan.objects.select_for_update().select_related("bath_slot").filter(
         target_date=target_date, facility_user=facility_user,
     ).order_by("pk"))
@@ -333,6 +336,7 @@ def release_user_assignment(target_date, facility_user, *, actor, reason):
 
 
 def delete_day_plans_for_closure(target_date, *, actor, reason="当日緊急休業化に伴う削除"):
+    lock_day(target_date)
     rows = list(BathPlan.objects.select_for_update().select_related("bath_slot").filter(
         target_date=target_date,
     ).order_by("pk"))

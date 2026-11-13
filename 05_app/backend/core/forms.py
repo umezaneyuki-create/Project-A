@@ -57,6 +57,16 @@ class TemporaryPasswordChangeForm(forms.Form):
         return cleaned_data
 
 
+class NotebookBodyForm(forms.Form):
+    body = forms.CharField(label="連絡帳本文", strip=False, widget=forms.Textarea(attrs={"rows": 8}))
+
+    def clean_body(self):
+        body = self.cleaned_data["body"]
+        if not body.strip():
+            raise forms.ValidationError("連絡帳本文を入力してください。")
+        return body
+
+
 class StaffAccountListForm(forms.Form):
     full_name = forms.CharField(required=False, label="氏名", strip=True)
     name_kana = forms.CharField(required=False, label="氏名カナ", strip=True)

@@ -4,7 +4,6 @@ from datetime import date
 from hashlib import sha256
 from uuid import uuid4
 
-from django.apps import apps
 from django.core import signing
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models import Max
@@ -12,6 +11,7 @@ from django.utils import timezone
 
 from core.models import FacilityCalendar, FacilityUser, MealMenu, OperationHistory, OtherRecord, SystemSetting, SystemUser
 from core.services.facility_user_management import derive_facility_user_status
+from core.services.notebooks import lock_notebook_publication_day, require_notebook_delete_allowed
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -169,6 +169,10 @@ def _decode(request, token, operation, record_id=None):
 
 
 def _lock_and_get_record(payload):
+    record_hint = OtherRecord.objects.filter(pk=payload["record_id"]).values_list("created_at", flat=True).first()
+    if record_hint is None:
+        raise InsightOperationError("対象記録を確認できません。")
+    lock_notebook_publication_day(timezone.localdate(record_hint))
     try:
         record = OtherRecord.objects.select_for_update().get(pk=payload["record_id"])
     except OtherRecord.DoesNotExist as exc:
@@ -203,6 +207,7 @@ def create_insight(request, *, token, record_category, meal_menu_id, content):
     _require_postgres()
     try:
         with transaction.atomic():
+            lock_notebook_publication_day(timezone.localdate())
             actor = _actor(request, record_category, "create")
             _lock("insight-request:" + payload["nonce"])
             if _nonce_seen(payload["nonce"]):
@@ -327,22 +332,11 @@ def change_insight_publication(request, *, record_id, token, publish_status):
 
 
 def _require_no_notebook_impact_clear(record):
-    """Block removal if a future No.26 row is present before its state guard exists."""
-    try:
-        record_date = timezone.localdate(record.created_at)
-        for model in apps.get_models():
-            if str(model._meta.verbose_name) != "連絡帳":
-                continue
-            fields = {field.name for field in model._meta.get_fields() if getattr(field, "concrete", False)}
-            if not {"facility_user", "target_date"}.issubset(fields):
-                raise InsightOperationError("No.26との影響を確認できないため、削除を保留しました。")
-            if model._base_manager.filter(facility_user_id=record.facility_user_id,
-                                          target_date=record_date).exists():
-                raise InsightOperationError("No.26の状態別影響確認が未接続のため、削除を保留しました。")
-    except InsightOperationError:
-        raise
-    except Exception as exc:
-        raise InsightOperationError("No.26との影響を確認できないため、削除を保留しました。") from exc
+    return require_notebook_delete_allowed(
+        facility_user_id=record.facility_user_id,
+        target_date=timezone.localdate(record.created_at),
+        error_type=InsightOperationError,
+    )
 
 
 def delete_insight(request, *, record_id, token, reason):
@@ -357,10 +351,10 @@ def delete_insight(request, *, record_id, token, reason):
             if _nonce_seen(payload["nonce"]):
                 raise InsightOperationError("この削除操作はすでに処理されています。")
             record = _lock_and_get_record(payload)
-            _require_no_notebook_impact_clear(record)
+            notebook_state = _require_no_notebook_impact_clear(record)
             _write_history(record_id=record.pk, actor=actor, operation=OperationHistory.OperationType.DELETE,
                            before=_snapshot(record), after=None, nonce=payload["nonce"],
-                           extra={"reason": reason.strip()})
+                           extra={"reason": reason.strip(), "notebook_state": notebook_state})
             record.delete()
     except InsightOperationError:
         raise

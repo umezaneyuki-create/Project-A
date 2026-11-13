@@ -4,13 +4,13 @@ from datetime import date
 from hashlib import sha256
 from uuid import uuid4
 
-from django.apps import apps
 from django.core import signing
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.utils import timezone
 
 from core.models import FacilityCalendar, FacilityUser, MealMenu, MealRecord, OperationHistory, SystemSetting, SystemUser
 from core.services.facility_user_management import derive_facility_user_status
+from core.services.notebooks import lock_notebook_publication_day, require_notebook_delete_allowed
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -120,6 +120,11 @@ def _nonce_seen(nonce):
 
 
 def _record_from_payload(payload, *, lock=False):
+    if lock:
+        target_date = MealMenu.objects.filter(pk=payload["meal_menu_id"]).values_list("target_date", flat=True).first()
+        if target_date is None:
+            raise MealRecordOperationError("対象メニューを確認できません。")
+        lock_notebook_publication_day(target_date)
     qs = MealRecord.objects.select_related("facility_user", "meal_menu")
     if lock:
         qs = qs.select_for_update()
@@ -144,6 +149,10 @@ def create_meal_record(request, *, token, main_portion, side_portion, special_no
     _require_postgres()
     try:
         with transaction.atomic():
+            menu_date = MealMenu.objects.filter(pk=payload["meal_menu_id"]).values_list("target_date", flat=True).first()
+            if menu_date is None:
+                raise MealRecordOperationError("対象メニューを確認できません。")
+            lock_notebook_publication_day(menu_date)
             actor = _require_actor(request, "create")
             _lock("meal-record-request:" + payload["nonce"])
             if _nonce_seen(payload["nonce"]):
@@ -234,6 +243,12 @@ def confirm_meal_record(request, *, record_id, token, confirmation_comment=""):
     _require_postgres()
     try:
         with transaction.atomic():
+            menu_date = MealMenu.objects.filter(pk=payload["meal_menu_id"]).values_list(
+                "target_date", flat=True
+            ).first()
+            if menu_date is None:
+                raise MealRecordOperationError("食事記録の対象日を確認できません。")
+            lock_notebook_publication_day(menu_date)
             actor = _require_actor(request, "confirm")
             _lock("meal-record-request:" + payload["nonce"])
             if _nonce_seen(payload["nonce"]):
@@ -336,10 +351,11 @@ def delete_meal_record(request, *, record_id, token, reason, confirmed):
             if _nonce_seen(payload["nonce"]):
                 raise MealRecordOperationError("この削除操作はすでに処理されています。")
             record = _record_from_payload(payload, lock=True)
-            _require_notebook_impact_clear(record)
+            notebook_state = _require_notebook_impact_clear(record)
             before = _snapshot(record)
             _write_history(record_id=record.pk, actor=actor, operation=OperationHistory.OperationType.DELETE,
-                           before=before, after=None, nonce=payload["nonce"], extra={"reason": reason.strip()})
+                           before=before, after=None, nonce=payload["nonce"],
+                           extra={"reason": reason.strip(), "notebook_state": notebook_state})
             record.delete()
     except MealRecordOperationError:
         raise
@@ -348,28 +364,12 @@ def delete_meal_record(request, *, record_id, token, reason, confirmed):
 
 
 def _require_notebook_impact_clear(record):
-    """Fail closed if a future No.26 model is installed before its state rules are wired.
-
-    No.26 is not part of the current schema. Once introduced, a matching notebook
-    makes deletion unavailable until state-specific impact handling is implemented.
-    """
-    try:
-        for model in apps.get_models():
-            if str(model._meta.verbose_name) != "連絡帳":
-                continue
-            fields = {field.name for field in model._meta.get_fields() if getattr(field, "concrete", False)}
-            if not {"facility_user", "target_date"}.issubset(fields):
-                raise MealRecordOperationError("No.26との影響を確認できないため、削除を保留しました。")
-            exists = model._base_manager.filter(
-                facility_user_id=record.facility_user_id,
-                target_date=record.meal_menu.target_date,
-            ).exists()
-            if exists:
-                raise MealRecordOperationError("No.26との影響状態別確認が未接続のため、削除を保留しました。")
-    except MealRecordOperationError:
-        raise
-    except Exception as exc:
-        raise MealRecordOperationError("No.26との影響を確認できないため、削除を保留しました。") from exc
+    """Preserve the current confirmation flow and block reviewed notebooks."""
+    return require_notebook_delete_allowed(
+        facility_user_id=record.facility_user_id,
+        target_date=record.meal_menu.target_date,
+        error_type=MealRecordOperationError,
+    )
 
 
 def list_meal_record_rows(target_date, *, include_records):

@@ -1,4 +1,4 @@
-"""Private No.24 photo and No.25 tagging operations."""
+"""No.24 photo, No.25 tagging, and No.27 publication operations."""
 
 from hashlib import sha256
 import warnings
@@ -12,7 +12,19 @@ from django.db.models.deletion import ProtectedError
 from django.utils import timezone
 from PIL import Image, UnidentifiedImageError
 
-from core.models import BathRecord, FacilityCalendar, FacilityUser, OperationHistory, Photo, PhotoFacilityUserRelation, SystemUser
+from core.models import (
+    BathRecord, FacilityCalendar, FacilityUser, NotebookPhotoRelation,
+    OperationHistory, Photo, PhotoFacilityUserRelation, SystemUser,
+)
+from core.services.notebooks import (
+    lock_notebook_publication_day,
+    NotebookOperationError,
+    _notebook_key,
+    add_notebook_relation_for_tag,
+    require_notebook_delete_allowed,
+    remove_notebook_relation_for_tag,
+    remove_private_relations_for_photo,
+)
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -200,6 +212,8 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
     photo = None
     try:
         with transaction.atomic():
+            photo_date = timezone.localdate(captured_at) if captured_at is not None else timezone.localdate()
+            lock_notebook_publication_day(photo_date)
             actor = _actor(request, "create")
             _lock("photo-request:" + payload["nonce"])
             if _nonce_seen(payload["nonce"]):
@@ -225,7 +239,6 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
             users = list(FacilityUser.objects.select_for_update().filter(pk__in=facility_user_ids).order_by("pk"))
             if len(users) != len(facility_user_ids):
                 raise PhotoOperationError("関連利用者を確認できません。")
-            photo_date = timezone.localdate(captured_at) if captured_at is not None else timezone.localdate()
             if users and photo_date == timezone.localdate() and FacilityCalendar.objects.filter(
                     target_date=photo_date, day_type=FacilityCalendar.DayType.CLOSED).exists():
                 raise PhotoOperationError("施設が当日休業のため、利用者に関連付けた写真を登録できません。")
@@ -247,6 +260,7 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
                          operation=OperationHistory.OperationType.RELATION_ADD, before=None,
                          after={"photo_id": photo.pk, "facility_user_id": tag.facility_user_id},
                          nonce=payload["nonce"])
+                add_notebook_relation_for_tag(tag, actor=actor)
         return photo
     except Exception as exc:
         if stored_name:
@@ -256,7 +270,8 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
                 pass
         if isinstance(exc, PhotoOperationError):
             raise
-        if isinstance(exc, (DatabaseError, IntegrityError, OSError, ValueError, ValidationError)):
+        if isinstance(exc, (DatabaseError, IntegrityError, OSError, ValueError, ValidationError,
+                            NotebookOperationError)):
             raise PhotoOperationError(
                 "写真・利用者関連・操作履歴を保存できませんでした。変更は取り消されました。"
             ) from exc
@@ -264,6 +279,10 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
 
 
 def _locked_photo(payload):
+    photo_hint = Photo.objects.filter(pk=payload["photo_id"]).values("captured_at", "created_at").first()
+    if photo_hint is None:
+        raise PhotoOperationError("対象写真を確認できません。")
+    lock_notebook_publication_day(timezone.localdate(photo_hint["captured_at"] or photo_hint["created_at"]))
     try:
         photo = Photo.objects.select_for_update().get(pk=payload["photo_id"])
     except Photo.DoesNotExist as exc:
@@ -359,6 +378,10 @@ def add_photo_tag(request, *, photo_id, token, facility_user_id):
             _history(entity=PHOTO_TAG_ENTITY, record_id=tag.pk, actor=actor,
                      operation=OperationHistory.OperationType.RELATION_ADD, before=None,
                      after={"photo_id": photo.pk, "facility_user_id": user.pk}, nonce=payload["nonce"])
+            try:
+                add_notebook_relation_for_tag(tag, actor=actor)
+            except NotebookOperationError as exc:
+                raise PhotoOperationError(str(exc)) from exc
             return tag
     except PhotoOperationError:
         raise
@@ -379,8 +402,11 @@ def remove_photo_tag(request, *, photo_id, tag_id, token):
                 raise PhotoOperationError("このタグ解除操作はすでに処理されています。")
             photo = _locked_photo(payload)
             _require_published_permissions(request, photo.pk)
-            _find_no27_tag_conflict(photo.pk)
             tag = PhotoFacilityUserRelation.objects.select_for_update().get(pk=tag_id, photo=photo)
+            try:
+                remove_notebook_relation_for_tag(tag, actor=actor)
+            except NotebookOperationError as exc:
+                raise PhotoOperationError(str(exc)) from exc
             before = {"photo_id": photo.pk, "facility_user_id": tag.facility_user_id}
             _history(entity=PHOTO_TAG_ENTITY, record_id=tag.pk, actor=actor,
                      operation=OperationHistory.OperationType.RELATION_DELETE, before=before,
@@ -390,6 +416,75 @@ def remove_photo_tag(request, *, photo_id, tag_id, token):
         raise
     except (PhotoFacilityUserRelation.DoesNotExist, ValueError, DatabaseError) as exc:
         raise PhotoOperationError("写真タグを解除できませんでした。再読み込みしてください。") from exc
+
+
+def set_notebook_photo_publication(request, *, relation_id, facility_user_id, target_date,
+                                  publish_status, expected_status):
+    """Change one No.27 publication state without widening photo or notebook access."""
+    _require_postgres()
+    if publish_status not in NotebookPhotoRelation.PublishStatus.values:
+        raise PhotoOperationError("写真の公開状態を確認してください。")
+    if expected_status not in NotebookPhotoRelation.PublishStatus.values:
+        raise PhotoOperationError("画面が古いか、写真の公開状態を確認できません。再読み込みしてください。")
+    if not has_staff_permission(request, "PHOTO_PUBLISH", "publish"):
+        raise PhotoOperationError("連絡帳写真の公開権限がありません。")
+    try:
+        with transaction.atomic():
+            relation_hint = NotebookPhotoRelation.objects.select_related("notebook").filter(
+                pk=relation_id
+            ).first()
+            if relation_hint is None:
+                raise PhotoOperationError("対象の連絡帳写真がありません。")
+            notebook_hint = relation_hint.notebook
+            lock_notebook_publication_day(notebook_hint.target_date)
+            tag = PhotoFacilityUserRelation.objects.select_for_update().filter(
+                photo_id=relation_hint.photo_id,
+                facility_user_id=notebook_hint.facility_user_id,
+            ).first()
+            if tag is None:
+                raise PhotoOperationError("写真の利用者タグまたは対象日が連絡帳と一致しません。")
+            lock_key = _notebook_key(notebook_hint.facility_user_id, notebook_hint.target_date)
+            _lock(lock_key)
+            _lock(lock_key + f":photo:{relation_hint.photo_id}")
+            relation = (NotebookPhotoRelation.objects.select_for_update()
+                        .select_related("notebook", "photo").get(pk=relation_id))
+            notebook = relation.notebook
+            if notebook.facility_user_id != int(facility_user_id) or notebook.target_date != target_date:
+                raise PhotoOperationError("対象の連絡帳写真がありません。")
+            if not has_staff_permission(request, "PHOTO_PUBLISH", "publish"):
+                raise PhotoOperationError("連絡帳写真の公開権限がありません。")
+            if notebook.notebook_status == "公開済み":
+                raise PhotoOperationError("公開済み連絡帳の写真変更は通常操作では行えません。")
+            if relation.publish_status != expected_status:
+                raise PhotoOperationError("写真の公開状態が別の操作で変更されています。再読み込みしてください。")
+            photo_date = timezone.localdate(relation.photo.captured_at or relation.photo.created_at)
+            if photo_date != notebook.target_date or tag.facility_user_id != notebook.facility_user_id:
+                raise PhotoOperationError("写真の利用者タグまたは対象日が連絡帳と一致しません。")
+            if relation.publish_status == publish_status:
+                return relation
+            try:
+                actor = SystemUser.objects.get(
+                    pk=request.user.pk, account_type=SystemUser.AccountType.STAFF
+                )
+            except (AttributeError, SystemUser.DoesNotExist) as exc:
+                raise PhotoOperationError("公開操作職員を確認できません。") from exc
+            before = {"notebook_id": notebook.pk, "photo_id": relation.photo_id,
+                      "publish_status": relation.publish_status}
+            relation.publish_status = publish_status
+            relation.save(update_fields=("publish_status",))
+            _history(
+                entity="No.27", record_id=relation.pk, actor=actor,
+                operation=OperationHistory.OperationType.STATUS_CHANGE,
+                before=before,
+                after={**before, "publish_status": relation.publish_status},
+                nonce=uuid4().hex,
+                extra={"source": "A2-2連絡帳写真公開状態変更"},
+            )
+            return relation
+    except PhotoOperationError:
+        raise
+    except (NotebookPhotoRelation.DoesNotExist, DatabaseError) as exc:
+        raise PhotoOperationError("写真公開状態と操作履歴を保存できませんでした。変更は取り消されました。") from exc
 
 
 def delete_photo(request, *, photo_id, token, reason):
@@ -407,6 +502,22 @@ def delete_photo(request, *, photo_id, token, reason):
             _require_published_permissions(request, photo.pk, deleting=True)
             _find_no27_tag_conflict(photo.pk)
             tags = list(PhotoFacilityUserRelation.objects.select_for_update().filter(photo=photo).order_by("pk"))
+            photo_date = timezone.localdate(photo.captured_at or photo.created_at)
+            for tag in tags:
+                try:
+                    require_notebook_delete_allowed(
+                        facility_user_id=tag.facility_user_id,
+                        target_date=photo_date,
+                        error_type=PhotoOperationError,
+                    )
+                except PhotoOperationError:
+                    raise
+                except Exception as exc:
+                    raise PhotoOperationError("連絡帳への影響を確認できないため写真削除を保留しました。") from exc
+            try:
+                remove_private_relations_for_photo(photo, actor=actor)
+            except NotebookOperationError as exc:
+                raise PhotoOperationError(str(exc)) from exc
             before = _snapshot(photo)
             before["related_count"] = len(tags)
             before["related_users"] = [tag.facility_user_id for tag in tags]

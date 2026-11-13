@@ -19,6 +19,7 @@ from core.models import (
     SystemUser,
 )
 from core.services.facility_user_management import derive_facility_user_status
+from core.services.notebooks import lock_notebook_publication_day, require_notebook_delete_allowed
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -111,6 +112,14 @@ def _request_lock_key(nonce):
     return int.from_bytes(sha256(nonce.encode("ascii")).digest()[:8], "big", signed=True)
 
 
+def _lock_publication_day_for_record(health_record_id):
+    target_date = HealthRecord.objects.filter(pk=health_record_id).values_list("target_date", flat=True).first()
+    if target_date is None:
+        raise HealthRecordOperationError("対象の健康記録がありません。")
+    lock_notebook_publication_day(target_date)
+    return target_date
+
+
 def _write_history(*, entity, record_id, actor, after, request_nonce):
     OperationHistory.objects.create(
         target_entity=entity,
@@ -137,6 +146,7 @@ def register_health_measurement(request, facility_user_id, target_date, values, 
 
     try:
         with transaction.atomic():
+            lock_notebook_publication_day(target_date)
             actor = _actor_for(request)
             with connection.cursor() as cursor:
                 cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_request_lock_key(payload["nonce"])])
@@ -346,6 +356,7 @@ def adopt_health_measurement(request, *, health_record_id, measurement_id, group
         raise HealthRecordOperationError("採用操作を安全に実行できません。")
     try:
         with transaction.atomic():
+            _lock_publication_day_for_record(health_record_id)
             actor = _adoption_actor(request)
             with connection.cursor() as cursor:
                 cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_request_lock_key(payload["nonce"])])
@@ -429,6 +440,14 @@ def bulk_adopt_health_measurements(request, selections):
         raise HealthRecordOperationError("一括確認に必要なDB機能を利用できません。")
     try:
         with transaction.atomic():
+            health_rows = list(HealthRecord.objects.filter(
+                pk__in=[item[0] for item in parsed]
+            ).values_list("pk", "target_date"))
+            if len(health_rows) != len({item[0] for item in parsed}):
+                raise HealthRecordOperationError("一括確認する健康記録を確認できません。")
+            target_dates = sorted({target_date for _record_id, target_date in health_rows})
+            for target_date in target_dates:
+                lock_notebook_publication_day(target_date)
             with connection.cursor() as cursor:
                 cursor.execute("SELECT pg_advisory_xact_lock(%s)", [HEALTH_THRESHOLD_LOCK_ID])
             for _record_id, _measurement_id, _group, payload in parsed:
@@ -558,6 +577,7 @@ def _lock_health_operation(request, payload, *, health_record_id, measurement_id
     if connection.vendor != "postgresql":
         raise HealthRecordOperationError("安全な健康記録操作に必要なDB機能を利用できません。")
     actor = _require_operation_permission(request, permission)
+    _lock_publication_day_for_record(health_record_id)
     with connection.cursor() as cursor:
         cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_request_lock_key(payload["nonce"])])
     used = (OperationHistory.objects.filter(change_details__request_nonce=payload["nonce"]).exists()
@@ -712,6 +732,11 @@ def delete_health_measurement(request, *, health_record_id, measurement_id, toke
         with transaction.atomic():
             actor, record, measurement = _lock_health_operation(
                 request, payload, health_record_id=health_record_id, measurement_id=measurement_id, permission="delete")
+            notebook_state = require_notebook_delete_allowed(
+                facility_user_id=record.facility_user_id,
+                target_date=record.target_date,
+                error_type=HealthRecordOperationError,
+            )
             if any(getattr(record, config["source"] + "_id") == measurement.pk for config in ADOPTION_GROUPS.values()):
                 raise HealthRecordOperationError("確定値の採用元として参照中の測定値は削除できません。先に置換または解除してください。")
             if measurement.adopted_history:
@@ -721,7 +746,8 @@ def delete_health_measurement(request, *, health_record_id, measurement_id, toke
                 target_entity=HEALTH_MEASUREMENT_ENTITY, target_record_id=str(measurement.pk),
                 operation_type=OperationHistory.OperationType.DELETE,
                 actor_type=OperationHistory.ActorType.SYSTEM_USER, actor=actor, operated_at=timezone.now(),
-                change_details={"before": before, "after": None, "reason": reason.strip(), "request_nonce": payload["nonce"]},
+                change_details={"before": before, "after": None, "reason": reason.strip(),
+                                "notebook_state": notebook_state, "request_nonce": payload["nonce"]},
             )
             measurement.delete()
     except (HealthRecord.DoesNotExist, HealthMeasurementRecord.DoesNotExist) as exc:
@@ -738,6 +764,11 @@ def delete_empty_health_record(request, *, health_record_id, token, reason):
         with transaction.atomic():
             actor, record, _ = _lock_health_operation(
                 request, payload, health_record_id=health_record_id, permission="delete")
+            notebook_state = require_notebook_delete_allowed(
+                facility_user_id=record.facility_user_id,
+                target_date=record.target_date,
+                error_type=HealthRecordOperationError,
+            )
             if record.measurements.exists():
                 raise HealthRecordOperationError("No.17測定記録が残るNo.16は削除できません。")
             if any(getattr(record, field) is not None for field in (
@@ -757,7 +788,8 @@ def delete_empty_health_record(request, *, health_record_id, token, reason):
                 target_entity=HEALTH_RECORD_ENTITY, target_record_id=str(record.pk),
                 operation_type=OperationHistory.OperationType.DELETE,
                 actor_type=OperationHistory.ActorType.SYSTEM_USER, actor=actor, operated_at=timezone.now(),
-                change_details={"before": before, "after": None, "reason": reason.strip(), "request_nonce": payload["nonce"]},
+                change_details={"before": before, "after": None, "reason": reason.strip(),
+                                "notebook_state": notebook_state, "request_nonce": payload["nonce"]},
             )
             record.delete()
     except HealthRecord.DoesNotExist as exc:

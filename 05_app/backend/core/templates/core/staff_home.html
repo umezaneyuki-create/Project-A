@@ -35,6 +35,7 @@
       {% if can_access_calendar_exceptions %}<p><a href="{% url 'facility-calendar-exceptions' %}">臨時営業・休業日設定</a></p>{% endif %}
       {% if can_access_activity_observations %}<p><a href="{% url 'activity-observation-list' %}">活動観察記録</a></p>{% endif %}
       {% if can_access_photos %}<p><a href="{% url 'photo-list' %}">写真管理</a></p>{% endif %}
+      {% if can_access_notebooks %}<p><a href="{% url 'notebook-list' %}">連絡帳一覧・進捗管理</a></p>{% endif %}
     </nav>
     <form method="post" action="{% url 'staff-logout' %}">
       {% csrf_token %}

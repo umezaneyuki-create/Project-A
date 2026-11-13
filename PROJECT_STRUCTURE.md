@@ -105,6 +105,7 @@ C:\Project A\
 │           │   ├── meal_menu_ai_interface.py # AI読取の型と未実装接続口
 │           │   ├── meal_records.py
 │           │   ├── insight_records.py
+│           │   ├── notebooks.py
 │           │   └── photos.py
 │           └── templates/
 │               └── core/
@@ -132,7 +133,9 @@ C:\Project A\
 │                   ├── activity_master_edit.html
 │                   ├── activity_master_order.html
 │                   ├── activity_plan_calendar.html
-│                   └── photo_list.html
+│                   ├── photo_list.html
+│                   ├── notebook_list.html
+│                   └── notebook_detail.html
 │
 ├── 99_chat-archive/                  # 過去チャット・検討記録（複数のMarkdown）
 │   ├── 23〜51_*                      # 要件・データモデル・権限・認証等の作業記録
@@ -169,6 +172,8 @@ C:\Project A\
 
 現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・5・6・7・8・16・17・19・20・21・23・24・25・29・30・31・32・37・38の物理モデル、初回セットアップ、職員向け共通権限判定・認証・セッション、認証情報の発行・失効、A-4職員管理、施設営業・水分換算・健康基準値設定、施設利用者一覧・登録・詳細、No.37初回曜日設定、No.4利用開始日登録、A-1本日の利用者一覧・水分記録・健康測定、食事メニュー・食事記録・気づき記録、第16作業単位16-1の活動マスタ、16-2の活動予定・A-3カレンダー、16-3の活動記録・A-1専用画面、16-4の活動観察記録、第17作業単位の写真・タグ・非公開画像取得（`core/models.py`、`core/services/activity_master.py`、`core/services/activity_plans.py`、`core/services/activity_records.py`、`core/services/photos.py`、`core/templates/core/activity_master_*.html`、`core/templates/core/activity_plan_calendar.html`、`core/templates/core/activity_record_list.html`、`core/templates/core/photo_list.html`）が`05_app/backend/`にあります。第14・15・16作業単位はユーザー正式完了承認済みです。16-1は新規13件を含む全280件、16-2は新規11件を含む全291件のPostgreSQL隔離テストに成功しました。16-3は2026-11-09に正式完了承認済みです。17は写真・タグ・非公開画像取得を実装し、新規14件を含む全338件のPostgreSQL隔離テストに成功、設計レビュー・ユーザー正式完了承認待ちです。15-3ではNo.23を追加し既存240件を含む267件のテストに成功し、15-3および第15作業単位全体は2026-11-08に正式完了承認済みです。No.26状態別削除影響確認は第22作業単位に引き継ぎます。No.37既存版の変更・訂正、No.31管理、No.39／40祝日取込、No.32の他設定、No.4の休止・再開・終了、その他の業務画面・業務機能は後続工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。
 
+
+第22作業単位では22-1（DEC-155）・22-2（DEC-157）・22-3（DEC-160）の各区分が2026-11-13までに正式完了しました。22-3ではA2-2にNo.27公開切替・公開対象確認を追加し、`core/services/photos.py`・`core/services/notebooks.py`および`staff/notebook-photos/<relation_id>/image/`を利用します。公開処理は手動操作に接続し、定時実行には接続していません。DEC-159のC01補完により、公開時点の可変掲載情報をNo.29既存変更内容JSONへ版付きで保存し、公開後は保存値だけを表示します。欠損・破損時は元記録で代替せず表示を停止します。PostgreSQL隔離回帰555件成功、失敗0件、スキップ0件を受けて設計レビュー合格・正式完了承認済みです。第22作業単位全体は2026-11-13に正式完了承認済み（DEC-161）。次の検討対象は第23作業単位の最小実装計画で、23・24の実装着手は未承認。旧公開データ件数は未確認で、開発DB `project_a_dev` に`core_notebook`テーブルがありません。23の共通例外訂正と24の家族・本人向け表示は未実装、23・24は実装着手未承認です。Project A全体は未完了です。
 
 ## AI連携接続口（第20作業単位20-3）
 

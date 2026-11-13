@@ -14,6 +14,7 @@ from django.core.exceptions import ValidationError
 from django.db import DatabaseError, IntegrityError, connection, transaction
 
 from core.models import MealMenu, MealMenuSource, OperationHistory, SystemUser
+from core.services.notebooks import lock_notebook_publication_day
 from core.services.meal_menus import MealMenuOperationError, _has_registered_references, _snapshot as _menu_snapshot, _write_history as _write_menu_history
 from core.services.meal_menu_sources import ENTITY as SOURCE_ENTITY, _write_history as _write_source_history
 from core.services.staff_permissions import has_staff_permission
@@ -456,6 +457,9 @@ def commit_import(request, *, token, can_edit):
         if len(raw_content) > MAX_CSV_BYTES:
             raise MealMenuCSVImportError("取込中のCSV原本が上限を超えています。再読込してください。")
         with transaction.atomic():
+            target_dates = sorted({date.fromisoformat(row["target_date"]) for row in changing})
+            for target_date in target_dates:
+                lock_notebook_publication_day(target_date)
             _request_lock("meal-menu-csv-request:" + state["nonce"])
             prior = OperationHistory.objects.filter(
                 target_entity=SOURCE_ENTITY,

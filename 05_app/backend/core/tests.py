@@ -42,6 +42,8 @@ from .models import (
     MealMenu,
     MealMenuSource,
     MealRecord,
+    Notebook,
+    NotebookPhotoRelation,
     OtherRecord,
     OperationHistory,
     Photo,
@@ -1895,7 +1897,7 @@ class FacilityCalendarConcurrencyTests(TransactionTestCase):
         target = self.today
         close_has_parent_locks = Event()
         allow_close_check = Event()
-        record_attempts_parent_lock = Event()
+        record_attempts_publication_lock = Event()
         close_outcomes = []
         record_outcomes = []
         worker_errors = []
@@ -1910,8 +1912,8 @@ class FacilityCalendarConcurrencyTests(TransactionTestCase):
             return result
 
         def record_execute_wrapper(execute, sql, params, many, context):
-            if "select" in sql.lower() and "for update" in sql.lower() and "core_facilityuser" in sql.lower():
-                record_attempts_parent_lock.set()
+            if "pg_advisory_xact_lock" in sql.lower():
+                record_attempts_publication_lock.set()
             return execute(sql, params, many, context)
 
         def close_worker():
@@ -1946,7 +1948,10 @@ class FacilityCalendarConcurrencyTests(TransactionTestCase):
         close_thread.start()
         self.assertTrue(close_has_parent_locks.wait(10), "emergency-close did not reach the No.4 lock boundary")
         record_thread.start()
-        self.assertTrue(record_attempts_parent_lock.wait(10), "record registration did not attempt the shared No.4 lock")
+        self.assertTrue(
+            record_attempts_publication_lock.wait(10),
+            "record registration did not attempt the shared publication-day lock",
+        )
         allow_close_check.set()
         close_thread.join(timeout=15)
         record_thread.join(timeout=15)
@@ -2001,6 +2006,8 @@ class DatabaseConstraintTests(TestCase):
             BathSlot.objects.count(),
             BathPlan.objects.count(),
             BathRecord.objects.count(),
+            Notebook.objects.count(),
+            NotebookPhotoRelation.objects.count(),
         )
         cls.role = PermissionRole.objects.create(
             role_name="テスト職員",
@@ -2056,6 +2063,8 @@ class DatabaseConstraintTests(TestCase):
             "core_bathrecord",
             "core_holidayyear",
             "core_holidaydetail",
+            "core_notebook",
+            "core_notebookphotorelation",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -2067,7 +2076,7 @@ class DatabaseConstraintTests(TestCase):
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
-        self.assertEqual(self.initial_model_row_counts, (0,) * 27)
+        self.assertEqual(self.initial_model_row_counts, (0,) * 29)
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")
@@ -7854,27 +7863,20 @@ class InsightRecordTests(TestCase):
         self.assertFalse(MealMenu.objects.filter(pk=self.menu.pk).exists())
 
     def test_future_no26_reference_fails_closed_for_insight_deletion(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
         from core.services.insight_records import InsightOperationError, delete_insight
 
         record = self._create()
-        fields = [SimpleNamespace(name="facility_user", concrete=True),
-                  SimpleNamespace(name="target_date", concrete=True)]
-        class FakeQuery:
-            def exists(self):
-                return True
-        class FakeManager:
-            def filter(self, **kwargs):
-                return FakeQuery()
-        fake_notebook = SimpleNamespace(
-            _meta=SimpleNamespace(verbose_name="連絡帳", get_fields=lambda: fields),
-            _base_manager=FakeManager(),
+        Notebook.objects.create(
+            facility_user=record.facility_user,
+            target_date=django_timezone.localdate(record.created_at),
+            body="確認済み連絡帳",
+            notebook_status=Notebook.Status.CONFIRMED,
+            confirmer=self.staff,
+            confirmed_at=django_timezone.now(),
         )
-        with patch("core.services.insight_records.apps.get_models", return_value=[fake_notebook]):
-            with self.assertRaises(InsightOperationError):
-                delete_insight(self.request, record_id=record.pk,
-                    token=self._record_token(record, "delete"), reason="誤登録")
+        with self.assertRaises(InsightOperationError):
+            delete_insight(self.request, record_id=record.pk,
+                token=self._record_token(record, "delete"), reason="誤登録")
         self.assertTrue(OtherRecord.objects.filter(pk=record.pk).exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity="No.23", operation_type="削除").exists())
 
@@ -8749,7 +8751,8 @@ class ActivityObservationTests(TestCase):
     def test_t21_no26_is_not_created_as_a_side_effect(self):
         row = self._create()
         self.assertTrue(ActivityObservationRecord.objects.filter(pk=row.pk).exists())
-        self.assertFalse(any(model._meta.verbose_name == "連絡帳" for model in ActivityObservationRecord._meta.apps.get_models()))
+        self.assertTrue(any(model._meta.verbose_name == "連絡帳" for model in ActivityObservationRecord._meta.apps.get_models()))
+        self.assertFalse(Notebook.objects.exists())
 
     def test_model_has_exactly_seven_attributes_and_foreign_key_protection(self):
         self.assertEqual({field.name for field in ActivityObservationRecord._meta.fields}, {

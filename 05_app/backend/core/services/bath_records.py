@@ -12,6 +12,7 @@ from core.services.bath_plans import BathPlanError, _open_for_date, lock_day
 from core.services.facility_user_management import derive_facility_user_status
 from core.services.visit_schedule import derive_daily_visit
 from core.services.staff_permissions import has_staff_permission
+from core.services.notebooks import require_notebook_delete_allowed
 
 
 PUBLISH_DEFAULT_CODE = "BATH_RECORD_SPECIAL_NOTE_PUBLISH_STATUS"
@@ -269,23 +270,11 @@ def delete_record(request, *, record_id, reason):
         record = BathRecord.objects.select_for_update(of=("self",)).select_related("bath_plan", "recorded_by", "confirmed_by").get(pk=record_id)
         if record.photos.exists():
             raise BathRecordError("写真が参照している入浴記録は削除できません。")
-        # Fail closed if a future No.26 model is present but its state cannot be checked.
-        from django.apps import apps
-        for model in apps.get_models():
-            if str(model._meta.verbose_name).replace("－", "-" ) != "連絡帳-入浴関連":
-                continue
-            links = [f for f in model._meta.get_fields() if getattr(f, "concrete", False)
-                     and getattr(f, "is_relation", False) and getattr(f, "remote_field", None)
-                     and f.remote_field.model is BathRecord]
-            if not links:
-                raise BathRecordError("No.26との連携状態を確認できないため削除を保留しました。")
-            state = next((f.name for f in model._meta.get_fields() if getattr(f, "concrete", False)
-                          and f.name in {"confirmation_status", "publish_status", "publication_status"}), None)
-            if state is None:
-                raise BathRecordError("No.26の確認・公開状態を確認できないため削除を保留しました。")
-            relation = model._base_manager.filter(**{f"{links[0].name}_id": record.pk})
-            if relation.exclude(**{state: "未確認"}).exists():
-                raise BathRecordError("確認済みまたは公開済みのNo.26連携があるため削除できません。")
+        notebook_state = require_notebook_delete_allowed(
+            facility_user_id=record.bath_plan.facility_user_id,
+            target_date=record.bath_plan.target_date,
+            error_type=BathRecordError,
+        )
         snapshot = _record_snapshot(record)
         snapshot.update({"recorded_at": record.recorded_at.isoformat(), "created_at": record.created_at.isoformat()})
         record_id = record.pk
@@ -295,7 +284,8 @@ def delete_record(request, *, record_id, reason):
             operation_type=OperationHistory.OperationType.DELETE,
             actor_type=OperationHistory.ActorType.SYSTEM_USER, actor=actor,
             operated_at=timezone.now(), change_details={"before": snapshot, "after": None,
-                                                        "reason": reason.strip()},
+                                                        "reason": reason.strip(),
+                                                        "notebook_state": notebook_state},
         )
         return record_id
 

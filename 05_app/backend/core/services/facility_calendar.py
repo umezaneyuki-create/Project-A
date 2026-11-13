@@ -12,6 +12,7 @@ from core.models import (
     OtherRecord, Photo, SystemUser, WaterRecord,
 )
 from core.services.staff_permissions import has_staff_permission
+from core.services.notebooks import lock_notebook_publication_day
 
 
 class FacilityCalendarError(Exception):
@@ -102,6 +103,9 @@ def change_calendar_exception(request, *, action, target_date, day_type=None, na
             actor = _actor(request, operation)
             lock_dates = sorted({target_date, source_date} if source_date else {target_date})
             for lock_date in lock_dates:
+                # Acquire the shared publication lock before No.31's legacy day lock.
+                # No.10/No.18 use the same order, preventing lock-order deadlocks.
+                lock_notebook_publication_day(lock_date)
                 _lock_day(lock_date)
             if _nonce_used(nonce):
                 raise FacilityCalendarError("この操作はすでに処理されています。")

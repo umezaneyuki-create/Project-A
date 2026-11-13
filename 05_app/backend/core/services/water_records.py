@@ -11,6 +11,7 @@ from django.utils import timezone
 from core.models import FacilityCalendar, FacilityUser, OperationHistory, SystemSetting, SystemUser, WaterRecord
 from core.services.facility_operations import WATER_CUP_ML_CODE, WATER_SETTING_LOCK_ID
 from core.services.facility_user_management import derive_facility_user_status
+from core.services.notebooks import lock_notebook_publication_day
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -105,6 +106,8 @@ def register_water_cup(request, facility_user_id, request_token):
 
     try:
         with transaction.atomic():
+            today = timezone.localdate()
+            lock_notebook_publication_day(today)
             actor = _actor_for(request, "create")
             with connection.cursor() as cursor:
                 cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_request_lock_key(payload["nonce"])])
@@ -129,7 +132,6 @@ def register_water_cup(request, facility_user_id, request_token):
                 facility_user = FacilityUser.objects.select_for_update().get(pk=facility_user_id)
             except FacilityUser.DoesNotExist as exc:
                 raise WaterRecordOperationError("対象の施設利用者を確認できません。") from exc
-            today = timezone.localdate()
             if derive_facility_user_status(facility_user, today) != "利用中":
                 raise WaterRecordOperationError("本日のNo.4利用可能期間外のため、水分を記録できません。")
             if FacilityCalendar.objects.filter(
@@ -208,6 +210,12 @@ def cancel_water_record(request, facility_user_id, record_id):
     try:
         with transaction.atomic():
             actor = _actor_for(request, "delete")
+            target_date = WaterRecord.objects.filter(
+                pk=record_id, facility_user_id=facility_user_id,
+            ).values_list("created_at__date", flat=True).first()
+            if target_date is None:
+                raise WaterRecordOperationError("対象水分記録を確認できません。")
+            lock_notebook_publication_day(target_date)
             try:
                 record = WaterRecord.objects.select_for_update().get(
                     pk=record_id,

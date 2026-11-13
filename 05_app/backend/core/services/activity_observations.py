@@ -14,6 +14,7 @@ from core.models import (
     ActivityObservationRecord, ActivityRecord, OperationHistory, SystemSetting, SystemUser,
 )
 from core.services.staff_permissions import has_staff_permission
+from core.services.notebooks import lock_notebook_publication_day, require_notebook_delete_allowed
 
 
 ENTITY = "No.22"
@@ -184,6 +185,13 @@ def create_observation(request, *, token):
         raise ActivityObservationOperationError("記録内容を入力してください。")
     try:
         with transaction.atomic():
+            parent_hint = ActivityRecord.objects.select_related("activity_plan").filter(
+                pk=payload["activity_record_id"]
+            ).first()
+            if parent_hint is None:
+                raise ActivityObservationOperationError("対象の活動記録を確認できません。")
+            target_date = parent_hint.activity_plan.target_date if parent_hint.activity_plan_id else timezone.localdate(parent_hint.created_at)
+            lock_notebook_publication_day(target_date)
             actor = _actor(request, "create")
             _lock("activity-observation-request:" + payload["nonce"])
             if _nonce_used(payload["nonce"]):
@@ -226,6 +234,14 @@ def create_observation(request, *, token):
 
 def _load_for_operation(request, *, record_id, token, operation):
     payload = _decode(request, token, operation, record_id)
+    parent_hint = ActivityObservationRecord.objects.filter(pk=record_id).values_list("activity_record_id", flat=True).first()
+    if parent_hint is None:
+        raise ActivityObservationOperationError("対象の活動観察記録を確認できません。")
+    parent = ActivityRecord.objects.select_related("activity_plan").filter(pk=parent_hint).first()
+    if parent is None:
+        raise ActivityObservationOperationError("対象の活動記録を確認できません。")
+    target_date = parent.activity_plan.target_date if parent.activity_plan_id else timezone.localdate(parent.created_at)
+    lock_notebook_publication_day(target_date)
     _lock(f"activity-observation:{record_id}")
     try:
         record = ActivityObservationRecord.objects.select_for_update().get(pk=record_id)
@@ -278,13 +294,22 @@ def delete_observation(request, *, record_id, token, reason):
             record, actor, payload = _load_for_operation(
                 request, record_id=record_id, token=token, operation="delete",
             )
+            activity = record.activity_record
+            target_date = (activity.activity_plan.target_date if activity.activity_plan_id
+                           else timezone.localdate(activity.created_at))
+            notebook_state = require_notebook_delete_allowed(
+                facility_user_id=activity.facility_user_id,
+                target_date=target_date,
+                error_type=ActivityObservationOperationError,
+            )
             if record.publish_status == ActivityObservationRecord.PublishStatus.PUBLISHED:
                 raise ActivityObservationOperationError("公開中の記録は、先に非公開へ変更してください。")
             before = _snapshot(record)
             record_id_value = record.pk
             record.delete()
             _history(record_id=record_id_value, actor=actor, operation=OperationHistory.OperationType.DELETE,
-                     before=before, after=None, nonce=payload["nonce"], extra={"reason": reason.strip()})
+                     before=before, after=None, nonce=payload["nonce"],
+                     extra={"reason": reason.strip(), "notebook_state": notebook_state})
             return record_id_value
     except ActivityObservationOperationError:
         raise

@@ -11,6 +11,7 @@ from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.utils import timezone
 
 from core.models import MealMenu, OperationHistory, SystemUser
+from core.services.notebooks import lock_notebook_publication_day
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -154,6 +155,7 @@ def create_meal_menu(request, *, token, meal_type, menu_content, notes=""):
     _require_postgres()
     try:
         with transaction.atomic():
+            lock_notebook_publication_day(target_date)
             actor = _require_actor(request, "create")
             _advisory_lock("meal-menu-request:" + payload["nonce"])
             prior = OperationHistory.objects.filter(
@@ -201,6 +203,10 @@ def edit_meal_menu(request, *, meal_menu_id, token, menu_content, notes=""):
     _require_postgres()
     try:
         with transaction.atomic():
+            target_date = MealMenu.objects.filter(pk=meal_menu_id).values_list("target_date", flat=True).first()
+            if target_date is None:
+                raise MealMenuOperationError("対象メニューがありません。")
+            lock_notebook_publication_day(target_date)
             actor = _require_actor(request, "edit")
             _advisory_lock("meal-menu-request:" + payload["nonce"])
             if _nonce_used(payload["nonce"]):
@@ -233,6 +239,10 @@ def delete_meal_menu(request, *, meal_menu_id, token, confirmed):
     _require_postgres()
     try:
         with transaction.atomic():
+            target_date = MealMenu.objects.filter(pk=meal_menu_id).values_list("target_date", flat=True).first()
+            if target_date is None:
+                raise MealMenuOperationError("対象メニューがありません。")
+            lock_notebook_publication_day(target_date)
             actor = _require_actor(request, "delete")
             _advisory_lock("meal-menu-request:" + payload["nonce"])
             if _nonce_used(payload["nonce"]):
