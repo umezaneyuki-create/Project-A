@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>過去の連絡帳を検索</title>
+<style>body{font-family:system-ui,sans-serif;margin:2rem;color:#20252b}main{max-width:64rem;margin:auto}section{padding:1rem;margin:1rem 0;background:#f5f7f9;border-radius:.5rem}.error{color:#8a241b}button{padding:.55rem 1rem;margin:.25rem}</style></head>
+<body><main><h1>過去の連絡帳を検索</h1>
+<form method="get"><input type="hidden" name="history_search" value="1"><label>施設利用者 <select name="facility_user_id" required><option value="">選択してください</option>{% for user in facility_users %}<option value="{{ user.pk }}"{% if selected_user.pk == user.pk %} selected{% endif %}>{{ user.full_name }}</option>{% endfor %}</select></label><label>開始日 <input type="date" name="start_date" value="{{ start_date }}"></label><label>終了日 <input type="date" name="end_date" value="{{ end_date }}"></label><button>検索</button></form>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if selected_user %}<section><h2>{{ selected_user.full_name }}さん</h2><p>日付（曜日）のみ表示します。</p><ul>{% for row in notebooks %}<li><a href="{% url 'notebook-detail' selected_user.pk %}?history=1&amp;date={{ row.target_date|date:'Y-m-d' }}">{{ row.target_date|date:"Y-m-d (l)" }}</a></li>{% empty %}<li>該当する連絡帳はありません。</li>{% endfor %}</ul>
+{% if has_more %}<form method="get"><input type="hidden" name="history_search" value="1"><input type="hidden" name="facility_user_id" value="{{ selected_user.pk }}"><input type="hidden" name="start_date" value="{{ start_date }}"><input type="hidden" name="end_date" value="{{ end_date }}"><input type="hidden" name="page" value="{{ page|add:'1' }}"><button>さらに10件表示</button></form>{% endif %}</section>{% endif %}
+<p><a href="{% url 'notebook-list' %}">連絡帳一覧へ戻る</a></p></main></body></html>

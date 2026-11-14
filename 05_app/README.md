@@ -75,6 +75,21 @@ Invoke-WebRequest -Uri 'http://127.0.0.1:8000/' -SkipHttpErrorCheck | Select-Obj
 
 ルートURLにはまだ画面がないため404でもサーバー起動は成功です。開発サーバーは前のPowerShellで`Ctrl+C`を押して停止します。
 
+## 第23作業単位23-2 連絡帳定時処理
+
+定時処理は`core`のDjango管理コマンドで実行します。Windowsタスクスケジューラを使用する場合は、アプリ用の承認済み実行アカウント、作業ディレクトリ`C:\Project A\05_app\backend`、この仮想環境のPythonを指定し、1分ごとに次を起動します。
+
+```powershell
+Set-Location 'C:\Project A\05_app\backend'
+.\.venv\Scripts\python.exe manage.py run_notebook_automation
+```
+
+コマンドはNo.32 `NOTEBOOK_AUTOMATION_TIMES`のAsia/Tokyo時刻を確認し、該当する分の生成または公開処理を行います。時刻設定はA-4「連絡帳・公開設定」(`/staff/settings/notebook-public/`)の「連絡帳の自動処理時刻」セクションで、`NOTEBOOK_SYSTEM_SETTING`の管理権限を持つ職員が明示保存します。施設運営設定(`/staff/settings/facility-operation/`)とは別画面・別機能権限です。初回設定・変更は翌日適用です。時刻未設定、設定時刻を過ぎた起動、開始記録済みの処理は実行・再試行しません。実行結果はNo.30と連絡帳・公開設定画面の最新結果表示で確認します。
+
+同画面の第2セクション「日中記録の公開初期値」は後続工程対応の案内だけを表示し、設定機能はありません。
+
+このリポジトリ変更ではWindowsタスクを登録・有効化していません。タスクスケジューラの実行アカウントは運用環境で別途確定してください。管理コマンドは外部APIを必要とする生成処理を呼びます。23-1のAPI利用権限は未検証であり、本指示の隔離テストはAPIをモックしています。実API通信は行っていません。
+
 ## 依存パッケージのバージョン
 
 直接依存は`backend/requirements.txt`に固定しています。導入済みバージョンや推移依存は、仮想環境内で確認できます。

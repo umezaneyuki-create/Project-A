@@ -38,6 +38,12 @@ if not DB_PASSWORD:
 DEBUG = True
 ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
 
+# 23-1 AI notebook drafting. The key is supplied only through the environment
+# (the existing local environment loader may populate it from 05_app/.env).
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+NOTEBOOK_AI_MODEL = os.environ.get("NOTEBOOK_AI_MODEL", "gpt-6-luna")
+NOTEBOOK_AI_TIMEOUT_SECONDS = 20
+
 # Use Django's standard database sessions and authentication API with the
 # existing No.1 user model; Django Group/Permission are not enabled.
 INSTALLED_APPS = ["django.contrib.sessions", "core.apps.CoreConfig"]

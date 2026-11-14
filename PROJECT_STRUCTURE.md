@@ -1,6 +1,6 @@
 # Project A｜現在のフォルダ・ファイル構成
 
-更新日：2026-11-12
+更新日：2026-11-13
 対象：`C:\Project A\` のローカル正本
 
 この図は、設計チームが現行の成果物と実装位置を把握しやすいように、主要ファイルを用途別に示したものです。`99_chat-archive/`内の個別ファイルは履歴資料のため、一覧を圧縮して表示しています。
@@ -60,6 +60,10 @@ C:\Project A\
 │           ├── models.py
 │           ├── tests.py
 │           ├── test_meal_menu_integration.py # 第20作業単位20-4 T01〜T09統合テスト
+│           ├── test_notebook_ai.py # 第23作業単位23-1 AI下書き専用テスト
+│           ├── test_notebook_automation.py # 第23作業単位23-2 T01〜T28・画面是正U01〜U12隔離テスト
+│           ├── test_notebook_corrections.py # 第23作業単位23-3公開済み訂正専用テスト
+│           ├── test_notebook_history.py # 第23作業単位23-4過去連絡帳検索・参照専用テスト
 │           ├── views.py
 │           ├── photo_storage.py
 │           ├── migrations/
@@ -82,6 +86,7 @@ C:\Project A\
 │           │   ├── __init__.py
 │           │   └── commands/
 │           │       ├── __init__.py
+│           │       ├── run_notebook_automation.py # No.26定時自動処理
 │           │       ├── initialize_facility.py
 │           │       ├── issue_initial_admin_credentials.py
 │           │       └── recover_initial_admin_credentials.py
@@ -106,6 +111,9 @@ C:\Project A\
 │           │   ├── meal_records.py
 │           │   ├── insight_records.py
 │           │   ├── notebooks.py
+│           │   ├── notebook_ai.py # 第23作業単位23-1単件AI下書き生成
+│           │   ├── notebook_automation.py # 第23作業単位23-2時刻設定・定時処理
+│           │   ├── notebook_corrections.py # 第23作業単位23-3公開済み訂正・表示履歴再構成
 │           │   └── photos.py
 │           └── templates/
 │               └── core/
@@ -115,6 +123,7 @@ C:\Project A\
 │                   ├── staff_account_detail.html
 │                   ├── staff_account_list.html
 │                   ├── facility_operation_settings.html
+│                   ├── notebook_public_settings.html
 │                   ├── staff_login.html
 │                   ├── activity_record_list.html
 │                   ├── staff_role_detail.html
@@ -135,7 +144,9 @@ C:\Project A\
 │                   ├── activity_plan_calendar.html
 │                   ├── photo_list.html
 │                   ├── notebook_list.html
-│                   └── notebook_detail.html
+│                   ├── notebook_detail.html
+│                   ├── notebook_history_search.html
+│                   └── notebook_history_detail.html
 │
 ├── 99_chat-archive/                  # 過去チャット・検討記録（複数のMarkdown）
 │   ├── 23〜51_*                      # 要件・データモデル・権限・認証等の作業記録
@@ -153,6 +164,8 @@ C:\Project A\
 ```
 
 ## 構成の読み方
+
+第23作業単位23-4「職員向け検索・過去履歴」は2026-11-14に設計レビュー合格・正式完了承認済み（DEC-172）です。H01〜H12確認、専用10件・PostgreSQL隔離全件回帰634件成功（失敗0件・スキップ0件）、Chrome V01〜V03合格、No.26・27・29の前後比較一致、検証環境の後片付けを確認しました。23-1〜23-4の各区分および第23作業単位全体は2026-11-14に正式完了（DEC-173）です。第24・25作業単位は未着手・実装着手未承認、Chromeポップアップ設定の復元確認は未確認です。Project A全体は未完了です。
 
 - **設計・要件の正本**：要件は`00_master/Project-A_master.xlsx`、設計判断は`DECISIONS.md`、各工程の詳細は`01_requirements/`・`02_data-model/`・`03_ui/`の成果物を参照します。
 - **実装**：Django設定は`05_app/backend/config/`、モデル・管理コマンド・サービス・テストは`05_app/backend/core/`にあります。
@@ -173,7 +186,9 @@ C:\Project A\
 現在はDjango・PostgreSQL開発基盤、No.1・2・3・4・5・6・7・8・16・17・19・20・21・23・24・25・29・30・31・32・37・38の物理モデル、初回セットアップ、職員向け共通権限判定・認証・セッション、認証情報の発行・失効、A-4職員管理、施設営業・水分換算・健康基準値設定、施設利用者一覧・登録・詳細、No.37初回曜日設定、No.4利用開始日登録、A-1本日の利用者一覧・水分記録・健康測定、食事メニュー・食事記録・気づき記録、第16作業単位16-1の活動マスタ、16-2の活動予定・A-3カレンダー、16-3の活動記録・A-1専用画面、16-4の活動観察記録、第17作業単位の写真・タグ・非公開画像取得（`core/models.py`、`core/services/activity_master.py`、`core/services/activity_plans.py`、`core/services/activity_records.py`、`core/services/photos.py`、`core/templates/core/activity_master_*.html`、`core/templates/core/activity_plan_calendar.html`、`core/templates/core/activity_record_list.html`、`core/templates/core/photo_list.html`）が`05_app/backend/`にあります。第14・15・16作業単位はユーザー正式完了承認済みです。16-1は新規13件を含む全280件、16-2は新規11件を含む全291件のPostgreSQL隔離テストに成功しました。16-3は2026-11-09に正式完了承認済みです。17は写真・タグ・非公開画像取得を実装し、新規14件を含む全338件のPostgreSQL隔離テストに成功、設計レビュー・ユーザー正式完了承認待ちです。15-3ではNo.23を追加し既存240件を含む267件のテストに成功し、15-3および第15作業単位全体は2026-11-08に正式完了承認済みです。No.26状態別削除影響確認は第22作業単位に引き継ぎます。No.37既存版の変更・訂正、No.31管理、No.39／40祝日取込、No.32の他設定、No.4の休止・再開・終了、その他の業務画面・業務機能は後続工程です。開発DBの適用状態や作業進捗の詳細は、最新の`README.md`を参照してください。
 
 
-第22作業単位では22-1（DEC-155）・22-2（DEC-157）・22-3（DEC-160）の各区分が2026-11-13までに正式完了しました。22-3ではA2-2にNo.27公開切替・公開対象確認を追加し、`core/services/photos.py`・`core/services/notebooks.py`および`staff/notebook-photos/<relation_id>/image/`を利用します。公開処理は手動操作に接続し、定時実行には接続していません。DEC-159のC01補完により、公開時点の可変掲載情報をNo.29既存変更内容JSONへ版付きで保存し、公開後は保存値だけを表示します。欠損・破損時は元記録で代替せず表示を停止します。PostgreSQL隔離回帰555件成功、失敗0件、スキップ0件を受けて設計レビュー合格・正式完了承認済みです。第22作業単位全体は2026-11-13に正式完了承認済み（DEC-161）。次の検討対象は第23作業単位の最小実装計画で、23・24の実装着手は未承認。旧公開データ件数は未確認で、開発DB `project_a_dev` に`core_notebook`テーブルがありません。23の共通例外訂正と24の家族・本人向け表示は未実装、23・24は実装着手未承認です。Project A全体は未完了です。
+第22作業単位では22-1（DEC-155）・22-2（DEC-157）・22-3（DEC-160）の各区分が正式完了し、全体も2026-11-13に正式完了承認済み（DEC-161）です。22-3ではA2-2にNo.27公開切替・公開対象確認を追加し、`core/services/photos.py`・`core/services/notebooks.py`および`staff/notebook-photos/<relation_id>/image/`を利用します。公開処理は手動操作に接続し、定時実行には接続していません。DEC-159のC01補完により、公開時点の可変掲載情報をNo.29既存変更内容JSONへ版付きで保存し、公開後は保存値だけを表示します。欠損・破損時は元記録で代替せず表示を停止します。PostgreSQL隔離回帰555件成功、失敗0件、スキップ0件。旧公開データ件数は未確認で、開発DB `project_a_dev` に`core_notebook`テーブルがありません。
+
+第23作業単位は23-1「AI連絡帳下書き生成」、23-2「時刻設定・定時生成・自動公開」、23-3「公開済み連絡帳・写真の共通例外訂正」、23-4「職員向け検索・過去履歴」に分割済み（DEC-162）。23-1は設計レビュー合格・正式完了承認済み（DEC-162）。23-2はA案（職員操作とシステム自動実行の入口を分離し、共通業務処理を再利用）をDEC-165で採用し、DEC-166でA-4画面配置を是正しました。連絡帳時刻設定は`/staff/settings/notebook-public/`のA-4「連絡帳・公開設定」に独立し、施設運営設定(`/staff/settings/facility-operation/`)とは別URL・別権限です。新規テンプレート`core/templates/core/notebook_public_settings.html`を追加し、職員ページから機能別閲覧権限でリンクします。第2セクションは「後続工程で対応予定」の案内のみです。専用T01〜T28・画面是正U01〜U12、PostgreSQL隔離全件回帰603件成功・失敗0件・スキップ0件を確認し、2026-11-13正式完了承認済み（DEC-167）です。管理コマンドを毎分起動する設定手順は`05_app/README.md`に記録し、Windowsタスク登録・有効化と実API通信は未実施です。23-3はDEC-168の実装とDEC-169の操作別権限是正を含め、2026-11-13に設計レビュー合格・正式完了承認済み（DEC-170）です。P01〜P14を確認し、専用テスト21件、PostgreSQL隔離全件回帰624件成功、失敗0件、スキップ0件。23-4は2026-11-14に設計レビュー合格・正式完了承認済み（DEC-172、専用10件・隔離全件回帰634件成功、V01〜V03合格、No.26・27・29前後比較一致）。第24・第25作業単位は未着手・実装着手未承認です。第23作業単位全体は2026-11-14正式完了（DEC-173）、Chromeポップアップ設定の復元確認は未確認です。Project A全体は未完了です。
 
 ## AI連携接続口（第20作業単位20-3）
 

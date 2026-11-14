@@ -67,6 +67,51 @@ class NotebookBodyForm(forms.Form):
         return body
 
 
+class PublishedNotebookCorrectionForm(forms.Form):
+    reason = forms.CharField(label="訂正理由", max_length=1000, strip=True,
+                             widget=forms.Textarea(attrs={"rows": 3}))
+    body = forms.CharField(label="本文の訂正", required=False, max_length=5000,
+                           widget=forms.Textarea(attrs={"rows": 6}))
+    confirmed_temperature = forms.DecimalField(label="体温", required=False, max_digits=5,
+                                               decimal_places=1)
+    confirmed_systolic_blood_pressure = forms.IntegerField(label="収縮期血圧", required=False,
+                                                            min_value=0)
+    confirmed_diastolic_blood_pressure = forms.IntegerField(label="拡張期血圧", required=False,
+                                                             min_value=0)
+    confirmed_pulse = forms.IntegerField(label="脈拍", required=False, min_value=0)
+    confirmed_oxygen_saturation = forms.IntegerField(label="SpO₂", required=False,
+                                                      min_value=0, max_value=100)
+    display_path = forms.ChoiceField(label="その他の掲載情報", required=False, choices=())
+    display_value = forms.CharField(label="掲載情報の訂正内容", required=False, max_length=2000)
+    confirm_correction = forms.BooleanField(label="訂正前後を確認し、訂正を確定する", required=False)
+
+    def __init__(self, *args, targets=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["display_path"].choices = (("", "選択してください"), *targets)
+
+
+class NotebookAutomationScheduleForm(forms.Form):
+    generate_time = forms.TimeField(
+        label="AI下書き生成時刻", input_formats=("%H:%M",),
+        widget=forms.TimeInput(format="%H:%M", attrs={"type": "time", "required": True}),
+    )
+    publish_time = forms.TimeField(
+        label="自動公開時刻", input_formats=("%H:%M",),
+        widget=forms.TimeInput(format="%H:%M", attrs={"type": "time", "required": True}),
+    )
+
+    def clean(self):
+        cleaned = super().clean()
+        generate, publish = cleaned.get("generate_time"), cleaned.get("publish_time")
+        if generate and publish and generate >= publish:
+            self.add_error("publish_time", "自動公開時刻はAI下書き生成時刻より後にしてください。")
+        return cleaned
+
+
+class NotebookAutomationConfirmForm(forms.Form):
+    confirm_change = forms.BooleanField(label="変更内容と翌日適用を確認しました", required=True)
+
+
 class StaffAccountListForm(forms.Form):
     full_name = forms.CharField(required=False, label="氏名", strip=True)
     name_kana = forms.CharField(required=False, label="氏名カナ", strip=True)

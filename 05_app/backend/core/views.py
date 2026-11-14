@@ -2,6 +2,7 @@
 
 from django.core.exceptions import PermissionDenied
 from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
 import calendar
 import json
 import uuid
@@ -78,12 +79,20 @@ from core.forms import (
     WeeklyPlanReviewForm,
     FacilityOperationChangeForm,
     NotebookBodyForm,
+    PublishedNotebookCorrectionForm,
+    NotebookAutomationScheduleForm,
+    NotebookAutomationConfirmForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
 from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, HolidayYear, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealMenuSource, MealRecord, OtherRecord
 from core.models import Notebook, NotebookPhotoRelation, Photo, PhotoFacilityUserRelation
-from core.services.notebooks import NotebookOperationError, confirm_notebook, create_notebook, current_vitals, edit_notebook, get_published_display, publish_notebook, reconfirm_notebook_vitals, save_and_confirm_notebook, start_notebook_edit
+from core.services.notebooks import NotebookOperationError, confirm_notebook, create_notebook, current_vitals, edit_notebook, get_published_display, publish_notebook, reconfirm_notebook_vitals, save_and_confirm_notebook, search_notebook_history, start_notebook_edit
+from core.services.notebook_corrections import (
+    NotebookCorrectionError, correct_published_notebook, correction_status,
+    correction_targets, get_corrected_display, release_published_photo,
+    replace_published_photo,
+)
 from core.services.login_attempts import LoginResult, login_staff
 from core.services.staff_account_management import (
     DuplicateStaffCandidates,
@@ -330,7 +339,9 @@ def _staff_home_links(request):
         "can_create_staff": _can(request, "STAFF_ACCOUNT", "create"),
         "can_view_roles": _can(request, "ROLE_MANAGE", "view"),
         "can_create_roles": _can(request, "ROLE_MANAGE", "create"),
+        "can_view_operation_settings": _can(request, "FACILITY_OPERATION_SETTING", "view"),
         "can_manage_operation_settings": _can(request, "FACILITY_OPERATION_SETTING", "manage"),
+        "can_view_notebook_system_settings": _can(request, "NOTEBOOK_SYSTEM_SETTING", "view"),
         "can_manage_bath_settings": _can(request, "BATH_RECORD_SETTING", "manage"),
         "can_view_bath_slot_settings": _can(request, "BATH_SLOT_SETTING", "view"),
         "can_access_bath_plans": _can(request, "BATH_PLAN", "view"),
@@ -507,6 +518,38 @@ def _notebook_pending_payload(request, facility_user_id, target_date):
 def notebook_list(request):
     _require_screen_permission(request, "NOTEBOOK_MANAGE", "view")
     today = timezone.localdate()
+    if request.GET.get("history_search") == "1":
+        selected_id = request.GET.get("facility_user_id", "").strip()
+        try:
+            start_raw = request.GET.get("start_date", "").strip()
+            end_raw = request.GET.get("end_date", "").strip()
+            start_date = date.fromisoformat(start_raw) if start_raw else None
+            end_date = date.fromisoformat(end_raw) if end_raw else None
+            page = int(request.GET.get("page", "0"))
+            if page < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise PermissionDenied("検索日付または追加表示条件を確認してください。")
+        selected_user = None
+        notebooks, has_more, error = [], False, None
+        if selected_id:
+            if not selected_id.isdecimal():
+                raise PermissionDenied("施設利用者を確認できません。")
+            selected_user = get_object_or_404(FacilityUser, pk=int(selected_id))
+            try:
+                rows = search_notebook_history(facility_user_id=selected_user.pk,
+                                               start_date=start_date, end_date=end_date)
+                notebooks = list(rows[page * 10:(page + 1) * 10 + 1])
+                has_more = len(notebooks) > 10
+                notebooks = notebooks[:10]
+            except NotebookOperationError as exc:
+                error = str(exc)
+        return render(request, "core/notebook_history_search.html", {
+            "today": today, "facility_users": FacilityUser.objects.all().order_by("name_kana", "full_name", "pk"),
+            "selected_user": selected_user, "notebooks": notebooks, "has_more": has_more,
+            "page": page, "start_date": request.GET.get("start_date", ""),
+            "end_date": request.GET.get("end_date", ""), "error": error,
+        })
     state_order = {"未作成": 0, **{s: i for i, s in enumerate(Notebook.Status.values, 1)}}
     rows = []
     from core.services.visit_schedule import derive_daily_visit
@@ -542,10 +585,13 @@ def notebook_list(request):
 
 @require_http_methods(["GET", "POST"])
 def notebook_detail(request, facility_user_id):
+    history_mode = request.GET.get("history") == "1"
     can_notebook_view = _can(request, "NOTEBOOK_MANAGE", "view")
     can_photo_publish = _can(request, "PHOTO_PUBLISH", "publish")
     photo_publish_only = not can_notebook_view
-    if not can_notebook_view and not can_photo_publish:
+    if history_mode and (not can_notebook_view or request.method != "GET"):
+        raise PermissionDenied("過去参照は閲覧権限のある職員の読み取り専用です。")
+    if not can_notebook_view and (history_mode or not can_photo_publish):
         raise PermissionDenied("この画面を表示する権限がありません。")
     raw_date = request.POST.get("target_date") if request.method == "POST" else request.GET.get("date")
     try:
@@ -553,8 +599,37 @@ def notebook_detail(request, facility_user_id):
     except (TypeError, ValueError):
         raise PermissionDenied("対象日を確認できません。")
     user = get_object_or_404(FacilityUser, pk=facility_user_id)
-    if derive_facility_user_status(user, target_date) != "利用中":
+    if not history_mode and derive_facility_user_status(user, target_date) != "利用中":
         raise PermissionDenied("対象日はNo.4の利用可能期間外です。")
+    if history_mode and raw_date and not Notebook.objects.filter(facility_user=user, target_date=target_date).exists():
+        raise Http404("指定日の連絡帳がありません。")
+    if history_mode and not raw_date:
+        try:
+            start_raw = request.GET.get("start_date", "").strip()
+            end_raw = request.GET.get("end_date", "").strip()
+            start_date = date.fromisoformat(start_raw) if start_raw else None
+            end_date = date.fromisoformat(end_raw) if end_raw else None
+            page = int(request.GET.get("page", "0"))
+            if page < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise PermissionDenied("検索日付または追加表示条件を確認してください。")
+        history_error = None
+        try:
+            rows = search_notebook_history(facility_user_id=user.pk,
+                                           start_date=start_date, end_date=end_date)
+            history_items = list(rows[page * 10:(page + 1) * 10 + 1])
+            history_has_more = len(history_items) > 10
+            history_items = history_items[:10]
+        except NotebookOperationError as exc:
+            history_error, history_items, history_has_more = str(exc), [], False
+        return render(request, "core/notebook_history_detail.html", {
+            "facility_user": user, "history_items": history_items,
+            "history_has_more": history_has_more, "page": page,
+            "start_date": request.GET.get("start_date", ""),
+            "end_date": request.GET.get("end_date", ""), "history_error": history_error,
+            "return_url": reverse("notebook-detail", args=(user.pk,)),
+        })
     review_from = "list" if request.GET.get("review_from") == "list" else "detail"
     if request.method == "GET" and request.GET.get("partial") == "pending":
         pending_payload = _notebook_pending_payload(request, user.pk, target_date)
@@ -571,6 +646,38 @@ def notebook_detail(request, facility_user_id):
         raise PermissionDenied("連絡帳がない対象の写真公開画面は利用できません。")
     form = NotebookBodyForm(initial={"body": notebook.body if notebook else ""})
     error = None
+    correction_root_permissions = {
+        "health_notes": (("HEALTH_RECORD", "edit"), ("HEALTH_RECORD", "confirm"), ("HEALTH_RECORD", "publish")),
+        "bath": (("BATH_RECORD", "edit"), ("BATH_RECORD", "confirm"), ("BATH_RECORD", "publish")),
+        "meals": (("MEAL_RECORD", "edit"), ("MEAL_RECORD", "confirm"), ("MEAL_RECORD", "publish")),
+        "water": (("WATER_RECORD", "edit"), ("WATER_RECORD", "confirm"), ("WATER_RECORD", "publish")),
+        "observations": (("ACTIVITY_OBSERVATION", "edit"), ("ACTIVITY_OBSERVATION", "publish")),
+        "insights": (("OTHER_RECORD", "edit"), ("OTHER_RECORD", "confirm"), ("OTHER_RECORD", "publish")),
+    }
+    allowed_correction_roots = {root for root, checks in correction_root_permissions.items()
+                                if all(_can(request, code, operation) for code, operation in checks)}
+    can_correct_body = _can(request, "NOTEBOOK_MANAGE", "edit") and _can(
+        request, "NOTEBOOK_MANAGE", "publish")
+    can_correct_vitals = _can(request, "NOTEBOOK_MANAGE", "confirm") and _can(
+        request, "NOTEBOOK_MANAGE", "publish")
+    can_correct_any = can_correct_body or can_correct_vitals or bool(allowed_correction_roots)
+    correction_fields = set()
+    if can_correct_body:
+        correction_fields.add("body")
+    if can_correct_vitals:
+        correction_fields.update({"confirmed_temperature", "confirmed_systolic_blood_pressure",
+                                  "confirmed_diastolic_blood_pressure", "confirmed_pulse",
+                                  "confirmed_oxygen_saturation"})
+    correction_form = PublishedNotebookCorrectionForm(
+        targets=correction_targets(notebook, allowed_correction_roots)
+        if notebook and notebook.notebook_status == Notebook.Status.PUBLISHED else ()
+    )
+    for field_name in tuple(correction_form.fields):
+        if field_name in {"body", "confirmed_temperature", "confirmed_systolic_blood_pressure",
+                          "confirmed_diastolic_blood_pressure", "confirmed_pulse",
+                          "confirmed_oxygen_saturation"} and field_name not in correction_fields:
+            correction_form.fields.pop(field_name)
+    correction_preview = None
     if request.method == "POST":
         action = request.POST.get("action")
         if action == "photo_publication":
@@ -588,6 +695,96 @@ def notebook_detail(request, facility_user_id):
                 return redirect(f"{request.path}?date={target_date.isoformat()}")
             except (PhotoOperationError, TypeError, ValueError) as exc:
                 error = str(exc) or "写真の公開状態を確認できません。"
+        elif action in {"correction_preview", "correction_confirm", "photo_correction_release",
+                        "photo_correction_replace"}:
+            if photo_publish_only and action not in {"photo_correction_release", "photo_correction_replace"}:
+                raise PermissionDenied("公開済み連絡帳の訂正には連絡帳閲覧権限が必要です。")
+            if not notebook or notebook.notebook_status != Notebook.Status.PUBLISHED:
+                raise PermissionDenied("公開済み連絡帳だけを訂正できます。")
+            if action == "photo_correction_release":
+                try:
+                    release_published_photo(
+                        request, notebook_id=notebook.pk,
+                        relation_id=int(request.POST.get("relation_id", "")),
+                        reason=request.POST.get("reason", ""),
+                        confirm_correction=request.POST.get("confirm_correction"),
+                    )
+                    return redirect(f"{request.path}?date={target_date.isoformat()}&corrected=1")
+                except (NotebookCorrectionError, TypeError, ValueError) as exc:
+                    error = str(exc)
+            elif action == "photo_correction_replace":
+                try:
+                    replace_published_photo(
+                        request, notebook_id=notebook.pk,
+                        relation_id=int(request.POST.get("relation_id", "")),
+                        uploaded=request.FILES.get("replacement_photo"),
+                        reason=request.POST.get("reason", ""),
+                        confirm_correction=request.POST.get("confirm_correction"),
+                    )
+                    return redirect(f"{request.path}?date={target_date.isoformat()}&corrected=1")
+                except (NotebookCorrectionError, PhotoOperationError, TypeError, ValueError) as exc:
+                    error = str(exc)
+            elif action == "correction_preview":
+                correction_form = PublishedNotebookCorrectionForm(
+                    request.POST, targets=correction_targets(notebook, allowed_correction_roots))
+                for field_name in tuple(correction_form.fields):
+                    if field_name in {"body", "confirmed_temperature", "confirmed_systolic_blood_pressure",
+                                      "confirmed_diastolic_blood_pressure", "confirmed_pulse",
+                                      "confirmed_oxygen_saturation"} and field_name not in correction_fields:
+                        correction_form.fields.pop(field_name)
+                if correction_form.is_valid():
+                    cleaned = correction_form.cleaned_data
+                    fields = {key: str(cleaned[key]) for key in (
+                        "body", "confirmed_temperature", "confirmed_systolic_blood_pressure",
+                        "confirmed_diastolic_blood_pressure", "confirmed_pulse",
+                        "confirmed_oxygen_saturation")
+                        if key in cleaned and cleaned[key] not in (None, "")}
+                    display_path = cleaned.get("display_path") or None
+                    if fields or display_path:
+                        from core.services.notebooks import _notebook_snapshot
+                        state = {"notebook_id": notebook.pk, "updated_at": notebook.updated_at.isoformat(),
+                                 "before": _notebook_snapshot(notebook), "fields": fields,
+                                 "display_path": display_path,
+                                 "display_value": cleaned.get("display_value", ""),
+                                 "reason": cleaned["reason"],
+                                 "correction_id": correction_status(notebook)["latest_id"]}
+                        request.session[f"notebook-correction:{notebook.pk}"] = state
+                        correction_preview = {"before": state["before"], "after": dict(state["before"]),
+                                              "reason": state["reason"], "display_before": None,
+                                              "display_after": None, "display_path": display_path, "items": []}
+                        for key, value in fields.items():
+                            correction_preview["items"].append({"name": key, "before": state["before"].get(key),
+                                                                 "after": value})
+                            correction_preview["after"][key] = value
+                        if display_path:
+                            payload = get_corrected_display(notebook)
+                            from copy import deepcopy
+                            after_payload = deepcopy(payload)
+                            parts = display_path.split(".")
+                            parent = after_payload
+                            for part in parts[:-1]:
+                                parent = parent[int(part)] if isinstance(parent, list) else parent[part]
+                            correction_preview["display_before"] = parent[parts[-1]]
+                            correction_preview["display_after"] = cleaned["display_value"]
+                    else:
+                        error = "訂正する本文・バイタル・掲載情報を指定してください。"
+            else:
+                state = request.session.get(f"notebook-correction:{notebook.pk}")
+                if not state or not request.POST.get("confirm_correction"):
+                    error = "訂正内容を再確認してから確定してください。"
+                else:
+                    try:
+                        corrected = correct_published_notebook(
+                            request, notebook_id=notebook.pk, reason=state["reason"],
+                            expected_updated_at=state["updated_at"], expected_value=state["before"],
+                            expected_correction_id=state["correction_id"],
+                            field_values=state["fields"], display_path=state["display_path"],
+                            display_value=state["display_value"],
+                        )
+                        request.session.pop(f"notebook-correction:{notebook.pk}", None)
+                        return redirect(f"{request.path}?date={target_date.isoformat()}&corrected=1")
+                    except NotebookCorrectionError as exc:
+                        error = str(exc)
         elif photo_publish_only:
             raise PermissionDenied("連絡帳写真以外の操作権限がありません。")
         elif action in {"create", "save", "save_confirm"}:
@@ -750,11 +947,14 @@ def notebook_detail(request, facility_user_id):
     public_photos = [item for item in photos if item["relation"]
                      and item["relation"].publish_status == NotebookPhotoRelation.PublishStatus.PUBLISHED]
     public_display_error = None
+    corrected_display = None
     if notebook and notebook.notebook_status == Notebook.Status.PUBLISHED:
         try:
-            saved_display = get_published_display(notebook)
-        except (NotebookOperationError, KeyError, TypeError, AttributeError, IndexError) as exc:
+            corrected_display = get_corrected_display(notebook)
+            saved_display = corrected_display
+        except (NotebookOperationError, NotebookCorrectionError, KeyError, TypeError, AttributeError, IndexError) as exc:
             saved_display = None
+            corrected_display = None
             public_display_error = str(exc)
         if saved_display is not None:
             public_health = {
@@ -797,7 +997,8 @@ def notebook_detail(request, facility_user_id):
             ]
             published_relation_ids = {item["relation_id"] for item in saved_display["photos"]}
             public_photos = [item for item in photos if item["relation"]
-                             and item["relation"].pk in published_relation_ids]
+                             and item["relation"].pk in published_relation_ids
+                             and item["relation"].publish_status == NotebookPhotoRelation.PublishStatus.PUBLISHED]
             if ((can_photo_publish or permissions["photo"])
                     and {item["relation"].pk for item in public_photos} != published_relation_ids):
                 public_display_error = "公開時点の写真参照を確認できません。写真を除外して代用表示しません。"
@@ -815,7 +1016,7 @@ def notebook_detail(request, facility_user_id):
                 public_insights = []
             if not permissions["photo"] and not can_photo_publish:
                 public_photos = []
-    return render(request, "core/notebook_detail.html", {
+    context = {
         "facility_user": user, "target_date": target_date, "notebook": notebook, "form": form,
         "error": error, "permissions": permissions, "health": health, "baths": baths,
         "meals": meals, "water": water, "water_total_ml": water_total_ml,
@@ -826,9 +1027,16 @@ def notebook_detail(request, facility_user_id):
         "photo_publish_only": photo_publish_only,
         "can_publish_photo": can_photo_publish and bool(notebook)
                               and notebook.notebook_status != Notebook.Status.PUBLISHED,
+        "can_correct_photo": can_photo_publish,
+        "can_replace_photo": _can(request, "PHOTO_MANAGE", "create") and can_photo_publish,
         "publication_blocked": bool(notebook and notebook.notebook_status == Notebook.Status.PUBLISHED),
         "publication_preview_available": bool(notebook),
         "public_display_error": public_display_error,
+        "corrected_display": corrected_display,
+        "correction_form": correction_form,
+        "correction_preview": correction_preview,
+        "correction_status": correction_status(notebook) if notebook and notebook.notebook_status == Notebook.Status.PUBLISHED else None,
+        "correction_success": request.GET.get("corrected") == "1",
         "saved_display": saved_display if notebook and notebook.notebook_status == Notebook.Status.PUBLISHED else None,
         "public_health": public_health, "public_baths": public_baths,
         "public_meals": public_meals, "public_water": public_water,
@@ -837,7 +1045,21 @@ def notebook_detail(request, facility_user_id):
         "can_create": _can(request, "NOTEBOOK_MANAGE", "create"),
         "can_edit": _can(request, "NOTEBOOK_MANAGE", "edit"),
         "can_confirm": _can(request, "NOTEBOOK_MANAGE", "confirm"),
-    })
+        "can_publish": _can(request, "NOTEBOOK_MANAGE", "publish"),
+        "can_correct_body": can_correct_body,
+        "can_correct_vitals": can_correct_vitals,
+        "can_correct_display": bool(allowed_correction_roots),
+        "can_correct_any": can_correct_any,
+    }
+    if history_mode:
+        context.update({
+            "history_mode": True,
+            "public_only": request.GET.get("public") == "1",
+            "history_list_url": reverse("notebook-detail", args=(user.pk,)) + "?history=1",
+            "history_return_url": reverse("notebook-detail", args=(user.pk,)),
+        })
+        return render(request, "core/notebook_history_detail.html", context)
+    return render(request, "core/notebook_detail.html", context)
 
 
 @require_http_methods(["GET"])
@@ -884,6 +1106,9 @@ def facility_operation_settings(request):
             version_status=FacilityOperationVersion.VersionStatus.REGISTERED
         ).order_by("-effective_date", "-pk").first()
         return _render_facility_operation_settings(request, current)
+
+    if "notebook_automation_action" in request.POST:
+        raise PermissionDenied("連絡帳自動処理時刻は連絡帳・公開設定から操作してください。")
 
     current = FacilityOperationVersion.objects.filter(
         version_status=FacilityOperationVersion.VersionStatus.REGISTERED
@@ -1033,6 +1258,64 @@ def facility_operation_settings(request):
     return _render_facility_operation_settings(request, current, form=form if current is None else None)
 
 
+@require_http_methods(["GET", "POST"])
+def notebook_public_settings(request):
+    from core.services.notebook_automation import NotebookAutomationError, save_schedule, schedule_display
+
+    if request.method == "GET":
+        _require_screen_permission(request, "NOTEBOOK_SYSTEM_SETTING", "view")
+        return _render_notebook_public_settings(request)
+
+    if not _can(request, "NOTEBOOK_SYSTEM_SETTING", "manage"):
+        raise PermissionDenied("連絡帳自動処理時刻を変更する権限がありません。")
+
+    action = request.POST.get("notebook_automation_action")
+    if action == "preview":
+        form = NotebookAutomationScheduleForm(request.POST)
+        if form.is_valid():
+            values = {
+                "generate_time": form.cleaned_data["generate_time"].strftime("%H:%M"),
+                "publish_time": form.cleaned_data["publish_time"].strftime("%H:%M"),
+            }
+            preview = {
+                "effective_date": timezone.localdate() + timedelta(days=1),
+                "before": schedule_display(),
+                "after": {"generate": values["generate_time"], "publish": values["publish_time"]},
+            }
+            request.session["notebook_automation_values"] = values
+            request.session["notebook_automation_preview"] = preview["effective_date"].isoformat()
+            return _render_notebook_public_settings(
+                request, form=form, preview=preview, can_manage=True,
+            )
+        return _render_notebook_public_settings(request, form=form, can_manage=True)
+
+    if action == "confirm":
+        values = request.session.get("notebook_automation_values") or {}
+        expected_date = request.session.get("notebook_automation_preview")
+        confirm_form = NotebookAutomationConfirmForm(request.POST)
+        if not values or expected_date != (timezone.localdate() + timedelta(days=1)).isoformat():
+            return _render_notebook_public_settings(
+                request, error="確認情報の有効期限が切れました。時刻を再入力してください。",
+                can_manage=True,
+            )
+        if not confirm_form.is_valid():
+            return _render_notebook_public_settings(
+                request, error="変更内容と翌日適用を確認してください。", can_manage=True,
+            )
+        try:
+            save_schedule(request, generate=values["generate_time"], publish=values["publish_time"])
+        except NotebookAutomationError as exc:
+            return _render_notebook_public_settings(request, error=str(exc), can_manage=True)
+        request.session.pop("notebook_automation_values", None)
+        request.session.pop("notebook_automation_preview", None)
+        request.session["notebook_automation_notice"] = "連絡帳自動処理時刻を翌日適用として保存しました。"
+        return redirect("notebook-public-settings")
+
+    return _render_notebook_public_settings(
+        request, error="設定操作を確認してください。", can_manage=True,
+    )
+
+
 def _render_facility_operation_settings(request, current, *, form=None, holiday_preview=None,
                                         preview_token="", holiday_error="", operation_form=None,
                                         operation_preview=None, operation_preview_token=""):
@@ -1066,6 +1349,28 @@ def _render_facility_operation_settings(request, current, *, form=None, holiday_
         "holiday_error": holiday_error,
         "holiday_preview": holiday_preview,
         "preview_token": preview_token,
+    })
+
+
+def _render_notebook_public_settings(request, *, form=None, preview=None, error="", can_manage=None):
+    from core.services.notebook_automation import latest_automation_results, schedule_display
+
+    schedule = schedule_display()
+    can_manage = _can(request, "NOTEBOOK_SYSTEM_SETTING", "manage") if can_manage is None else can_manage
+    if form is None and can_manage:
+        initial = schedule.get("pending") or schedule.get("today") or {}
+        form = NotebookAutomationScheduleForm(initial={
+            "generate_time": initial.get("generate", ""),
+            "publish_time": initial.get("publish", ""),
+        })
+    return render(request, "core/notebook_public_settings.html", {
+        "schedule": schedule,
+        "form": form,
+        "preview": preview,
+        "error": error,
+        "notice": request.session.pop("notebook_automation_notice", ""),
+        "can_manage": can_manage,
+        "results": latest_automation_results(),
     })
 
 

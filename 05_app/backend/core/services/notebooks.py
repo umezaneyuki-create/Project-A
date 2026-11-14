@@ -31,6 +31,18 @@ class NotebookOperationError(Exception):
     """A notebook-related operation cannot safely be completed."""
 
 
+def search_notebook_history(*, facility_user_id, start_date=None, end_date=None):
+    """Return a bounded, date-descending slice of existing notebooks for one user."""
+    if start_date and end_date and start_date > end_date:
+        raise NotebookOperationError("開始日は終了日以前の日付を指定してください。")
+    rows = Notebook.objects.filter(facility_user_id=facility_user_id)
+    if start_date:
+        rows = rows.filter(target_date__gte=start_date)
+    if end_date:
+        rows = rows.filter(target_date__lte=end_date)
+    return rows.order_by("-target_date", "-pk")
+
+
 def _require_postgres():
     if connection.vendor != "postgresql":
         raise NotebookOperationError("連絡帳の競合保護を利用できないため、処理を保留しました。")
@@ -52,7 +64,8 @@ def lock_notebook_publication_day(target_date):
     _lock(f"notebook-publication-day:{target_date.isoformat()}")
 
 
-def _history(*, entity, record_id, actor, operation, before, after, extra=None):
+def _history(*, entity, record_id, actor, operation, before, after, extra=None,
+             actor_type=OperationHistory.ActorType.SYSTEM_USER):
     details = {"before": before, "after": after}
     if extra:
         details.update(extra)
@@ -60,7 +73,7 @@ def _history(*, entity, record_id, actor, operation, before, after, extra=None):
         target_entity=entity,
         target_record_id=str(record_id),
         operation_type=operation,
-        actor_type=OperationHistory.ActorType.SYSTEM_USER,
+        actor_type=actor_type,
         actor=actor,
         operated_at=timezone.now(),
         change_details=details,
@@ -260,7 +273,8 @@ def _photo_date(photo):
     return timezone.localdate(timestamp)
 
 
-def _create_relation(*, notebook, photo, actor, extra=None):
+def _create_relation(*, notebook, photo, actor, extra=None,
+                     actor_type=OperationHistory.ActorType.SYSTEM_USER):
     relation, created = NotebookPhotoRelation.objects.get_or_create(
         notebook=notebook,
         photo=photo,
@@ -275,6 +289,7 @@ def _create_relation(*, notebook, photo, actor, extra=None):
             before=None,
             after=_relation_snapshot(relation),
             extra=extra,
+            actor_type=actor_type,
         )
     return relation, created
 
@@ -299,6 +314,26 @@ def create_notebook(request, *, facility_user_id, target_date, body):
     except (AttributeError, SystemUser.DoesNotExist) as exc:
         raise NotebookOperationError("作成職員を確認できません。") from exc
 
+    return _create_notebook_common(
+        facility_user_id=facility_user_id, target_date=target_date, body=body,
+        actor=actor, actor_type=OperationHistory.ActorType.SYSTEM_USER,
+    )
+
+
+def _create_notebook_for_system_automation(*, facility_user_id, target_date, body):
+    """Private entry used by the scheduled management-command service only."""
+    _require_postgres()
+    if not isinstance(target_date, date) or isinstance(target_date, datetime):
+        raise NotebookOperationError("連絡帳の対象日を確認してください。")
+    if not isinstance(body, str) or not body.strip():
+        raise NotebookOperationError("連絡帳本文を入力してください。")
+    return _create_notebook_common(
+        facility_user_id=facility_user_id, target_date=target_date, body=body,
+        actor=None, actor_type=OperationHistory.ActorType.SYSTEM,
+    )
+
+
+def _create_notebook_common(*, facility_user_id, target_date, body, actor, actor_type):
     try:
         with transaction.atomic():
             _lock(_notebook_key(facility_user_id, target_date))
@@ -314,11 +349,11 @@ def create_notebook(request, *, facility_user_id, target_date, body):
             )
             _history(entity="No.26", record_id=notebook.pk, actor=actor,
                      operation=OperationHistory.OperationType.CREATE,
-                     before=None, after=_notebook_snapshot(notebook))
+                     before=None, after=_notebook_snapshot(notebook), actor_type=actor_type)
             for photo in photos:
                 _lock(_notebook_key(facility_user_id, target_date) + f":photo:{photo.pk}")
                 _create_relation(notebook=notebook, photo=photo, actor=actor,
-                                 extra={"source": "No.25タグから自動生成"})
+                                 extra={"source": "No.25タグから自動生成"}, actor_type=actor_type)
             return notebook
     except NotebookOperationError:
         raise
@@ -678,6 +713,23 @@ def publish_notebook(request, *, notebook_id, expected_updated_at):
         actor = SystemUser.objects.get(pk=request.user.pk, account_type=SystemUser.AccountType.STAFF)
     except (AttributeError, SystemUser.DoesNotExist) as exc:
         raise NotebookOperationError("公開操作職員を確認できません。") from exc
+    return _publish_notebook_common(
+        request=request, notebook_id=notebook_id, expected_updated_at=expected_updated_at,
+        actor=actor, actor_type=OperationHistory.ActorType.SYSTEM_USER, staff_permission=True,
+    )
+
+
+def _publish_notebook_for_system_automation(*, notebook_id, expected_updated_at):
+    """Private entry used by scheduled management-command processing only."""
+    _require_postgres()
+    return _publish_notebook_common(
+        request=None, notebook_id=notebook_id, expected_updated_at=expected_updated_at,
+        actor=None, actor_type=OperationHistory.ActorType.SYSTEM, staff_permission=False,
+    )
+
+
+def _publish_notebook_common(*, request, notebook_id, expected_updated_at, actor, actor_type,
+                             staff_permission):
     try:
         with transaction.atomic():
             notebook_hint = Notebook.objects.filter(pk=notebook_id).values(
@@ -689,7 +741,7 @@ def publish_notebook(request, *, notebook_id, expected_updated_at):
             _lock(_notebook_key(notebook_hint["facility_user_id"], notebook_hint["target_date"]))
             notebook = Notebook.objects.select_for_update().get(pk=notebook_id)
             notebook.refresh_from_db()
-            if not has_staff_permission(request, "NOTEBOOK_MANAGE", "publish"):
+            if staff_permission and not has_staff_permission(request, "NOTEBOOK_MANAGE", "publish"):
                 raise NotebookOperationError("連絡帳の公開権限がありません。")
             if notebook.updated_at.isoformat() != expected_updated_at:
                 raise NotebookOperationError("連絡帳が別の操作で更新されています。再読み込みしてください。")
@@ -708,7 +760,8 @@ def publish_notebook(request, *, notebook_id, expected_updated_at):
             _history(entity="No.26", record_id=notebook.pk, actor=actor,
                      operation=OperationHistory.OperationType.STATUS_CHANGE,
                      before=before, after=_notebook_snapshot(notebook),
-                     extra={"source": "共通連絡帳公開処理", "public_display": public_display})
+                     extra={"source": "共通連絡帳公開処理", "public_display": public_display},
+                     actor_type=actor_type)
             return notebook
     except Notebook.DoesNotExist as exc:
         raise NotebookOperationError("連絡帳が見つかりません。") from exc

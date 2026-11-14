@@ -24,12 +24,27 @@
 {% if notebook and can_confirm and notebook.notebook_status == '下書き' %}<form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="updated_at" value="{{ notebook.updated_at|date:'c' }}"><button name="action" value="confirm" data-confirm-action {% if pending %}disabled aria-describedby="review-status"{% endif %}>連絡帳を確認済みにする</button></form>{% endif %}
 {% if vital_difference %}<p class="warning" role="alert">確認時のバイタルとNo.16の現在値に差異があります。</p>{% endif %}
 {% if notebook and can_confirm and notebook.notebook_status == '確認済み' %}<form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="updated_at" value="{{ notebook.updated_at|date:'c' }}"><button name="action" value="reconfirm">明示的に再確認してバイタルを更新</button></form>{% endif %}</section>{% endif %}
+{% if notebook and notebook.notebook_status == '公開済み' and not photo_publish_only and can_correct_any %}
+<section id="published-correction"><h2>公開済み内容の共通例外訂正</h2>
+{% if correction_success %}<p role="status">訂正を記録しました。家族への訂正案内が別途必要です。</p>{% endif %}
+{% if correction_status.corrected %}<p>訂正済み／最新訂正日時：{{ correction_status.latest_at }}</p>{% endif %}
+{% if public_display_error %}<p class="error">{{ public_display_error }} 訂正を停止しています。</p>{% else %}
+<p>本文・確定バイタル・掲載情報の訂正理由を入力し、プレビュー確認後に確定してください。公開済み状態は維持されます。</p>
+{% if correction_preview %}<h3>訂正前後の確認</h3><p>理由：{{ correction_preview.reason }}</p>
+<dl>{% for item in correction_preview.items %}<dt>{{ item.name }}</dt><dd>変更前：{{ item.before|default:"－" }} / 変更後：{{ item.after }}</dd>{% endfor %}</dl>
+{% if correction_preview.display_before != None %}<p>掲載情報（{{ correction_preview.display_path }}）：{{ correction_preview.display_before }} → {{ correction_preview.display_after }}</p>{% endif %}
+<form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="correction_confirm"><label><input type="checkbox" name="confirm_correction" value="1" required>訂正前後を確認し、訂正を確定する</label><button>訂正を確定</button></form>
+{% else %}<form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="correction_preview">
+{{ correction_form.as_p }}<button>訂正内容を確認</button></form>{% endif %}
+{% endif %}</section>{% endif %}
 {% endif %}
 {% if photos %}<section id="notebook-photos"><h2>{% if photo_publish_only %}対象写真{% else %}写真候補{% endif %}</h2>
 <label><input type="checkbox" id="hide-private-photos">非公開写真を非表示</label>
 {% for item in photos %}<article class="notebook-photo" data-private="{% if item.relation and item.relation.publish_status == '非公開' %}true{% else %}false{% endif %}">
 <p>{% if item.relation %}<img src="{% if permissions.photo %}{% url 'photo-image' item.photo.pk %}{% else %}{% url 'notebook-photo-image' item.relation.pk %}{% endif %}" alt="公開判断対象の写真">{% elif permissions.photo %}<img src="{% url 'photo-image' item.photo.pk %}" alt="写真候補">{% endif %}<br>撮影日時：{{ item.photo.captured_at|default:item.photo.created_at }}{% if item.relation %}／公開状態：{{ item.relation.publish_status }}{% else %}／候補（No.26作成前のため公開切替不可）{% endif %}</p>
-{% if item.relation and can_publish_photo %}<form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="photo_publication"><input type="hidden" name="relation_id" value="{{ item.relation.pk }}"><input type="hidden" name="expected_status" value="{{ item.relation.publish_status }}"><input type="hidden" name="publish_status" value="{% if item.relation.publish_status == '公開' %}非公開{% else %}公開{% endif %}"><button>{% if item.relation.publish_status == '公開' %}非公開にする{% else %}公開する{% endif %}</button></form>{% elif item.relation and publication_blocked %}<p>公開済み連絡帳の写真変更は、共通例外訂正が利用可能になるまで通常操作できません。</p>{% endif %}
+{% if item.relation and can_publish_photo and not publication_blocked %}<form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="photo_publication"><input type="hidden" name="relation_id" value="{{ item.relation.pk }}"><input type="hidden" name="expected_status" value="{{ item.relation.publish_status }}"><input type="hidden" name="publish_status" value="{% if item.relation.publish_status == '公開' %}非公開{% else %}公開{% endif %}"><button>{% if item.relation.publish_status == '公開' %}非公開にする{% else %}公開する{% endif %}</button></form>{% endif %}
+{% if item.relation and publication_blocked and item.relation.publish_status == '公開' and can_correct_photo %}<form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="photo_correction_release"><input type="hidden" name="relation_id" value="{{ item.relation.pk }}"><label>訂正理由 <textarea name="reason" required maxlength="1000"></textarea></label><label><input type="checkbox" name="confirm_correction" value="1" required>この写真の掲載解除を確認</label><button>公開済み写真を解除</button></form>
+{% if can_replace_photo %}<form method="post" enctype="multipart/form-data" class="photo-correction-replace">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="photo_correction_replace"><input type="hidden" name="relation_id" value="{{ item.relation.pk }}"><label>差替え写真（JPEG・PNG、10MB以下）<input type="file" name="replacement_photo" accept="image/jpeg,image/png" required></label><img data-replacement-preview alt="差替え写真プレビュー" hidden><label>訂正理由 <textarea name="reason" required maxlength="1000"></textarea></label><label><input type="checkbox" name="confirm_correction" value="1" required>旧写真と差替え写真を確認し、差替えを確定する</label><button>公開済み写真を差し替える</button></form>{% endif %}{% endif %}
 </article>{% endfor %}</section>{% endif %}
 {% if not photo_publish_only and publication_preview_available %}<section id="publication-preview"><h2>{% if publication_blocked %}公開済み連絡帳{% else %}家族・本人向け公開対象の確認{% endif %}</h2><p>連絡帳状態：{{ notebook.notebook_status }}。この表示は読み取り専用で、表示だけでは保存状態を変更しません。</p>{% if public_display_error %}<p class="error" role="alert">保存済み公開情報を確認できないため、現在の元記録値を公開済み内容として表示しません。{{ public_display_error }}</p>{% else %}<h3>連絡帳本文</h3><p>{{ notebook.body|linebreaksbr }}</p>
 <h3>健康</h3>{% if public_health %}<p>確認時確定値：体温 {{ public_health.temperature|default:"－" }} ℃、血圧 {{ public_health.systolic|default:"－" }}/{{ public_health.diastolic|default:"－" }}、脈拍 {{ public_health.pulse|default:"－" }}、SpO₂ {{ public_health.oxygen_saturation|default:"－" }}</p>{% for label,value in public_health.notes %}<p>{{ label }}：{{ value }}</p>{% endfor %}{% else %}<p>閲覧権限がないため表示しません。</p>{% endif %}
@@ -38,8 +53,10 @@
 <h3>水分</h3>{% if public_water %}{% if public_water.state == 'no_record' %}<p>記録なし</p>{% else %}<p>推定水分量：{{ public_water.total_ml }}mL</p>{% endif %}{% for note,drink in public_water.notes %}<p>{% if drink %}{{ drink }}／{% endif %}{{ note }}</p>{% endfor %}{% else %}<p>閲覧権限がないため表示しません。</p>{% endif %}
 <h3>観察・気づき等</h3>{% for record in public_observations %}<p>{{ record.category|default:record.record_category }}：{{ record.content }}</p>{% endfor %}{% for record in public_insights %}<p>{{ record.category|default:record.record_category }}：{{ record.content }}</p>{% endfor %}
 <h3>公開対象写真</h3>{% for item in public_photos %}<p><img src="{% if permissions.photo %}{% url 'photo-image' item.photo.pk %}{% else %}{% url 'notebook-photo-image' item.relation.pk %}{% endif %}" alt="公開対象写真">撮影日時：{{ item.photo.captured_at|default:item.photo.created_at }}</p>{% empty %}<p>公開対象の写真はありません。</p>{% endfor %}{% endif %}</section>{% endif %}
-{% if not photo_publish_only %}<p><a href="{% url 'notebook-list' %}">連絡帳一覧へ</a></p><script>
+{% if not photo_publish_only %}<p><a href="{% url 'notebook-list' %}">連絡帳一覧へ</a> <a id="open-notebook-history" href="{% url 'notebook-detail' facility_user.pk %}?history=1">過去の連絡帳</a></p><script>
 (()=>{
+ const historyLink=document.getElementById("open-notebook-history");
+ historyLink?.addEventListener("click",event=>{event.preventDefault();const tab=window.open(historyLink.href,"_blank");if(tab){tab.opener=null;}else{window.alert("過去参照を別タブで開けませんでした。ポップアップを許可してから再度お試しください。入力中の内容はこの画面に保持されています。");}});
  const panel=document.getElementById("review-panel");
  const list=document.getElementById("review-list");
  const status=document.getElementById("review-status");
@@ -89,6 +106,8 @@
 })();
 </script><script>
 (()=>{const checkbox=document.getElementById("hide-private-photos");if(!checkbox)return;checkbox.addEventListener("change",()=>document.querySelectorAll(".notebook-photo").forEach(row=>{if(row.dataset.private==="true")row.hidden=checkbox.checked;}));})();
+</script><script>
+document.querySelectorAll(".photo-correction-replace input[type=file]").forEach(input=>input.addEventListener("change",()=>{const image=input.closest("form").querySelector("[data-replacement-preview]");if(input.files&&input.files[0]){image.src=URL.createObjectURL(input.files[0]);image.hidden=false;}else{image.removeAttribute("src");image.hidden=true;}}));
 </script>{% else %}<script>
 (()=>{const checkbox=document.getElementById("hide-private-photos");if(!checkbox)return;checkbox.addEventListener("change",()=>document.querySelectorAll(".notebook-photo").forEach(row=>{if(row.dataset.private==="true")row.hidden=checkbox.checked;}));})();
 </script>{% endif %}</main></body></html>
