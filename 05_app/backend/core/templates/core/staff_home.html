@@ -18,6 +18,7 @@
     <p role="status">職員としてログイン中です。</p>
     <nav aria-label="職員管理">
       {% if can_view_staff %}<p><a href="{% url 'staff-account-list' %}">職員アカウント管理</a></p>{% elif can_create_staff %}<p><a href="{% url 'staff-account-new' %}">職員アカウント登録</a></p>{% endif %}
+      {% if can_view_family_accounts %}<p><a href="{% url 'family-account-list' %}">家族・本人アカウント管理</a></p>{% endif %}
       {% if can_view_roles %}<p><a href="{% url 'staff-role-list' %}">権限ロール管理</a></p>{% elif can_create_roles %}<p><a href="{% url 'staff-role-new' %}">職員系ロール登録</a></p>{% endif %}
       {% if can_view_operation_settings %}<p><a href="{% url 'facility-operation-settings' %}">施設運営設定</a></p>{% endif %}
       {% if can_view_notebook_system_settings %}<p><a href="{% url 'notebook-public-settings' %}">連絡帳・公開設定</a></p>{% endif %}

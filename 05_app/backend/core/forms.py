@@ -25,6 +25,17 @@ class StaffLoginForm(forms.Form):
     )
 
 
+class FamilyLoginForm(StaffLoginForm):
+    """Login form isolated to family/person entry points."""
+
+    login_identifier = forms.CharField(
+        label="ログイン識別子",
+        max_length=15,
+        strip=True,
+        widget=forms.TextInput(attrs={"autocomplete": "username"}),
+    )
+
+
 class TemporaryPasswordChangeForm(forms.Form):
     login_identifier = forms.CharField(
         label="ログインID",
@@ -55,6 +66,10 @@ class TemporaryPasswordChangeForm(forms.Form):
         if new_password is not None and confirm_password is not None and new_password != confirm_password:
             self.add_error("confirm_password", "新しいパスワードと確認入力が一致しません。")
         return cleaned_data
+
+
+class FamilyTemporaryPasswordChangeForm(TemporaryPasswordChangeForm):
+    """Four-field first/reissued credential change for family/person users."""
 
 
 class NotebookBodyForm(forms.Form):
@@ -183,6 +198,40 @@ class StaffRoleAssignmentForm(forms.Form):
             target_account_group=PermissionRole.AccountGroup.STAFF,
             status=PermissionRole.Status.ENABLED,
         ).order_by("role_name")
+
+
+class FamilyAccountRegistrationForm(forms.Form):
+    account_type = forms.ChoiceField(
+        label="種別",
+        choices=((SystemUser.AccountType.FAMILY, "家族"), (SystemUser.AccountType.PERSON, "本人")),
+    )
+    full_name = forms.CharField(label="氏名", strip=True)
+    name_kana = forms.CharField(label="氏名カナ", required=False, strip=True)
+    user_relationship = forms.CharField(label="使用者続柄（家族の場合・任意）", required=False, strip=True)
+    email = forms.EmailField(label="No.1メールアドレス（任意・発行先には使用しません）", required=False)
+    phone = forms.CharField(
+        validators=[RegexValidator(r"^[0-9-]{0,13}$")], max_length=13, label="電話番号", required=False,
+        error_messages={"invalid": "半角数字と半角ハイフンを13文字以内で入力してください。"},
+    )
+    confirm_registration = forms.BooleanField(label="登録内容と固定ロールを確認しました", required=True)
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("account_type") == SystemUser.AccountType.PERSON:
+            cleaned["user_relationship"] = "本人"
+        return cleaned
+
+
+class FamilyAccountStatusForm(forms.Form):
+    action = forms.ChoiceField(choices=(("stop", "利用終了に伴う手動停止"), ("reactivate", "手動再有効化")), label="操作")
+    reason = forms.CharField(label="再有効化の理由", required=False, max_length=300, strip=True)
+    confirm_change = forms.BooleanField(label="対象者・利用終了状態・変更内容を確認しました", required=True)
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("action") == "reactivate" and not cleaned.get("reason"):
+            self.add_error("reason", "再有効化の理由を入力してください。")
+        return cleaned
 
 
 class ReasonForm(forms.Form):
@@ -317,6 +366,30 @@ class CredentialManagementForm(forms.Form):
                 "operator_reference", "reason",
             )
         })
+
+
+class FamilyCredentialManagementForm(CredentialManagementForm):
+    recipient_category = forms.ChoiceField(
+        label="受取人区分",
+        choices=(
+            ("", "選択してください"),
+            (SystemUser.AccountType.FAMILY, "家族"),
+            (SystemUser.AccountType.PERSON, "本人"),
+        ),
+    )
+    verification_result = forms.ChoiceField(
+        choices=(("", "選択してください"), ("一致", "一致"), ("不一致", "不一致")),
+        label="本人確認結果",
+    )
+    recipient_authority_result = forms.ChoiceField(
+        choices=(("", "選択してください"), ("確認済み", "確認済み"), ("未確認", "未確認")),
+        label="受取権限確認",
+    )
+    verification_method = forms.CharField(
+        max_length=300,
+        label="No.4の窓口情報等、独立情報との照合方法",
+        help_text="申告内容だけで確認せず、登録済みの独立情報と照合してください。不一致・確認不能時は発行しないでください。",
+    )
 
 
 class InPersonDeliveryConfirmationForm(forms.Form):

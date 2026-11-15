@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import secrets
 import string
+from urllib.parse import urlsplit, urlunsplit
 from collections import Counter
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import uuid4
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.mail import send_mail
+from django.core.validators import validate_email
 from django.db import transaction
 from django.utils import timezone
 
 from core.models import (
+    FacilityUser,
     FunctionPermission,
     OperationHistory,
     PermissionRole,
@@ -485,6 +489,224 @@ def revoke_staff_credentials(request, target_user_id, evidence):
     return {"issuance_id": issuance_id, "credential_status": user.credential_status}
 
 
+def _family_authorized_actor(request):
+    if not has_staff_permission(request, "FAMILY_ACCOUNT", "manage"):
+        raise CredentialOperationError("家族・本人アカウントの管理権限がありません。")
+    try:
+        return SystemUser.objects.get(pk=request.user.pk)
+    except Exception as exc:
+        raise CredentialOperationError("操作者の権限を確認できません。") from exc
+
+
+def _family_target(user, *, lock_role=False):
+    from core.services.family_roles import get_valid_family_role
+
+    if user.account_type not in {SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON} or not user.facility_user_id:
+        raise CredentialOperationError("対象の家族・本人アカウントを確認できません。")
+    role = get_valid_family_role(lock=lock_role)
+    if role is None or role.pk != user.permission_role_id:
+        raise CredentialOperationError("No.2固定ロールまたはNo.3固定権限が不足・不整合です。認証情報操作を保留しました。")
+    return role
+
+
+def _family_mail_body(user, password, expires_at):
+    login_url, support_contact = _email_configuration()
+    parts = urlsplit(login_url)
+    if parts.scheme not in {"https", "http"} or not parts.netloc:
+        raise CredentialOperationError("家族・本人向けログインURLの形式を確認できません。")
+    family_login_url = urlunsplit((parts.scheme, parts.netloc, "/family/login/", "", ""))
+    return (
+        "Project A 家族・本人向けログイン情報をお知らせします。\n\n"
+        f"ログインURL: {family_login_url}\n"
+        f"ログイン識別子: {user.login_identifier}\n"
+        f"一時パスワード: {password}\n"
+        f"有効期限: {timezone.localtime(expires_at).isoformat(timespec='minutes')}\n\n"
+        "初回ログイン後、画面の案内に従ってパスワードを変更してください。\n"
+        f"問い合わせ先: {support_contact}\n"
+    )
+
+
+def _prepare_family_credentials(request, target_user_id, evidence, *, reissue):
+    evidence_data = _clean_evidence(evidence)
+    _email_configuration()
+    actor = _family_authorized_actor(request)
+    action = "family_reissue" if reissue else "family_initial_issue"
+    temporary_password = _new_temporary_password()
+    issuance_id = uuid4()
+    expires_at = timezone.now() + timedelta(hours=168)
+    try:
+        with transaction.atomic():
+            user = SystemUser.objects.select_for_update().get(pk=target_user_id)
+            actor = _family_authorized_actor(request)
+            _family_target(user, lock_role=True)
+            if evidence_data["recipient_category"] != user.account_type:
+                raise CredentialOperationError("受取人区分とアカウント種別が一致しません。")
+            facility_user = FacilityUser.objects.select_for_update().get(pk=user.facility_user_id)
+            recipient = facility_user.contact_email.strip()
+            if user.account_status != SystemUser.AccountStatus.ENABLED:
+                raise CredentialOperationError("無効なアカウントには認証情報を発行できません。")
+            if not recipient:
+                raise CredentialOperationError("No.4窓口メールアドレスが未登録のため発行を保留しました。No.1メールは代用しません。")
+            try:
+                validate_email(recipient)
+            except ValidationError as exc:
+                raise CredentialOperationError("No.4窓口メールアドレスの形式を確認できないため発行を保留しました。") from exc
+            if user.credential_status == SystemUser.CredentialStatus.PREPARING:
+                raise CredentialOperationError("発行準備中です。再送せず、管理者が状態確認・失効を行ってください。")
+            allowed = {SystemUser.CredentialStatus.NOT_ISSUED}
+            if reissue:
+                allowed |= {
+                    SystemUser.CredentialStatus.TEMPORARY,
+                    SystemUser.CredentialStatus.REGULAR,
+                    SystemUser.CredentialStatus.REVOKED,
+                }
+            if user.credential_status not in allowed:
+                raise CredentialOperationError("現在の認証状態ではこの発行操作を実行できません。")
+            if user.credential_status == SystemUser.CredentialStatus.NOT_ISSUED and user.has_usable_password():
+                raise CredentialOperationError("未発行状態に使用可能なパスワードが残っているため発行を拒否しました。")
+            before = _snapshot(user)
+            user.set_password(temporary_password)
+            user.issuance_id = issuance_id
+            user.temporary_expires_at = expires_at
+            user.credential_status = SystemUser.CredentialStatus.PREPARING
+            user.save(update_fields=("password", ISSUANCE_ID_KEY, "temporary_expires_at", "credential_status", "updated_at"))
+            _write_history(
+                user, before, _snapshot(user), actor=actor, action=action + "_prepare",
+                evidence=evidence_data, issuance_id=issuance_id,
+            )
+            _write_log(
+                level=SystemLog.LogLevel.INFO,
+                event="Family/person credential issuance prepared; authentication remains unavailable.",
+                issuance_id=issuance_id, action=action, user_id=user.pk,
+            )
+    except CredentialOperationError:
+        raise
+    except Exception as exc:
+        raise CredentialOperationError("発行準備を確定できませんでした。メールは送信していません。") from exc
+    return temporary_password, issuance_id, expires_at, recipient, evidence_data
+
+
+def _mark_family_issue_failed(user_id, issuance_id, *, action, reason):
+    try:
+        with transaction.atomic():
+            user = SystemUser.objects.select_for_update().get(pk=user_id)
+            if user.issuance_id != issuance_id or user.credential_status != SystemUser.CredentialStatus.PREPARING:
+                return False
+            before = _snapshot(user)
+            user.set_unusable_password()
+            user.credential_status = SystemUser.CredentialStatus.REVOKED
+            user.temporary_expires_at = None
+            user.save(update_fields=("password", "credential_status", "temporary_expires_at", "updated_at"))
+            _write_history(
+                user, before, _snapshot(user), actor=None, action=action + "_failed_revoke",
+                evidence={"reason": reason}, issuance_id=issuance_id,
+            )
+            _write_log(
+                level=SystemLog.LogLevel.ERROR,
+                event="Family/person credential email failed or became uncertain; credentials were revoked where state could be confirmed.",
+                issuance_id=issuance_id, action=action, user_id=user.pk, error_type=reason,
+            )
+        return True
+    except Exception:
+        return False
+
+
+def _activate_family_after_send(user_id, issuance_id, expected_email, evidence, *, action):
+    with transaction.atomic():
+        user = SystemUser.objects.select_for_update().get(pk=user_id)
+        _family_target(user, lock_role=True)
+        facility_user = FacilityUser.objects.select_for_update().get(pk=user.facility_user_id)
+        if (
+            user.account_status != SystemUser.AccountStatus.ENABLED
+            or user.issuance_id != issuance_id
+            or user.credential_status != SystemUser.CredentialStatus.PREPARING
+            or user.temporary_expires_at is None
+            or user.temporary_expires_at <= timezone.now()
+            or facility_user.contact_email.strip() != expected_email
+            or not user.has_usable_password()
+        ):
+            raise CredentialOperationError("送信後の対象状態・送信先が一致しないため認証を有効化しません。")
+        before = _snapshot(user)
+        user.credential_status = SystemUser.CredentialStatus.TEMPORARY
+        user.save(update_fields=("credential_status", "updated_at"))
+        _write_history(
+            user, before, _snapshot(user), actor=None, action=action + "_smtp_accepted",
+            evidence={**evidence, "result": "SMTP受付"}, issuance_id=issuance_id,
+        )
+        _write_log(
+            level=SystemLog.LogLevel.INFO,
+            event="SMTP accepted the family/person credential email and temporary authentication was enabled.",
+            issuance_id=issuance_id, action=action, user_id=user.pk,
+        )
+
+
+def _send_family_and_activate(user_id, prepared, *, action):
+    password, issuance_id, expires_at, recipient, evidence = prepared
+    user = SystemUser.objects.get(pk=user_id)
+    try:
+        sent = send_mail(
+            subject="Project A 家族・本人向けログイン情報",
+            message=_family_mail_body(user, password, expires_at),
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[recipient],
+            fail_silently=False,
+        )
+        if sent != 1:
+            raise RuntimeError("SMTP did not accept exactly one message")
+    except Exception as exc:
+        _mark_family_issue_failed(user_id, issuance_id, action=action, reason=type(exc).__name__)
+        raise CredentialOperationError("メール送信に失敗または結果不明のため、認証を有効化しませんでした。自動再送は行いません。") from None
+    try:
+        _activate_family_after_send(user_id, issuance_id, recipient, evidence, action=action)
+    except Exception as exc:
+        try:
+            current = SystemUser.objects.get(pk=user_id)
+            if current.issuance_id == issuance_id and current.credential_status == SystemUser.CredentialStatus.TEMPORARY:
+                return {"issuance_id": issuance_id, "credential_status": current.credential_status}
+        except Exception:
+            pass
+        _mark_family_issue_failed(user_id, issuance_id, action=action, reason=type(exc).__name__)
+        raise CredentialOperationError("送信後のDB確定結果を確認できません。再送せず状態確認・手動失効へ移行してください。") from None
+    del password
+    return {"issuance_id": issuance_id, "credential_status": SystemUser.CredentialStatus.TEMPORARY}
+
+
+def issue_family_credentials(request, target_user_id, evidence, *, reissue=False):
+    """Issue family/person credentials only to the linked No.4 contact email."""
+    action = "family_reissue" if reissue else "family_initial_issue"
+    prepared = _prepare_family_credentials(request, target_user_id, evidence, reissue=reissue)
+    return _send_family_and_activate(target_user_id, prepared, action=action)
+
+
+def revoke_family_credentials(request, target_user_id, evidence):
+    _family_authorized_actor(request)
+    evidence_data = _clean_evidence(evidence)
+    with transaction.atomic():
+        user = SystemUser.objects.select_for_update().get(pk=target_user_id)
+        actor = _family_authorized_actor(request)
+        _family_target(user, lock_role=True)
+        if evidence_data["recipient_category"] != user.account_type:
+            raise CredentialOperationError("受取人区分とアカウント種別が一致しません。")
+        if user.credential_status == SystemUser.CredentialStatus.REVOKED and not user.has_usable_password():
+            raise CredentialOperationError("認証情報は既に失効しています。")
+        before = _snapshot(user)
+        issuance_id = user.issuance_id
+        user.set_unusable_password()
+        user.credential_status = SystemUser.CredentialStatus.REVOKED
+        user.temporary_expires_at = None
+        user.save(update_fields=("password", "credential_status", "temporary_expires_at", "updated_at"))
+        _write_history(
+            user, before, _snapshot(user), actor=actor, action="family_emergency_revoke",
+            evidence=evidence_data, issuance_id=issuance_id,
+        )
+        _write_log(
+            level=SystemLog.LogLevel.INFO,
+            event="Family/person credential revoked.", issuance_id=issuance_id,
+            action="family_emergency_revoke", user_id=user.pk,
+        )
+    return {"issuance_id": issuance_id, "credential_status": user.credential_status}
+
+
 def find_initial_admin():
     """Find A only through the successful setup ID and its No.29 target record."""
     success_logs = list(SystemLog.objects.filter(
@@ -520,7 +742,7 @@ def _validate_initial_setup(admin, setup_id, histories):
         Command as SetupCommand,
     )
 
-    roles = list(PermissionRole.objects.all())
+    roles = list(PermissionRole.objects.filter(target_account_group=PermissionRole.AccountGroup.STAFF))
     role_map = {role.role_name: role for role in roles}
     if len(roles) != 3 or set(role_map) != set(ROLE_NAMES):
         raise CredentialOperationError("初回セットアップのロール構成が不正です。")
@@ -528,7 +750,9 @@ def _validate_initial_setup(admin, setup_id, histories):
         raise CredentialOperationError("初回セットアップの対象区分が不正です。")
     if role_map[ROLE_GENERAL].status != PermissionRole.Status.DISABLED or role_map[ROLE_REVIEWER].status != PermissionRole.Status.DISABLED or role_map[ROLE_MANAGER].status != PermissionRole.Status.ENABLED:
         raise CredentialOperationError("初回セットアップのロール状態が不正です。")
-    permissions = list(FunctionPermission.objects.select_related("permission_role"))
+    permissions = list(FunctionPermission.objects.filter(
+        permission_role__target_account_group=PermissionRole.AccountGroup.STAFF,
+    ).select_related("permission_role"))
     if len(permissions) != 93:
         raise CredentialOperationError("初回セットアップの権限設定件数が不正です。")
     setup_command = SetupCommand()

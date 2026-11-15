@@ -1,4 +1,4 @@
-"""Change a staff member's temporary password without issuing a session."""
+"""Change an eligible user's temporary password without issuing a session."""
 
 from dataclasses import dataclass
 
@@ -8,7 +8,13 @@ from django.db import transaction
 from django.utils import timezone
 
 from core.models import OperationHistory, SystemLog, SystemUser
-from core.services.login_attempts import LoginResult, login_staff, _current_staff_user_locked
+from core.services.login_attempts import (
+    LoginResult,
+    _current_family_user_locked,
+    _current_staff_user_locked,
+    login_family,
+    login_staff,
+)
 
 
 class PasswordChangeOutcome:
@@ -39,12 +45,16 @@ def _record_technical_failure(error):
         return
 
 
-def change_temporary_password(request, login_identifier, temporary_password, new_password):
+def change_temporary_password(request, login_identifier, temporary_password, new_password, *, family=False):
     """Verify the temporary credential through the existing throttled login flow,
     then atomically update No.1 and its No.29 history without creating a session.
     """
     try:
-        login_result = login_staff(request, login_identifier, temporary_password)
+        login_result = (
+            login_family(request, login_identifier, temporary_password)
+            if family
+            else login_staff(request, login_identifier, temporary_password)
+        )
     except Exception as error:
         _record_technical_failure(error)
         return PasswordChangeResult(PasswordChangeOutcome.TECHNICAL_FAILURE)
@@ -61,7 +71,11 @@ def change_temporary_password(request, login_identifier, temporary_password, new
         candidate = SystemUser.objects.get_by_natural_key(login_identifier)
         with transaction.atomic():
             now = timezone.now()
-            user = _current_staff_user_locked(candidate.pk, now)
+            user = (
+                _current_family_user_locked(candidate.pk, now)
+                if family
+                else _current_staff_user_locked(candidate.pk, now)
+            )
             if (
                 user is None
                 or user.credential_status != SystemUser.CredentialStatus.TEMPORARY

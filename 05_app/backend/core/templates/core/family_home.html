@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>連絡帳 | Project A</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; }
+    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; }
+    main { max-width: 48rem; margin: 0 auto; }
+    header, section, article, form.search { background: #fff; border: 1px solid #d7dde3; border-radius: .5rem; }
+    header, section { padding: 1rem; margin-bottom: 1rem; }
+    article { padding: 1rem; margin: .75rem 0; }
+    h1 { font-size: 1.45rem; margin: 0 0 .35rem; }
+    h2 { font-size: 1.15rem; }
+    label { display: block; font-weight: 600; margin-bottom: .35rem; }
+    input, button, a.button { box-sizing: border-box; min-height: 2.75rem; padding: .55rem .8rem; font: inherit; }
+    input[type=date] { width: 100%; max-width: 20rem; }
+    button { cursor: pointer; }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+    a { color: #145da0; }
+    .status { padding: .75rem; background: #fff7df; border-radius: .25rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>公開済み連絡帳</h1>
+      <p role="status">家族・本人としてログインしています。</p>
+      <form method="post" action="{% url 'family-logout' %}">
+        {% csrf_token %}<button type="submit">ログアウト</button>
+      </form>
+    </header>
+
+    <section>
+      <h2>日付で探す</h2>
+      <form class="search" method="get" action="{% url 'family-home' %}">
+        <label for="notebook-date">対象日</label>
+        <input id="notebook-date" type="date" name="date" value="{{ requested_date }}">
+        <div class="actions"><button type="submit">検索</button><a href="{% url 'family-home' %}">検索を解除</a></div>
+      </form>
+      {% if date_error %}<p class="status" role="alert">日付を確認して、もう一度検索してください。</p>{% endif %}
+      {% if requested_date and not date_error %}<p>{{ requested_date }}の公開済み連絡帳</p>{% endif %}
+    </section>
+
+    <section aria-labelledby="notebook-list-heading">
+      <h2 id="notebook-list-heading">連絡帳一覧</h2>
+      {% for notebook in notebooks %}
+        <article>
+          <h3>{{ notebook.target_date|date:"Y年n月j日" }}</h3>
+          <p>公開済みの連絡帳</p>
+          <a class="button" href="{% url 'family-notebook-detail' notebook.pk %}">連絡帳を読む</a>
+        </article>
+      {% empty %}
+        <p class="status">公開済みの連絡帳はありません。</p>
+      {% endfor %}
+      {% if has_more %}<p><a class="button" href="{% url 'family-home' %}?page={{ next_page }}">さらに表示（10件）</a></p>{% endif %}
+    </section>
+  </main>
+</body>
+</html>

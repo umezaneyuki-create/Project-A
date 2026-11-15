@@ -8,17 +8,19 @@ import json
 import uuid
 from django.core.paginator import Paginator
 from django.core import signing
-from django.http import JsonResponse
-from django.http import FileResponse, Http404
+from django.http import FileResponse, Http404, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.db.models import Q
-from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from django.utils import timezone
 from django.utils.http import content_disposition_header
 
 from core.forms import (
     CredentialManagementForm,
+    FamilyAccountRegistrationForm,
+    FamilyAccountStatusForm,
+    FamilyCredentialManagementForm,
     ActivityMasterForm,
     ActivityOrderForm,
     ActivityPlanForm,
@@ -64,6 +66,8 @@ from core.forms import (
     StaffAccountListForm,
     StaffBasicEditForm,
     StaffLoginForm,
+    FamilyLoginForm,
+    FamilyTemporaryPasswordChangeForm,
     StaffRoleAssignmentForm,
     StaffRoleForm,
     StaffRoleListForm,
@@ -87,13 +91,26 @@ from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, 
 from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, HolidayYear, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealMenuSource, MealRecord, OtherRecord
 from core.models import Notebook, NotebookPhotoRelation, Photo, PhotoFacilityUserRelation
-from core.services.notebooks import NotebookOperationError, confirm_notebook, create_notebook, current_vitals, edit_notebook, get_published_display, publish_notebook, reconfirm_notebook_vitals, save_and_confirm_notebook, search_notebook_history, start_notebook_edit
+from core.services.family_accounts import (
+    FamilyAccountError,
+    change_family_account_status,
+    deadline_access_stopped,
+    list_family_account_rows,
+    register_family_account,
+)
+from core.services.notebooks import (
+    NotebookOperationError, confirm_notebook, create_notebook, current_vitals, edit_notebook,
+    family_notebook_context, family_published_notebook_detail, family_published_photo,
+    get_published_display, list_family_published_notebooks, publish_notebook,
+    reconfirm_notebook_vitals, save_and_confirm_notebook, search_notebook_history,
+    start_notebook_edit,
+)
 from core.services.notebook_corrections import (
     NotebookCorrectionError, correct_published_notebook, correction_status,
     correction_targets, get_corrected_display, release_published_photo,
     replace_published_photo,
 )
-from core.services.login_attempts import LoginResult, login_staff
+from core.services.login_attempts import LoginResult, login_family, login_staff
 from core.services.staff_account_management import (
     DuplicateStaffCandidates,
     FUNCTION_CODES,
@@ -127,7 +144,11 @@ from core.services.visit_schedule import (
     log_recheck_failure,
     recheck_target_day,
 )
-from core.services.session_authentication import logout_staff
+from core.services.session_authentication import (
+    logout_staff,
+    mark_family_session_activity,
+    mark_staff_session_activity,
+)
 from core.services.photos import (
     PhotoOperationError,
     add_photo_tag,
@@ -349,6 +370,7 @@ def _staff_home_links(request):
                                         for operation in ("view", "create", "edit", "delete", "confirm", "publish")),
         "can_view_facility_users": _can(request, "CLIENT_MANAGE", "view"),
         "can_create_facility_users": _can(request, "CLIENT_MANAGE", "create"),
+        "can_view_family_accounts": _can(request, "FAMILY_ACCOUNT", "view"),
         "can_access_a1": _has_a1_access(request),
         "can_access_meal_menus": (
             _can(request, "MEAL_MENU", "view") or _can(request, "MEAL_MENU", "create")
@@ -486,9 +508,211 @@ def staff_login(request):
     return render(request, "core/staff_login.html", {"form": form})
 
 
+@require_http_methods(["GET", "POST"])
+def family_login(request):
+    if getattr(getattr(request, "user", None), "is_authenticated", False):
+        if request.user.account_type in {SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON}:
+            return redirect("family-home")
+
+    if request.method == "GET":
+        return render(request, "core/family_login.html", {"form": FamilyLoginForm()})
+    form = FamilyLoginForm(request.POST)
+    if not form.is_valid():
+        return render(request, "core/family_login.html", {"form": form})
+    result = login_family(request, form.cleaned_data["login_identifier"], form.cleaned_data["password"])
+    if result == LoginResult.AUTHENTICATED:
+        return redirect("family-home")
+    if result == LoginResult.TEMPORARY_PASSWORD_CHANGE_REQUIRED:
+        return render(
+            request,
+            "core/family_login.html",
+            {"form": FamilyLoginForm(), "requires_password_change": True},
+        )
+    form.add_error(None, GENERIC_LOGIN_ERROR)
+    return render(request, "core/family_login.html", {"form": form})
+
+
+@require_http_methods(["GET", "POST"])
+def family_temporary_password_change(request):
+    if request.method == "GET":
+        return render(
+            request,
+            "core/family_temporary_password_change.html",
+            {"form": FamilyTemporaryPasswordChangeForm()},
+        )
+    form = FamilyTemporaryPasswordChangeForm(request.POST)
+    if not form.is_valid():
+        return render(request, "core/family_temporary_password_change.html", {"form": form})
+    result = change_temporary_password(
+        request,
+        form.cleaned_data["login_identifier"],
+        form.cleaned_data["temporary_password"],
+        form.cleaned_data["new_password"],
+        family=True,
+    )
+    if result.outcome == PasswordChangeOutcome.COMPLETED:
+        return render(
+            request,
+            "core/family_temporary_password_change.html",
+            {"form": FamilyTemporaryPasswordChangeForm(), "completed": True},
+        )
+    if result.outcome == PasswordChangeOutcome.INVALID_NEW_PASSWORD:
+        for message in result.validation_messages:
+            form.add_error("new_password", message)
+    else:
+        form.add_error(None, GENERIC_CREDENTIAL_ERROR)
+    return render(request, "core/family_temporary_password_change.html", {"form": form})
+
+
+@require_http_methods(["GET"])
+def family_home(request):
+    user = getattr(request, "user", None)
+    if not getattr(user, "is_authenticated", False):
+        return redirect("family-login")
+    if user.account_type not in {SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON}:
+        return HttpResponseForbidden("この画面を利用できません。")
+    identity = family_notebook_context(request)
+    if identity is None:
+        raise Http404
+    account, facility_user = identity
+
+    requested_date = request.GET.get("date", "").strip()
+    target_date = None
+    date_error = False
+    if requested_date:
+        try:
+            target_date = date.fromisoformat(requested_date)
+            if target_date.isoformat() != requested_date:
+                raise ValueError
+        except ValueError:
+            date_error = True
+
+    page_error = False
+    try:
+        page = int(request.GET.get("page", "0")) if not target_date and not date_error else 0
+    except (TypeError, ValueError):
+        page = 0
+        page_error = True
+    page = min(max(page, 0), 100000)
+    if date_error:
+        rows = []
+        has_more = False
+    else:
+        rows = list_family_published_notebooks(
+            facility_user_id=facility_user.pk,
+            target_date=target_date,
+            page=page,
+        )
+        has_more = target_date is None and len(rows) > 10
+        rows = rows[:10]
+        if not page_error:
+            mark_family_session_activity(request)
+    return render(request, "core/family_home.html", {
+        "account": account,
+        "facility_user": facility_user,
+        "notebooks": rows,
+        "requested_date": requested_date,
+        "date_error": date_error,
+        "has_more": has_more,
+        "next_page": page + 1,
+        "page": page,
+    })
+
+
+@require_GET
+def family_notebook_detail(request, notebook_id):
+    user = getattr(request, "user", None)
+    if not getattr(user, "is_authenticated", False):
+        return redirect("family-login")
+    if user.account_type not in {SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON}:
+        return HttpResponseForbidden("この画面を利用できません。")
+    identity = family_notebook_context(request)
+    if identity is None:
+        raise Http404
+    _account, facility_user = identity
+    notebook = Notebook.objects.filter(
+        pk=notebook_id,
+        facility_user_id=facility_user.pk,
+        notebook_status=Notebook.Status.PUBLISHED,
+    ).first()
+    if notebook is None:
+        raise Http404
+    try:
+        display = family_published_notebook_detail(
+            notebook, facility_user_id=facility_user.pk,
+        )
+    except Exception as exc:
+        # A damaged public snapshot or photo relation is never replaced with live source data.
+        raise Http404 from exc
+    confirmed = {
+        "temperature": notebook.confirmed_temperature,
+        "systolic": notebook.confirmed_systolic_blood_pressure,
+        "diastolic": notebook.confirmed_diastolic_blood_pressure,
+        "pulse": notebook.confirmed_pulse,
+        "oxygen_saturation": notebook.confirmed_oxygen_saturation,
+    }
+    mark_family_session_activity(request)
+    return render(request, "core/family_notebook_detail.html", {
+        "facility_user": facility_user,
+        "notebook": notebook,
+        "payload": display["payload"],
+        "photos": display["photos"],
+        "corrected": display["correction_status"]["corrected"],
+        "corrected_at": display["correction_status"]["latest_at"],
+        "confirmed": confirmed,
+        "has_confirmed": any(value is not None for value in confirmed.values()),
+    })
+
+
+@require_GET
+def family_notebook_photo_image(request, relation_id):
+    user = getattr(request, "user", None)
+    if not getattr(user, "is_authenticated", False):
+        return redirect("family-login")
+    if user.account_type not in {SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON}:
+        return HttpResponseForbidden("この画像を利用できません。")
+    identity = family_notebook_context(request)
+    if identity is None:
+        raise Http404
+    _account, facility_user = identity
+    try:
+        photo = family_published_photo(
+            relation_id=relation_id,
+            facility_user_id=facility_user.pk,
+            notebook_id=(int(request.GET["notebook_id"]) if "notebook_id" in request.GET else None),
+        )
+        suffix = photo.file_reference.name.lower().rsplit(".", 1)[-1]
+        if suffix not in {"jpg", "jpeg", "png"}:
+            raise Http404
+        image_file = photo.file_reference.open("rb")
+    except Exception as exc:
+        raise Http404 from exc
+    response = FileResponse(
+        image_file,
+        content_type="image/png" if suffix == "png" else "image/jpeg",
+    )
+    response["Cache-Control"] = "private, no-store"
+    response["X-Content-Type-Options"] = "nosniff"
+    mark_family_session_activity(request)
+    return response
+
+
+@require_POST
+def family_logout(request):
+    user = getattr(request, "user", None)
+    if getattr(user, "is_authenticated", False) and user.account_type not in {
+        SystemUser.AccountType.FAMILY,
+        SystemUser.AccountType.PERSON,
+    }:
+        return redirect("staff-home")
+    logout_staff(request)
+    return redirect("family-login")
+
+
 def staff_home(request):
     if not getattr(getattr(request, "user", None), "is_authenticated", False):
         return redirect("staff-login")
+    request._staff_home_session_activity = True
     return render(request, "core/staff_home.html", _staff_home_links(request))
 
 
@@ -1472,6 +1696,7 @@ def _facility_user_detail_context(
     can_create_weekly = _can(request, "BASIC_WEEKLY_PLAN", "create")
     can_edit_client = _can(request, "CLIENT_MANAGE", "edit")
     can_view_family = _can(request, "FAMILY_ACCOUNT", "view")
+    can_create_family = _can(request, "FAMILY_ACCOUNT", "create")
     family_contact_values = (
         facility_user.contact_name, facility_user.contact_relationship, facility_user.contact_phone,
         facility_user.contact_email, facility_user.contact_address,
@@ -1528,6 +1753,18 @@ def _facility_user_detail_context(
         "can_edit_client": can_edit_client,
         "family_contact_status": family_contact_status,
         "account_status": account_status,
+        "can_create_family_account": can_create_family,
+        "family_account_detail_url": (
+            reverse("family-account-detail", args=(system_account.pk,))
+            if system_account is not None and can_view_family else None
+        ),
+        "family_account_new_url": (
+            reverse("family-account-new") + f"?facility_user_id={facility_user.pk}"
+            if system_account is None and can_create_family else None
+        ),
+        "family_deadline_stopped": bool(
+            system_account and deadline_access_stopped(system_account, facility_user)
+        ),
         "bath_history": bath_history,
         "next_action": next_action,
         "message": message,
@@ -1606,6 +1843,114 @@ def facility_user_detail(request, facility_user_id):
     return render(request, "core/facility_user_detail.html", {
         "is_new": False,
         **_facility_user_detail_context(request, facility_user),
+    })
+
+
+@require_http_methods(["GET"])
+def family_account_list(request):
+    _require_screen_permission(request, "FAMILY_ACCOUNT", "view")
+    return render(request, "core/family_account_list.html", {
+        "rows": list_family_account_rows(),
+        "can_create": _can(request, "FAMILY_ACCOUNT", "create"),
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def family_account_new(request):
+    _require_screen_permission(request, "FAMILY_ACCOUNT", "create")
+    facility_user_id = request.POST.get("facility_user_id") if request.method == "POST" else request.GET.get("facility_user_id")
+    facility_user = get_object_or_404(FacilityUser, pk=facility_user_id)
+    form = FamilyAccountRegistrationForm(request.POST or None)
+    error = ""
+    if request.method == "POST" and form.is_valid():
+        try:
+            account = register_family_account(request, facility_user.pk, form.cleaned_data)
+            return redirect("family-account-detail", account_id=account.pk)
+        except FamilyAccountError as exc:
+            form.add_error(None, str(exc))
+        except Exception:
+            form.add_error(None, "アカウントと登録履歴を確定できませんでした。変更は保存されていません。")
+    return render(request, "core/family_account_new.html", {
+        "form": form,
+        "facility_user": facility_user,
+        "facility_status": derive_facility_user_status(facility_user),
+    })
+
+
+@require_http_methods(["GET", "POST"])
+def family_account_detail(request, account_id):
+    account = get_object_or_404(
+        SystemUser.objects.select_related("facility_user", "permission_role"),
+        pk=account_id,
+        account_type__in=(SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON),
+    )
+    can_view = _can(request, "FAMILY_ACCOUNT", "view")
+    can_manage = _can(request, "FAMILY_ACCOUNT", "manage")
+    if request.method == "GET" and not can_view:
+        raise PermissionDenied("家族・本人アカウントの閲覧権限がありません。")
+    credential_form = FamilyCredentialManagementForm(initial={
+        "credential_action": (
+            "issue" if account.credential_status == SystemUser.CredentialStatus.NOT_ISSUED else "reissue"
+        ),
+        "recipient_category": account.account_type,
+    })
+    status_form = FamilyAccountStatusForm()
+    if request.method == "POST":
+        section = request.POST.get("section")
+        if section == "credential":
+            credential_form = FamilyCredentialManagementForm(request.POST)
+            if credential_form.is_valid():
+                try:
+                    from core.services.credential_issuance import (
+                        CredentialOperationError,
+                        issue_family_credentials,
+                        revoke_family_credentials,
+                    )
+                    action = credential_form.cleaned_data["credential_action"]
+                    if action == "revoke":
+                        revoke_family_credentials(request, account.pk, credential_form.to_evidence())
+                    else:
+                        issue_family_credentials(
+                            request,
+                            account.pk,
+                            credential_form.to_evidence(),
+                            reissue=(action == "reissue"),
+                        )
+                    return redirect(f"{reverse('family-account-detail', args=(account.pk,))}?credential=updated")
+                except CredentialOperationError as exc:
+                    credential_form.add_error(None, str(exc))
+                except Exception:
+                    credential_form.add_error(None, "認証情報を安全に確定できませんでした。再送せず状態を確認してください。")
+        elif section == "status":
+            status_form = FamilyAccountStatusForm(request.POST)
+            if status_form.is_valid():
+                try:
+                    change_family_account_status(
+                        request,
+                        account.pk,
+                        action=status_form.cleaned_data["action"],
+                        reason=status_form.cleaned_data["reason"],
+                    )
+                    return redirect(f"{reverse('family-account-detail', args=(account.pk,))}?status=updated")
+                except FamilyAccountError as exc:
+                    status_form.add_error(None, str(exc))
+                except Exception:
+                    status_form.add_error(None, "状態とNo.29履歴を一体確定できませんでした。変更は保存されていません。")
+        else:
+            credential_form.add_error(None, "操作区分を確認してください。")
+
+    facility_user = FacilityUser.objects.filter(pk=account.facility_user_id).first() if account.facility_user_id else None
+    return render(request, "core/family_account_detail.html", {
+        "account": account,
+        "facility_user": facility_user,
+        "facility_status": derive_facility_user_status(facility_user) if facility_user else "確認不可",
+        "deadline_stopped": bool(facility_user and deadline_access_stopped(account, facility_user)),
+        "can_view": can_view,
+        "can_manage": can_manage,
+        "credential_form": credential_form,
+        "status_form": status_form,
+        "credential_updated": request.GET.get("credential") == "updated",
+        "status_updated": request.GET.get("status") == "updated",
     })
 
 
@@ -2192,6 +2537,7 @@ def staff_account_detail(request, user_id):
                         request, user.pk, basic_form.cleaned_data,
                         expected_updated_at=basic_form.cleaned_data["expected_updated_at"],
                     )
+                    mark_staff_session_activity(request)
                     message = "職員情報を保存しました。"
             elif action == "change_role":
                 role_form = StaffRoleAssignmentForm(request.POST)
@@ -2201,6 +2547,7 @@ def staff_account_detail(request, user_id):
                         reason=role_form.cleaned_data["reason"],
                         expected_updated_at=role_form.cleaned_data["expected_updated_at"],
                     )
+                    mark_staff_session_activity(request)
                     message = "権限ロールを変更しました。"
             elif action in {"initial_enable", "suspend", "resume"}:
                 reason_form = ReasonForm(request.POST)
@@ -2210,6 +2557,7 @@ def staff_account_detail(request, user_id):
                         reason=("" if action == "initial_enable" else reason_form.cleaned_data["reason"]),
                         expected_updated_at=reason_form.cleaned_data["expected_updated_at"],
                     )
+                    mark_staff_session_activity(request)
                     message = "職員アカウントの状態を変更しました。"
             elif action == "credential":
                 credential_form = CredentialManagementForm(request.POST)
@@ -2217,6 +2565,7 @@ def staff_account_detail(request, user_id):
                     evidence = credential_form.to_evidence()
                     if credential_form.cleaned_data["credential_action"] == "revoke":
                         result = revoke_credentials(request, user.pk, evidence)
+                        mark_staff_session_activity(request)
                         message = f"認証情報を失効しました（状態：{result['credential_status']}）。"
                     elif not user.email.strip():
                         result = prepare_staff_credentials_for_in_person(
@@ -2226,6 +2575,7 @@ def staff_account_detail(request, user_id):
                             reissue=credential_form.cleaned_data["credential_action"] == "reissue",
                         )
                         one_time_credentials = result
+                        mark_staff_session_activity(request)
                         delivery_confirm_form = InPersonDeliveryConfirmationForm(initial={
                             "issuance_id": result["issuance_id"],
                         })
@@ -2235,6 +2585,7 @@ def staff_account_detail(request, user_id):
                             request, user.pk, evidence,
                             reissue=credential_form.cleaned_data["credential_action"] == "reissue",
                         )
+                        mark_staff_session_activity(request)
                         message = f"認証情報発行処理の結果を確認してください（状態：{result['credential_status']}）。"
             elif action == "confirm_in_person_delivery":
                 delivery_confirm_form = InPersonDeliveryConfirmationForm(request.POST)
@@ -2244,6 +2595,7 @@ def staff_account_detail(request, user_id):
                         user.pk,
                         delivery_confirm_form.cleaned_data["issuance_id"],
                     )
+                    mark_staff_session_activity(request)
                     message = f"対面交付を確認し、認証状態を更新しました（状態：{result['credential_status']}）。"
             else:
                 raise ManagementOperationError("操作内容を確認できません。")

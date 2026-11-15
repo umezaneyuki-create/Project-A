@@ -1,4 +1,4 @@
-"""PostgreSQL-backed, fail-closed staff login throttling."""
+"""PostgreSQL-backed, fail-closed staff and family/person login throttling."""
 
 import hashlib
 import hmac
@@ -115,24 +115,25 @@ def _save_state(state, update_fields):
     state.save(update_fields=tuple(dict.fromkeys((*update_fields, "updated_at"))))
 
 
-def _write_log(level, details, related_info=None, error_info=None):
+def _write_log(level, details, related_info=None, error_info=None, *, source="core.staff_authentication"):
     SystemLog.objects.create(
         occurred_at=timezone.now(),
         log_level=level,
-        source="core.staff_authentication",
+        source=source,
         event_details=details,
         related_info=related_info or {},
         error_info=error_info,
     )
 
 
-def _best_effort_technical_log(error):
+def _best_effort_technical_log(error, *, family=False):
     try:
         _write_log(
             SystemLog.LogLevel.ERROR,
-            "職員認証の技術処理に失敗しました。",
+            "家族・本人認証の技術処理に失敗しました。" if family else "職員認証の技術処理に失敗しました。",
             related_info={"event": "authentication_technical_failure"},
             error_info={"exception_type": type(error).__name__},
+            source="core.family_authentication" if family else "core.staff_authentication",
         )
     except Exception:
         # Authentication remains denied even if the required log store fails.
@@ -178,22 +179,55 @@ def _current_staff_user_locked(user_id, now):
     return None
 
 
-def _finish_success(request, user_id, verified_password_hash, targets, temporary=False):
+def _current_family_user_locked(user_id, now):
+    user = SystemUser.objects.select_for_update().get(pk=user_id)
+    if user.account_type not in {SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON}:
+        return None
+    if user.facility_user_id is None:
+        return None
+    from core.models import FacilityUser
+    from core.services.family_accounts import family_login_state_valid
+    from core.services.family_roles import get_valid_family_role
+
+    facility_user = FacilityUser.objects.select_for_update().filter(pk=user.facility_user_id).first()
+    role = get_valid_family_role(lock=True)
+    if facility_user is None or role is None or role.pk != user.permission_role_id:
+        return None
+    if not family_login_state_valid(user, facility_user, as_of=timezone.localdate(now)):
+        return None
+    if user.account_status != SystemUser.AccountStatus.ENABLED:
+        return None
+    if user.credential_status == SystemUser.CredentialStatus.REGULAR:
+        return user if user.temporary_expires_at is None else None
+    if (
+        user.credential_status == SystemUser.CredentialStatus.TEMPORARY
+        and user.temporary_expires_at is not None
+        and user.temporary_expires_at > now
+    ):
+        return user
+    return None
+
+
+def _finish_success(request, user_id, verified_password_hash, targets, temporary=False, family=False):
     now = timezone.now()
     with transaction.atomic():
         id_state, source_state = _locked_targets(targets)
         if _active_block((id_state, source_state), now):
             return LoginResult.RATE_LIMITED
 
-        current_user = _current_staff_user_locked(user_id, now)
+        current_user = (
+            _current_family_user_locked(user_id, now)
+            if family
+            else _current_staff_user_locked(user_id, now)
+        )
         if current_user is None:
-            return _record_locked_failure(id_state, source_state, now)
+            return _record_locked_failure(id_state, source_state, now, family=family)
         if current_user.password != verified_password_hash:
-            return _record_locked_failure(id_state, source_state, now)
+            return _record_locked_failure(id_state, source_state, now, family=family)
 
         if temporary:
             if current_user.credential_status != SystemUser.CredentialStatus.TEMPORARY:
-                return _record_locked_failure(id_state, source_state, now)
+                return _record_locked_failure(id_state, source_state, now, family=family)
             id_state.failure_count = 0
             id_state.window_started_at = None
             id_state.blocked_until = None
@@ -201,7 +235,7 @@ def _finish_success(request, user_id, verified_password_hash, targets, temporary
             return LoginResult.TEMPORARY_PASSWORD_CHANGE_REQUIRED
 
         if current_user.credential_status != SystemUser.CredentialStatus.REGULAR:
-            return _record_locked_failure(id_state, source_state, now)
+            return _record_locked_failure(id_state, source_state, now, family=family)
 
         id_state.failure_count = 0
         id_state.window_started_at = None
@@ -213,7 +247,7 @@ def _finish_success(request, user_id, verified_password_hash, targets, temporary
         return LoginResult.AUTHENTICATED
 
 
-def _record_locked_failure(id_state, source_state, now):
+def _record_locked_failure(id_state, source_state, now, *, family=False):
     _reset_expired_id_block(id_state, now)
     if source_state.blocked_until is not None and source_state.blocked_until <= now:
         source_state.blocked_until = None
@@ -242,7 +276,7 @@ def _record_locked_failure(id_state, source_state, now):
     if id_limit_started or source_limit_started:
         _write_log(
             SystemLog.LogLevel.WARN,
-            "ログイン試行を一時制限しました。",
+            "家族・本人ログイン試行を一時制限しました。" if family else "ログイン試行を一時制限しました。",
             related_info={
                 "event": "login_rate_limit_started",
                 "target_types": [
@@ -254,24 +288,26 @@ def _record_locked_failure(id_state, source_state, now):
                     if started
                 ],
             },
+            source="core.family_authentication" if family else "core.staff_authentication",
         )
         return LoginResult.RATE_LIMITED
 
     _write_log(
         SystemLog.LogLevel.WARN,
-        "職員ログインに失敗しました。",
+        "家族・本人ログインに失敗しました。" if family else "職員ログインに失敗しました。",
         related_info={"event": "login_failure"},
+        source="core.family_authentication" if family else "core.staff_authentication",
     )
     return LoginResult.INVALID_CREDENTIALS
 
 
-def _record_failure(targets):
+def _record_failure(targets, *, family=False):
     now = timezone.now()
     with transaction.atomic():
         id_state, source_state = _locked_targets(targets)
         if _active_block((id_state, source_state), now):
             return LoginResult.RATE_LIMITED
-        return _record_locked_failure(id_state, source_state, now)
+        return _record_locked_failure(id_state, source_state, now, family=family)
 
 
 def login_staff(request, login_identifier, password):
@@ -303,4 +339,38 @@ def login_staff(request, login_identifier, password):
         if hasattr(request, "session"):
             _clear_failed_login_session(request)
         _best_effort_technical_log(error)
+        return LoginResult.TECHNICAL_FAILURE
+
+
+def login_family(request, login_identifier, password):
+    """Authenticate a family/person account through the shared throttling flow."""
+    try:
+        if not hasattr(request, "session"):
+            return LoginResult.TECHNICAL_FAILURE
+        targets = _target_digests(request, login_identifier)
+        now = timezone.now()
+        if _is_blocked(targets, now):
+            return LoginResult.RATE_LIMITED
+
+        user = authenticate(
+            request,
+            username=login_identifier,
+            password=password,
+            allow_temporary=True,
+            allow_family=True,
+        )
+        if user is None:
+            return _record_failure(targets, family=True)
+        return _finish_success(
+            request,
+            user.pk,
+            user.password,
+            targets,
+            temporary=user.credential_status == SystemUser.CredentialStatus.TEMPORARY,
+            family=True,
+        )
+    except Exception as error:
+        if hasattr(request, "session"):
+            _clear_failed_login_session(request)
+        _best_effort_technical_log(error, family=True)
         return LoginResult.TECHNICAL_FAILURE

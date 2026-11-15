@@ -99,7 +99,14 @@ def has_staff_permission(request, business_function, operation):
             permission_role_id=user.permission_role_id,
             business_function=business_function,
         ).values_list(permission_field, flat=True).get()
-        return permission_value == FunctionPermission.PermissionValue.ALLOW
+        allowed = permission_value == FunctionPermission.PermissionValue.ALLOW
+        if allowed:
+            checks = getattr(request, "_staff_session_permission_checks", None)
+            if checks is None:
+                checks = set()
+                request._staff_session_permission_checks = checks
+            checks.add((business_function, operation))
+        return allowed
     except Exception:
         # Missing rows, malformed input, and database failures all fail closed.
         return False

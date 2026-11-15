@@ -12,6 +12,8 @@ from core.models import (
     ActivityRecord,
     BathPlan,
     BathRecord,
+    FacilityUser,
+    FunctionPermission,
     HealthRecord,
     MealMenu,
     MealRecord,
@@ -41,6 +43,167 @@ def search_notebook_history(*, facility_user_id, start_date=None, end_date=None)
     if end_date:
         rows = rows.filter(target_date__lte=end_date)
     return rows.order_by("-target_date", "-pk")
+
+
+def family_notebook_context(request):
+    """Reload the linked family/person account and its fixed No.3 view grant."""
+    request_user = getattr(request, "user", None)
+    if (not getattr(request_user, "is_authenticated", False)
+            or request_user.account_type not in {SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON}
+            or request_user.pk is None):
+        return None
+    try:
+        account = SystemUser.objects.get(pk=request_user.pk)
+        facility_user = FacilityUser.objects.get(pk=account.facility_user_id)
+        from core.services.family_accounts import family_login_state_valid
+        from core.services.family_roles import get_valid_family_role
+
+        role = get_valid_family_role()
+        if (role is None or account.permission_role_id != role.pk
+                or not family_login_state_valid(account, facility_user)):
+            return None
+        allowed = FunctionPermission.objects.filter(
+            permission_role_id=role.pk,
+            business_function="NOTEBOOK_MANAGE",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+        ).exists()
+        return (account, facility_user) if allowed else None
+    except Exception:
+        return None
+
+
+def list_family_published_notebooks(*, facility_user_id, target_date=None, page=0, page_size=10):
+    """Return at most one page plus a look-ahead row for one linked No.4."""
+    rows = Notebook.objects.filter(
+        facility_user_id=facility_user_id,
+        notebook_status=Notebook.Status.PUBLISHED,
+    )
+    if target_date is not None:
+        rows = rows.filter(target_date=target_date)
+        page = 0
+    start = page * page_size
+    return list(rows.order_by("-target_date", "-pk")[start:start + page_size + 1])
+
+
+def family_published_notebook_detail(notebook, *, facility_user_id):
+    """Return a validated DEC-159 payload and only its currently published photos."""
+    if (notebook.facility_user_id != facility_user_id
+            or notebook.notebook_status != Notebook.Status.PUBLISHED):
+        raise NotebookOperationError("公開済み連絡帳を確認できません。")
+    from core.services.notebook_corrections import (
+        NotebookCorrectionError, correction_status, get_corrected_display,
+    )
+
+    try:
+        payload = get_corrected_display(notebook)
+        status = correction_status(notebook)
+    except NotebookCorrectionError as exc:
+        raise NotebookOperationError("公開内容を安全に確認できません。") from exc
+    if (not isinstance(payload, dict)
+            or payload.get("format") != "project-a-notebook-public-display"
+            or payload.get("version") != 1
+            or payload.get("target_date") != notebook.target_date.isoformat()
+            or not isinstance(payload.get("photos"), list)):
+        raise NotebookOperationError("公開内容を安全に確認できません。")
+
+    def valid_notes(rows):
+        return (isinstance(rows, list) and all(
+            isinstance(row, dict) and isinstance(row.get("label"), str)
+            and isinstance(row.get("text"), str) for row in rows
+        ))
+
+    bath = payload.get("bath")
+    meals = payload.get("meals")
+    water = payload.get("water")
+    observations = payload.get("observations")
+    insights = payload.get("insights")
+    if (not isinstance(bath, dict) or bath.get("state") not in {"planned", "no_plan"}
+            or not isinstance(bath.get("items"), list)
+            or not isinstance(meals, dict) or meals.get("state") not in {"menus", "no_menu"}
+            or not isinstance(meals.get("items"), list)
+            or not isinstance(water, dict) or water.get("state") not in {"recorded", "no_record"}
+            or isinstance(water.get("estimated_ml"), bool)
+            or not isinstance(water.get("estimated_ml"), int) or water["estimated_ml"] < 0
+            or water.get("unit") != "mL" or not valid_notes(water.get("notes"))
+            or not valid_notes(payload.get("health_notes"))
+            or not isinstance(observations, list) or not isinstance(insights, list)):
+        raise NotebookOperationError("公開内容の構造を安全に確認できません。")
+    if any(not isinstance(row, dict) or not isinstance(row.get("category"), str)
+           or not isinstance(row.get("content"), str) for row in (*observations, *insights)):
+        raise NotebookOperationError("公開内容の構造を安全に確認できません。")
+    for item in bath["items"]:
+        if (not isinstance(item, dict) or item.get("state") not in {"recorded", "no_record"}
+                or (item["state"] == "recorded" and (
+                    not isinstance(item.get("implementation_status"), str)
+                    or not isinstance(item.get("not_performed_reason"), str)
+                    or not isinstance(item.get("skin_status"), str)
+                    or not valid_notes(item.get("notes"))
+                ))):
+            raise NotebookOperationError("公開内容の構造を安全に確認できません。")
+    for item in meals["items"]:
+        if (not isinstance(item, dict) or item.get("state") not in {"recorded", "no_record"}
+                or not isinstance(item.get("meal_type"), str)
+                or not isinstance(item.get("menu_content"), str)
+                or (item["state"] == "recorded" and (
+                    not isinstance(item.get("main_portion"), str)
+                    or not isinstance(item.get("side_portion"), str)
+                    or not valid_notes(item.get("notes"))
+                ))):
+            raise NotebookOperationError("公開内容の構造を安全に確認できません。")
+
+    displayed = {}
+    for item in payload["photos"]:
+        if (not isinstance(item, dict)
+                or isinstance(item.get("relation_id"), bool)
+                or not isinstance(item.get("relation_id"), int)
+                or isinstance(item.get("photo_id"), bool)
+                or not isinstance(item.get("photo_id"), int)
+                or not isinstance(item.get("captured_at"), str)
+                or item["relation_id"] in displayed):
+            raise NotebookOperationError("公開写真情報を安全に確認できません。")
+        displayed[item["relation_id"]] = item
+
+    relations = list(NotebookPhotoRelation.objects.filter(
+        notebook_id=notebook.pk,
+        publish_status=NotebookPhotoRelation.PublishStatus.PUBLISHED,
+    ).select_related("photo").order_by("pk"))
+    if {row.pk for row in relations} != set(displayed):
+        raise NotebookOperationError("公開写真の関連情報を安全に確認できません。")
+    for relation in relations:
+        photo = relation.photo
+        item = displayed[relation.pk]
+        timestamp = photo.captured_at or photo.created_at
+        if (item["photo_id"] != photo.pk
+                or item["captured_at"] != timestamp.isoformat()
+                or _photo_date(photo) != notebook.target_date
+                or not PhotoFacilityUserRelation.objects.filter(
+                    photo_id=photo.pk, facility_user_id=facility_user_id,
+                ).exists()
+                or not photo.file_reference
+                or not photo.file_reference.storage.exists(photo.file_reference.name)):
+            raise NotebookOperationError("公開写真の対象・保存状態を安全に確認できません。")
+    return {"payload": payload, "photos": relations, "correction_status": status}
+
+
+def family_published_photo(*, relation_id, facility_user_id, notebook_id=None):
+    """Resolve a family image ID through ownership, publication, and DEC-159 history."""
+    try:
+        relation = NotebookPhotoRelation.objects.select_related("notebook", "photo").get(
+            pk=relation_id,
+            notebook__facility_user_id=facility_user_id,
+            notebook__notebook_status=Notebook.Status.PUBLISHED,
+            publish_status=NotebookPhotoRelation.PublishStatus.PUBLISHED,
+        )
+        if notebook_id is not None and relation.notebook_id != notebook_id:
+            raise NotebookOperationError("公開写真を確認できません。")
+        detail = family_published_notebook_detail(
+            relation.notebook, facility_user_id=facility_user_id,
+        )
+        if relation.pk not in {row.pk for row in detail["photos"]}:
+            raise NotebookOperationError("公開写真を確認できません。")
+        return relation.photo
+    except NotebookPhotoRelation.DoesNotExist as exc:
+        raise NotebookOperationError("公開写真を確認できません。") from exc
 
 
 def _require_postgres():

@@ -9,6 +9,11 @@ from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 
 from core.models import FunctionPermission, OperationHistory, PermissionRole, SystemLog, SystemUser
+from core.services.family_roles import (
+    FAMILY_ROLE_NAME,
+    expected_family_permission_values,
+    get_valid_family_role,
+)
 
 
 ROLE_GENERAL = "一般職員"
@@ -125,6 +130,7 @@ ADVISORY_LOCK_NAMESPACE = 0x50524A41  # "PRJA"
 ADVISORY_LOCK_NAME = 0x494E4954  # "INIT"
 LOGIN_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 SETUP_ID_KEY = "initial_setup_id"
+FAMILY_SETUP_ID_KEY = "family_fixed_role_setup_id"
 
 
 class SetupStateError(Exception):
@@ -159,6 +165,10 @@ class Command(BaseCommand):
                 self._assert_pristine_setup_state()
                 role_map = self._create_roles()
                 permissions = self._create_permissions(role_map)
+                family_setup_id = uuid4()
+                family_role = self._create_family_role()
+                family_permissions = self._create_family_permissions(family_role)
+                self._create_family_role_history(family_setup_id, family_role, family_permissions)
                 admin = self._create_admin_user(
                     role_map[ROLE_MANAGER],
                     full_name=admin_name,
@@ -167,7 +177,8 @@ class Command(BaseCommand):
                 )
                 self._create_operation_history(setup_id, role_map, permissions, admin)
                 self._validate_six_conditions(setup_id, role_map, admin)
-                self._create_success_log(setup_id, role_map, admin)
+                self._validate_family_role(family_setup_id, family_role, family_permissions)
+                self._create_success_log(setup_id, family_setup_id, role_map, family_role, admin)
         except Exception as exc:
             self._write_error_log(setup_id, exc)
             if isinstance(exc, CommandError):
@@ -202,6 +213,73 @@ class Command(BaseCommand):
                 ),
             )
         return role_map
+
+    def _create_family_role(self):
+        return PermissionRole.objects.create(
+            role_name=FAMILY_ROLE_NAME,
+            target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON,
+            status=PermissionRole.Status.ENABLED,
+            description="家族・本人アカウント用の固定ロール（施設画面から変更不可）",
+        )
+
+    def _create_family_permissions(self, role):
+        if set(APPLICABLE_OPERATIONS) != {choice.value for choice in FunctionPermission.BusinessFunction}:
+            raise SetupStateError("承認済み業務機能コードと物理モデルが一致しません。")
+        rows = [
+            FunctionPermission(
+                permission_role=role,
+                business_function=business_function,
+                **expected_family_permission_values(business_function),
+            )
+            for business_function in FunctionPermission.BusinessFunction.values
+        ]
+        if len(rows) != len(APPLICABLE_OPERATIONS):
+            raise SetupStateError("家族・本人固定ロールのNo.3設定件数が一致しません。")
+        FunctionPermission.objects.bulk_create(rows)
+        return rows
+
+    def _create_family_role_history(self, setup_id, role, permissions):
+        records = [
+            OperationHistory(
+                target_entity="No.2",
+                target_record_id=str(role.pk),
+                operation_type=OperationHistory.OperationType.CREATE,
+                actor_type=OperationHistory.ActorType.SYSTEM,
+                actor=None,
+                operated_at=timezone.now(),
+                change_details={
+                    FAMILY_SETUP_ID_KEY: str(setup_id),
+                    "after": {
+                        "role_name": role.role_name,
+                        "target_account_group": role.target_account_group,
+                        "status": role.status,
+                        "fixed_role": True,
+                    },
+                },
+            )
+        ]
+        records.extend(
+            OperationHistory(
+                target_entity="No.3",
+                target_record_id=str(row.pk),
+                operation_type=OperationHistory.OperationType.CREATE,
+                actor_type=OperationHistory.ActorType.SYSTEM,
+                actor=None,
+                operated_at=timezone.now(),
+                change_details={
+                    FAMILY_SETUP_ID_KEY: str(setup_id),
+                    "after": {
+                        "permission_role_id": row.permission_role_id,
+                        "business_function": row.business_function,
+                        **{field: getattr(row, field) for field in OPERATION_FIELDS},
+                    },
+                },
+            )
+            for row in permissions
+        )
+        if len(records) != 1 + len(APPLICABLE_OPERATIONS):
+            raise SetupStateError("家族・本人固定ロールのNo.29履歴件数が一致しません。")
+        OperationHistory.objects.bulk_create(records)
 
     def _permission_values(self, role_name, business_function):
         applicable = APPLICABLE_OPERATIONS[business_function]
@@ -341,14 +419,18 @@ class Command(BaseCommand):
         return records
 
     def _validate_six_conditions(self, setup_id, role_map, admin):
-        roles = list(PermissionRole.objects.order_by("role_name"))
+        roles = list(PermissionRole.objects.filter(
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+        ).order_by("role_name"))
         if len(roles) != 3 or {role.role_name for role in roles} != set(ROLE_NAMES):
             raise SetupStateError("初期職員ロール3件が正しく作成されていません。")
         if any(role.target_account_group != PermissionRole.AccountGroup.STAFF for role in roles):
             raise SetupStateError("初期職員ロールの対象アカウントグループが不正です。")
 
         permission_rows = list(
-            FunctionPermission.objects.select_related("permission_role").order_by(
+            FunctionPermission.objects.filter(
+                permission_role__target_account_group=PermissionRole.AccountGroup.STAFF,
+            ).select_related("permission_role").order_by(
                 "permission_role__role_name", "business_function"
             )
         )
@@ -415,7 +497,28 @@ class Command(BaseCommand):
         if {(row.target_entity, row.target_record_id) for row in histories} != expected_targets:
             raise SetupStateError("No.29履歴の対象レコードが初期登録レコードと一致しません。")
 
-    def _create_success_log(self, setup_id, role_map, admin):
+    def _validate_family_role(self, setup_id, role, permissions):
+        current = get_valid_family_role()
+        if current is None or current.pk != role.pk or len(permissions) != len(APPLICABLE_OPERATIONS):
+            raise SetupStateError("家族・本人固定ロールまたはNo.3設定が不正です。")
+        expected = list(FunctionPermission.objects.filter(permission_role=role))
+        if len(expected) != len(APPLICABLE_OPERATIONS):
+            raise SetupStateError("家族・本人固定ロールのNo.3設定が不足しています。")
+        histories = list(OperationHistory.objects.filter(**{f"change_details__{FAMILY_SETUP_ID_KEY}": str(setup_id)}))
+        expected_targets = {("No.2", str(role.pk))} | {("No.3", str(row.pk)) for row in expected}
+        if len(histories) != len(expected_targets) or {
+            (row.target_entity, row.target_record_id) for row in histories
+        } != expected_targets:
+            raise SetupStateError("家族・本人固定ロールのNo.29登録履歴が一致しません。")
+        if any(
+            row.operation_type != OperationHistory.OperationType.CREATE
+            or row.actor_type != OperationHistory.ActorType.SYSTEM
+            or row.actor_id is not None
+            for row in histories
+        ):
+            raise SetupStateError("家族・本人固定ロールのNo.29実行主体が不正です。")
+
+    def _create_success_log(self, setup_id, family_setup_id, role_map, family_role, admin):
         SystemLog.objects.create(
             occurred_at=timezone.now(),
             log_level=SystemLog.LogLevel.INFO,
@@ -423,8 +526,11 @@ class Command(BaseCommand):
             event_details="Initial facility setup completed.",
             related_info={
                 SETUP_ID_KEY: str(setup_id),
+                FAMILY_SETUP_ID_KEY: str(family_setup_id),
                 "result": "success",
                 "permission_role_ids": {name: role.pk for name, role in role_map.items()},
+                "family_fixed_role_id": family_role.pk,
+                "family_fixed_role_permission_count": len(APPLICABLE_OPERATIONS),
                 "system_user_id": admin.pk,
                 "operation_history_count": 97,
             },

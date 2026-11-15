@@ -19,6 +19,7 @@ from django.core.management.base import CommandError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError, close_old_connections, connection, models, transaction
 from django.db.models import BigAutoField, OneToOneField, ProtectedError
+from django.http import HttpResponse
 from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.test.utils import override_settings
 from django.utils import timezone as django_timezone
@@ -2326,15 +2327,17 @@ class InitializeFacilityCommandTests(TestCase):
         self.run_initialize()
 
         self.assertEqual(SystemUser.objects.count(), 1)
-        self.assertEqual(PermissionRole.objects.count(), 3)
-        self.assertEqual(FunctionPermission.objects.count(), 93)
+        self.assertEqual(PermissionRole.objects.count(), 4)
+        self.assertEqual(FunctionPermission.objects.count(), 124)
         self.assertEqual(FacilityUser.objects.count(), 0)
-        self.assertEqual(OperationHistory.objects.count(), 97)
+        self.assertEqual(OperationHistory.objects.count(), 129)
         self.assertEqual(SystemLog.objects.count(), 1)
 
         roles = {role.role_name: role for role in PermissionRole.objects.all()}
-        self.assertEqual(set(roles), {"一般職員", "記録確認担当", "施設管理者"})
-        self.assertTrue(all(role.target_account_group == "職員系" for role in roles.values()))
+        self.assertEqual(set(roles), {"一般職員", "記録確認担当", "施設管理者", "家族・本人"})
+        self.assertTrue(all(roles[name].target_account_group == "職員系" for name in ("一般職員", "記録確認担当", "施設管理者")))
+        self.assertEqual(roles["家族・本人"].target_account_group, PermissionRole.AccountGroup.FAMILY_AND_PERSON)
+        self.assertEqual(roles["家族・本人"].status, PermissionRole.Status.ENABLED)
         self.assertEqual(roles["一般職員"].status, PermissionRole.Status.DISABLED)
         self.assertEqual(roles["記録確認担当"].status, PermissionRole.Status.DISABLED)
         self.assertEqual(roles["施設管理者"].status, PermissionRole.Status.ENABLED)
@@ -2371,6 +2374,11 @@ class InitializeFacilityCommandTests(TestCase):
         success_log = self.get_setup_log()
         self.assertEqual(success_log.related_info["result"], "success")
         self.assertEqual(success_log.related_info["operation_history_count"], 97)
+        family_setup_history = OperationHistory.objects.filter(
+            change_details__family_fixed_role_setup_id=success_log.related_info["family_fixed_role_setup_id"]
+        )
+        self.assertEqual(family_setup_history.count(), 32)
+        self.assertEqual(Counter(family_setup_history.values_list("target_entity", flat=True)), Counter({"No.2": 1, "No.3": 31}))
         self.assertEqual(success_log.related_info["initial_setup_id"], setup_id)
 
         serialized_audit = json.dumps(
@@ -2390,7 +2398,9 @@ class InitializeFacilityCommandTests(TestCase):
         )
 
         self.run_initialize()
-        rows = list(FunctionPermission.objects.select_related("permission_role"))
+        rows = list(FunctionPermission.objects.filter(
+            permission_role__target_account_group=PermissionRole.AccountGroup.STAFF,
+        ).select_related("permission_role"))
         self.assertEqual(len(rows), 93)
         self.assertEqual(len(rows) * len(OPERATION_FIELDS), 651)
         self.assertEqual(len(APPLICABLE_OPERATIONS), 31)
@@ -2670,10 +2680,10 @@ class InitializeFacilityConcurrencyTests(TransactionTestCase):
         self.assertFalse(first.is_alive())
         self.assertFalse(second.is_alive())
         self.assertEqual(sorted(result for _, result in outcomes), ["rejected", "success"])
-        self.assertEqual(PermissionRole.objects.count(), 3)
-        self.assertEqual(FunctionPermission.objects.count(), 93)
+        self.assertEqual(PermissionRole.objects.count(), 4)
+        self.assertEqual(FunctionPermission.objects.count(), 124)
         self.assertEqual(SystemUser.objects.count(), 1)
-        self.assertEqual(OperationHistory.objects.count(), 97)
+        self.assertEqual(OperationHistory.objects.count(), 129)
         self.assertEqual(SystemLog.objects.filter(log_level=SystemLog.LogLevel.INFO).count(), 1)
 
 class StaffPermissionTests(TestCase):
@@ -2773,15 +2783,16 @@ class StaffPermissionTests(TestCase):
             (PermissionRole.AccountGroup.FAMILY_AND_PERSON, PermissionRole.Status.ENABLED),
         ):
             with self.subTest(group=group, status=status):
-                PermissionRole.objects.filter(pk=self.role.pk).update(
-                    target_account_group=group,
-                    status=status,
-                )
+                if group == PermissionRole.AccountGroup.FAMILY_AND_PERSON:
+                    family_role = PermissionRole.objects.create(
+                        role_name="家族・本人", target_account_group=group, status=status,
+                    )
+                    SystemUser.objects.filter(pk=self.user.pk).update(permission_role=family_role)
+                else:
+                    PermissionRole.objects.filter(pk=self.role.pk).update(status=status)
                 self.assertFalse(self.check())
-                PermissionRole.objects.filter(pk=self.role.pk).update(
-                    target_account_group=PermissionRole.AccountGroup.STAFF,
-                    status=PermissionRole.Status.ENABLED,
-                )
+                SystemUser.objects.filter(pk=self.user.pk).update(permission_role=self.role)
+                PermissionRole.objects.filter(pk=self.role.pk).update(status=PermissionRole.Status.ENABLED)
 
     def test_database_state_changes_are_seen_on_the_next_check(self):
         self.assertTrue(self.check())
@@ -2965,17 +2976,18 @@ class StaffAuthenticationTests(TestCase):
             (PermissionRole.AccountGroup.FAMILY_AND_PERSON, PermissionRole.Status.ENABLED),
         ):
             with self.subTest(group=group, status=status):
-                PermissionRole.objects.filter(pk=self.role.pk).update(
-                    target_account_group=group,
-                    status=status,
-                )
+                if group == PermissionRole.AccountGroup.FAMILY_AND_PERSON:
+                    family_role = PermissionRole.objects.create(
+                        role_name="家族・本人", target_account_group=group, status=status,
+                    )
+                    SystemUser.objects.filter(pk=self.user.pk).update(permission_role=family_role)
+                else:
+                    PermissionRole.objects.filter(pk=self.role.pk).update(status=status)
                 result, request = self.attempt()
                 self.assertEqual(result, LoginResult.INVALID_CREDENTIALS)
                 self.assertFalse(request.user.is_authenticated)
-                PermissionRole.objects.filter(pk=self.role.pk).update(
-                    target_account_group=PermissionRole.AccountGroup.STAFF,
-                    status=PermissionRole.Status.ENABLED,
-                )
+                SystemUser.objects.filter(pk=self.user.pk).update(permission_role=self.role)
+                PermissionRole.objects.filter(pk=self.role.pk).update(status=PermissionRole.Status.ENABLED)
 
     def test_wrong_password_and_unknown_identifier_have_the_same_result(self):
         from .services.login_attempts import LoginResult
@@ -3149,7 +3161,7 @@ class StaffAuthenticationTests(TestCase):
 
         request = self.make_request()
         with patch.object(request.session, "load", side_effect=DatabaseError("session database unavailable")):
-            StaffSessionMiddleware(lambda req: req)(request)
+            StaffSessionMiddleware(lambda req: HttpResponse())(request)
         self.assertFalse(request.user.is_authenticated)
 
     def test_session_rechecks_current_account_and_role_on_each_request(self):
@@ -3162,7 +3174,7 @@ class StaffAuthenticationTests(TestCase):
 
         def load_request():
             request = self.make_request(session_key=session_key)
-            StaffSessionMiddleware(lambda req: req)(request)
+            StaffSessionMiddleware(lambda req: HttpResponse())(request)
             return request
 
         self.assertTrue(load_request().user.is_authenticated)
@@ -3177,7 +3189,7 @@ class StaffAuthenticationTests(TestCase):
         second_key = second_login.session.session_key
         PermissionRole.objects.filter(pk=self.role.pk).update(status=PermissionRole.Status.DISABLED)
         role_request = self.make_request(session_key=second_key)
-        StaffSessionMiddleware(lambda req: req)(role_request)
+        StaffSessionMiddleware(lambda req: HttpResponse())(role_request)
         self.assertFalse(role_request.user.is_authenticated)
         self.assertNotIn("_auth_user_id", role_request.session)
 
@@ -3191,7 +3203,7 @@ class StaffAuthenticationTests(TestCase):
         self.user.set_password("Changed-Password-7")
         self.user.save(update_fields=("password",))
         request = self.make_request(session_key=session_key)
-        StaffSessionMiddleware(lambda req: req)(request)
+        StaffSessionMiddleware(lambda req: HttpResponse())(request)
         self.assertFalse(request.user.is_authenticated)
         self.assertNotIn("_auth_user_id", request.session)
 
@@ -3205,7 +3217,7 @@ class StaffAuthenticationTests(TestCase):
         session_key = login_request.session.session_key
         stored_expiry = Session.objects.get(session_key=session_key).expire_date
         request = self.make_request(session_key=session_key)
-        StaffSessionMiddleware(lambda req: req)(request)
+        StaffSessionMiddleware(lambda req: HttpResponse())(request)
         self.assertTrue(request.user.is_authenticated)
         self.assertFalse(request.session.modified)
         self.assertEqual(Session.objects.get(session_key=session_key).expire_date, stored_expiry)
@@ -3252,9 +3264,91 @@ class StaffAuthenticationTests(TestCase):
             expire_date=django_timezone.now() - timedelta(seconds=1)
         )
         request = self.make_request(session_key=session_key)
-        StaffSessionMiddleware(lambda req: req)(request)
+        StaffSessionMiddleware(lambda req: HttpResponse())(request)
         self.assertFalse(request.user.is_authenticated)
         self.assertNotIn("_auth_user_id", request.session)
+
+    def test_staff_valid_screen_activity_renews_idle_expiry_and_permission_denial_does_not(self):
+        from django.contrib.sessions.models import Session
+        from django.test import Client
+
+        now = django_timezone.now()
+        FunctionPermission.objects.create(
+            permission_role=self.role,
+            business_function="NOTEBOOK_MANAGE",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.DENY,
+            publish_permission=FunctionPermission.PermissionValue.DENY,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        client = Client()
+        with patch("django.utils.timezone.now", return_value=now):
+            self.assertEqual(client.post("/staff/login/", {
+                "login_identifier": self.login_identifier,
+                "password": self.password,
+            }).status_code, 302)
+        session_key = client.session.session_key
+
+        with patch("django.utils.timezone.now", return_value=now + timedelta(minutes=20)):
+            response = client.get("/staff/notebooks/")
+        self.assertEqual(response.status_code, 200)
+        expected_expiry = now + timedelta(minutes=50)
+        self.assertEqual(Session.objects.get(session_key=session_key).expire_date, expected_expiry)
+
+        with patch("django.utils.timezone.now", return_value=now + timedelta(minutes=31)):
+            response = client.get("/staff/notebooks/")
+        self.assertEqual(response.status_code, 200)
+        expected_expiry = now + timedelta(minutes=61)
+        self.assertEqual(Session.objects.get(session_key=session_key).expire_date, expected_expiry)
+
+        with patch("django.utils.timezone.now", return_value=expected_expiry):
+            expired = client.get("/staff/")
+        self.assertEqual(expired.status_code, 302)
+        self.assertNotIn("_auth_user_id", client.session)
+
+        denied_client = Client()
+        FunctionPermission.objects.filter(
+            permission_role=self.role,
+            business_function="NOTEBOOK_MANAGE",
+        ).update(view_permission=FunctionPermission.PermissionValue.DENY)
+        with patch("django.utils.timezone.now", return_value=now + timedelta(hours=1)):
+            self.assertEqual(denied_client.post("/staff/login/", {
+                "login_identifier": self.login_identifier,
+                "password": self.password,
+            }).status_code, 302)
+        denied_key = denied_client.session.session_key
+        before = Session.objects.get(session_key=denied_key).expire_date
+        with patch("django.utils.timezone.now", return_value=now + timedelta(hours=1, minutes=10)):
+            denied = denied_client.get("/staff/notebooks/")
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(Session.objects.get(session_key=denied_key).expire_date, before)
+
+        FunctionPermission.objects.create(
+            permission_role=self.role,
+            business_function="STAFF_ACCOUNT",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.DENY,
+            publish_permission=FunctionPermission.PermissionValue.DENY,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        invalid_client = Client()
+        with patch("django.utils.timezone.now", return_value=now + timedelta(hours=2)):
+            self.assertEqual(invalid_client.post("/staff/login/", {
+                "login_identifier": self.login_identifier,
+                "password": self.password,
+            }).status_code, 302)
+        invalid_key = invalid_client.session.session_key
+        before_invalid_post = Session.objects.get(session_key=invalid_key).expire_date
+        with patch("django.utils.timezone.now", return_value=now + timedelta(hours=2, minutes=10)):
+            invalid_post = invalid_client.post(f"/staff/accounts/{self.user.pk}/", {"action": "save_basic"})
+        self.assertEqual(invalid_post.status_code, 200)
+        self.assertEqual(Session.objects.get(session_key=invalid_key).expire_date, before_invalid_post)
 
     def test_t6_01_locked_attempt_state_read_failure_denies_login(self):
         from django.db import DatabaseError
@@ -4544,14 +4638,14 @@ class StaffAccountManagementTests(TestCase):
         self.assertNotContains(response, disabled.full_name)
 
         family_role = PermissionRole.objects.create(
-            role_name="固定家族本人ロール表示確認",
+            role_name="家族・本人",
             target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON,
             status=PermissionRole.Status.ENABLED,
         )
         response = self.client.get("/staff/roles/")
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, self.manager_role.role_name)
-        self.assertNotContains(response, family_role.role_name)
+        self.assertNotContains(response, f"/staff/roles/{family_role.pk}/")
 
     def test_direct_account_management_url_without_view_permission_is_denied(self):
         from django.test import Client
@@ -4805,7 +4899,7 @@ class StaffAccountManagementTests(TestCase):
 
     def test_fixed_family_role_is_read_only_and_post_is_denied(self):
         family = PermissionRole.objects.create(
-            role_name="既存家族本人固定ロール", target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON,
+            role_name="家族・本人", target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON,
             status=PermissionRole.Status.ENABLED,
         )
         self.assertEqual(self.client.get(f"/staff/roles/{family.pk}/").status_code, 200)
@@ -4833,6 +4927,7 @@ class StaffAccountManagementTests(TestCase):
 
         target = self._make_unissued_no_email_staff()
         detail_url = f"/staff/accounts/{target.pk}/"
+        session_key = self.client.session.session_key
         evidence_payload = {
             "action": "credential", "credential_action": "issue", "verification_method": "対面で職員情報と照合",
             "verification_result": "一致", "recipient_category": "本人",
@@ -4850,7 +4945,8 @@ class StaffAccountManagementTests(TestCase):
         self.assertEqual(response.content.decode().count(password), 1)
         self.assertIn("no-store", response["Cache-Control"])
         self.assertEqual(response["Referrer-Policy"], "no-referrer")
-        self.assertNotIn("sessionid", response.cookies)
+        self.assertEqual(response.cookies["sessionid"].value, session_key)
+        self.assertEqual(response.cookies["sessionid"]["max-age"], 1800)
         self.assertFalse(response.has_header("Location"))
         target.refresh_from_db()
         self.assertEqual(target.credential_status, SystemUser.CredentialStatus.PREPARING)
@@ -9174,7 +9270,7 @@ class PhotoManagementTests(TestCase):
         with self.assertRaises(PermissionDenied):
             photo_image(anonymous_request, photo.pk)
         family_role = PermissionRole.objects.create(
-            role_name="写真機能テスト家族", target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON,
+            role_name="家族・本人", target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON,
             status=PermissionRole.Status.ENABLED,
         )
         family = SystemUser.objects.create_user(

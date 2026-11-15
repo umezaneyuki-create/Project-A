@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ notebook.target_date|date:"Y年n月j日" }}の連絡帳 | Project A</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; }
+    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; }
+    main { max-width: 48rem; margin: 0 auto; }
+    header, section { background: #fff; border: 1px solid #d7dde3; border-radius: .5rem; padding: 1rem; margin-bottom: 1rem; }
+    h1 { font-size: 1.45rem; margin: .6rem 0; }
+    h2 { font-size: 1.15rem; }
+    article { border-top: 1px solid #e1e5e9; padding: .5rem 0; }
+    a, button { color: #145da0; }
+    a { display: inline-block; min-height: 2.75rem; padding: .5rem 0; }
+    img { display: block; max-width: 100%; height: auto; border-radius: .35rem; }
+    .corrected { padding: .75rem; background: #fff7df; border-radius: .25rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <a href="{% url 'family-home' %}">一覧へ戻る</a>
+      <h1>{{ notebook.target_date|date:"Y年n月j日" }}の連絡帳</h1>
+      <p>対象：{{ facility_user.full_name }}</p>
+      {% if corrected %}<p class="corrected" role="status">訂正済み（{{ corrected_at|date:"Y年n月j日 H:i" }}）</p>{% endif %}
+      <form method="post" action="{% url 'family-logout' %}">{% csrf_token %}<button type="submit">ログアウト</button></form>
+    </header>
+
+    <section>
+      <h2>連絡帳</h2>
+      <div>{{ notebook.body|linebreaksbr }}</div>
+      {% if has_confirmed %}
+        <h3>確認時の健康情報</h3>
+        <dl>
+          {% if confirmed.temperature is not None %}<dt>体温</dt><dd>{{ confirmed.temperature }} ℃</dd>{% endif %}
+          {% if confirmed.systolic is not None %}<dt>血圧</dt><dd>{{ confirmed.systolic }}/{{ confirmed.diastolic }}</dd>{% endif %}
+          {% if confirmed.pulse is not None %}<dt>脈拍</dt><dd>{{ confirmed.pulse }}</dd>{% endif %}
+          {% if confirmed.oxygen_saturation is not None %}<dt>SpO₂</dt><dd>{{ confirmed.oxygen_saturation }}%</dd>{% endif %}
+        </dl>
+      {% endif %}
+    </section>
+
+    <section>
+      <h2>日中の記録</h2>
+      <h3>健康に関するお知らせ</h3>
+      {% for note in payload.health_notes %}<p>{{ note.label }}：{{ note.text }}</p>{% empty %}<p>公開対象の記録はありません。</p>{% endfor %}
+
+      <h3>入浴</h3>
+      {% for item in payload.bath.items %}
+        <article>
+          {% if item.state == "no_record" %}<p>予定あり・記録なし</p>{% else %}
+            <p>{{ item.implementation_status }}{% if item.not_performed_reason %}（{{ item.not_performed_reason }}）{% endif %}{% if item.skin_status %}／皮膚：{{ item.skin_status }}{% endif %}</p>
+            {% for note in item.notes %}<p>{{ note.label }}：{{ note.text }}</p>{% endfor %}
+          {% endif %}
+        </article>
+      {% empty %}<p>公開対象の記録はありません。</p>{% endfor %}
+
+      <h3>食事</h3>
+      {% for item in payload.meals.items %}
+        <article>
+          <p>{{ item.meal_type }}：{{ item.menu_content }}{% if item.state == "no_record" %}（記録なし）{% else %}。主食 {{ item.main_portion }}・副食 {{ item.side_portion }}{% endif %}</p>
+          {% for note in item.notes %}<p>{{ note.label }}：{{ note.text }}</p>{% endfor %}
+        </article>
+      {% empty %}<p>公開対象の記録はありません。</p>{% endfor %}
+
+      <h3>水分</h3>
+      {% if payload.water.state == "recorded" %}<p>推定水分量：{{ payload.water.estimated_ml }} {{ payload.water.unit }}</p>{% else %}<p>記録なし</p>{% endif %}
+      {% for note in payload.water.notes %}<p>{% if note.drink_type %}{{ note.drink_type }}／{% endif %}{{ note.label }}：{{ note.text }}</p>{% endfor %}
+
+      <h3>活動のようす</h3>
+      {% for item in payload.observations %}<p>{{ item.category }}：{{ item.content }}</p>{% empty %}<p>公開対象の記録はありません。</p>{% endfor %}
+
+      <h3>気づき</h3>
+      {% for item in payload.insights %}<p>{{ item.category }}：{{ item.content }}</p>{% empty %}<p>公開対象の記録はありません。</p>{% endfor %}
+    </section>
+
+    <section>
+      <h2>公開写真</h2>
+      {% for relation in photos %}
+        <article>
+          <img src="{% url 'family-notebook-photo-image' relation.pk %}?notebook_id={{ notebook.pk }}" alt="公開済み写真">
+          <p>撮影日時：{{ relation.photo.captured_at|default:relation.photo.created_at|date:"Y年n月j日 H:i" }}</p>
+        </article>
+      {% empty %}<p>公開写真はありません。</p>{% endfor %}
+    </section>
+  </main>
+</body>
+</html>

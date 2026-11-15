@@ -71,7 +71,10 @@ class PermissionRole(TimestampedModel):
                 name="core_role_name_nonblank",
             ),
             models.CheckConstraint(
-                condition=~Exact(Trim("role_name"), Value("家族・本人")),
+                condition=(
+                    (Q(target_account_group="職員系") & ~Exact(Trim("role_name"), Value("家族・本人")))
+                    | (Q(target_account_group="家族・本人系") & Exact(Trim("role_name"), Value("家族・本人")))
+                ),
                 name="core_role_name_reserved_fixed",
             ),
             models.UniqueConstraint(

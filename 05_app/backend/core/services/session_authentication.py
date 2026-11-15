@@ -1,4 +1,4 @@
-"""Django DB-session authentication and activity expiry for staff."""
+"""Django DB-session authentication, account rechecks, and access boundaries."""
 
 from django.conf import settings
 from django.contrib.auth import (
@@ -9,8 +9,11 @@ from django.contrib.auth import (
     logout as django_logout,
 )
 from django.contrib.auth import get_user_model
+from django.contrib.sessions.models import Session
 from django.core.exceptions import ImproperlyConfigured
 from django.db import DatabaseError
+from django.http import HttpResponseForbidden
+from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 
 from .staff_authentication import StaffAuthenticationBackend
@@ -35,7 +38,54 @@ class StaffSessionMiddleware:
                 "StaffSessionMiddleware requires SessionMiddleware before it."
             )
         request.user = self.get_user(request)
-        return self.get_response(request)
+        if getattr(request.user, "is_authenticated", False):
+            account_type = getattr(request.user, "account_type", None)
+            path = request.path_info
+            family_account = account_type in {"家族", "本人"}
+            if family_account and path.startswith("/staff/"):
+                return HttpResponseForbidden("この画面を利用できません。")
+            elif account_type == "職員" and path in {"/family/", "/family/logout/"}:
+                return HttpResponseForbidden("この画面を利用できません。")
+        response = self.get_response(request)
+        self._refresh_session_after_valid_activity(request, response)
+        return response
+
+    def _refresh_session_after_valid_activity(self, request, response):
+        if request.method not in {"GET", "POST"} or not 200 <= response.status_code < 400:
+            return
+        if request.method == "POST" and response.status_code < 300:
+            if not getattr(request, "_staff_session_activity_success", False):
+                return
+        if request.path_info.startswith(("/static/", "/media/")) or request.path_info == "/favicon.ico":
+            return
+
+        try:
+            user = self.get_user(request)
+            request.user = user
+            if not getattr(user, "is_authenticated", False):
+                return
+
+            if user.account_type in {"家族", "本人"}:
+                if response.status_code >= 400 or not getattr(request, "_family_session_activity", False):
+                    return
+                if refresh_family_session(request, business_operation_allowed=True):
+                    return
+
+            elif user.account_type == "職員":
+                permission_checks = getattr(request, "_staff_session_permission_checks", set())
+                for business_function, operation in permission_checks:
+                    if refresh_staff_session(
+                        request,
+                        business_function,
+                        operation,
+                        business_operation_allowed=True,
+                    ):
+                        return
+                if getattr(request, "_staff_home_session_activity", False):
+                    _refresh_expiry_if_active(request)
+        except DatabaseError:
+            # A failed refresh check must never turn into a session grant.
+            return
 
     def get_user(self, request):
         try:
@@ -110,6 +160,40 @@ def refresh_staff_session(
     from .staff_permissions import has_staff_permission
 
     if not has_staff_permission(request, business_function, operation):
+        return False
+    return _refresh_expiry_if_active(request)
+
+
+def refresh_family_session(request, *, business_operation_allowed):
+    """Refresh a family/person session only after its scoped view check succeeds."""
+    if not business_operation_allowed or not getattr(request.user, "is_authenticated", False):
+        return False
+    if getattr(request.user, "account_type", None) not in {"家族", "本人"}:
+        return False
+
+    from .notebooks import family_notebook_context
+
+    if family_notebook_context(request) is None:
+        return False
+    return _refresh_expiry_if_active(request)
+
+
+def mark_family_session_activity(request):
+    """Mark a fully authorized family/person read for post-response refresh."""
+    request._family_session_activity = True
+
+
+def mark_staff_session_activity(request):
+    """Mark a completed staff POST operation that intentionally renders 2xx."""
+    request._staff_session_activity_success = True
+
+
+def _refresh_expiry_if_active(request):
+    session_key = request.session.session_key
+    if not session_key:
+        return False
+    expiry = Session.objects.filter(session_key=session_key).values_list("expire_date", flat=True).first()
+    if expiry is None or expiry <= timezone.now():
         return False
     request.session.set_expiry(settings.SESSION_COOKIE_AGE)
     return True

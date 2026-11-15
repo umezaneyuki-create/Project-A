@@ -102,7 +102,9 @@
       <dl><dt>窓口者氏名</dt><dd>{{ facility_user.contact_name|default:"－" }}</dd><dt>本人との続柄</dt><dd>{{ facility_user.contact_relationship|default:"－" }}</dd>
       <dt>窓口電話番号</dt><dd>{{ facility_user.contact_phone|default:"－" }}</dd><dt>窓口メールアドレス</dt><dd>{{ facility_user.contact_email|default:"－" }}</dd><dt>窓口者住所</dt><dd>{{ facility_user.contact_address|default:"－" }}</dd></dl>{% endif %}
       <h3>④-B システムアカウント情報</h3><p>{{ account_status }}</p>
-      <p>家族・本人アカウントの登録・発行は今回の対象外です。</p>
+      {% if family_deadline_stopped %}<p>アクセス状態：期限により停止</p>{% endif %}
+      {% if family_account_detail_url %}<p><a href="{{ family_account_detail_url }}">家族・本人アカウントを管理</a></p>{% endif %}
+      {% if family_account_new_url %}<p><a href="{{ family_account_new_url }}">家族・本人アカウントを登録</a></p>{% endif %}
     </section>
     {% if bath_history %}<section id="bath-history"><h2>入浴記録（過去）</h2><ul>{% for record in bath_history %}
       <li>{{ record.bath_plan.target_date|date:"Y-m-d" }} · {{ record.bath_plan.bath_slot.start_time|time:"H:i" }} · {{ record.implementation_status }} · 確認 {{ record.confirmation_status }} · <a href="{% url 'bath-record-detail' record.pk %}">詳細・訂正・削除</a></li>

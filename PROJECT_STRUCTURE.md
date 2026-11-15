@@ -64,6 +64,9 @@ C:\Project A\
 │           ├── test_notebook_automation.py # 第23作業単位23-2 T01〜T28・画面是正U01〜U12隔離テスト
 │           ├── test_notebook_corrections.py # 第23作業単位23-3公開済み訂正専用テスト
 │           ├── test_notebook_history.py # 第23作業単位23-4過去連絡帳検索・参照専用テスト
+│           ├── test_family_accounts.py # 第24作業単位24-1家族・本人アカウント専用テスト
+│           ├── test_family_authentication.py # 第24作業単位24-2ログイン・セッション認証専用テスト
+│           ├── test_family_notebooks.py # 第24作業単位24-3家族・本人向け連絡帳閲覧専用テスト
 │           ├── views.py
 │           ├── photo_storage.py
 │           ├── migrations/
@@ -81,7 +84,9 @@ C:\Project A\
 │           │   ├── 0011_activityplan.py
 │           │   ├── 0012_activityrecord.py
 │           │   ├── 0013_activityobservationrecord.py
-│           │   └── 0014_photo_and_facility_user_relation.py
+│           │   ├── 0014_photo_and_facility_user_relation.py
+│           │   ├── ...（0015〜0021）
+│           │   └── 0022_family_fixed_role_name.py # 24-1家族・本人固定ロール制約
 │           ├── management/
 │           │   ├── __init__.py
 │           │   └── commands/
@@ -96,14 +101,16 @@ C:\Project A\
 │           │   ├── activity_plans.py
 │           │   ├── activity_records.py
 │           │   ├── credential_issuance.py
+│           │   ├── family_accounts.py # 24-1家族・本人アカウント管理
+│           │   ├── family_roles.py # 24-1固定ロール・権限マトリクス
 │           │   ├── login_attempts.py
 │           │   ├── session_authentication.py
 │           │   ├── staff_account_management.py
 │           │   ├── facility_user_management.py
-│           │   ├── staff_authentication.py
+│           │   ├── staff_authentication.py # 職員・家族・本人の共通認証バックエンド
 │           │   ├── staff_permissions.py
 │           │   ├── facility_operations.py
-│           │   ├── temporary_password_change.py
+│           │   ├── temporary_password_change.py # 職員・家族・本人の一時パスワード変更
 │           │   ├── water_records.py
 │           │   ├── health_records.py
 │           │   ├── meal_menus.py
@@ -125,6 +132,10 @@ C:\Project A\
 │                   ├── facility_operation_settings.html
 │                   ├── notebook_public_settings.html
 │                   ├── staff_login.html
+│                   ├── family_login.html
+│                   ├── family_temporary_password_change.html
+│                   ├── family_home.html
+│                   ├── family_notebook_detail.html
 │                   ├── activity_record_list.html
 │                   ├── staff_role_detail.html
 │                   ├── staff_role_list.html
@@ -146,7 +157,10 @@ C:\Project A\
 │                   ├── notebook_list.html
 │                   ├── notebook_detail.html
 │                   ├── notebook_history_search.html
-│                   └── notebook_history_detail.html
+│                   ├── notebook_history_detail.html
+│                   ├── family_account_list.html
+│                   ├── family_account_new.html
+│                   └── family_account_detail.html
 │
 ├── 99_chat-archive/                  # 過去チャット・検討記録（複数のMarkdown）
 │   ├── 23〜51_*                      # 要件・データモデル・権限・認証等の作業記録
@@ -165,7 +179,7 @@ C:\Project A\
 
 ## 構成の読み方
 
-第23作業単位23-4「職員向け検索・過去履歴」は2026-11-14に設計レビュー合格・正式完了承認済み（DEC-172）です。H01〜H12確認、専用10件・PostgreSQL隔離全件回帰634件成功（失敗0件・スキップ0件）、Chrome V01〜V03合格、No.26・27・29の前後比較一致、検証環境の後片付けを確認しました。23-1〜23-4の各区分および第23作業単位全体は2026-11-14に正式完了（DEC-173）です。第24・25作業単位は未着手・実装着手未承認、Chromeポップアップ設定の復元確認は未確認です。Project A全体は未完了です。
+第23作業単位23-4「職員向け検索・過去履歴」は2026-11-14に設計レビュー合格・正式完了承認済み（DEC-172）です。H01〜H12確認、専用10件・PostgreSQL隔離全件回帰634件成功（失敗0件・スキップ0件）、Chrome V01〜V03合格、No.26・27・29の前後比較一致、検証環境の後片付けを確認しました。23-1〜23-4の各区分および第23作業単位全体は2026-11-14に正式完了（DEC-173）です。24-1は家族・本人アカウント管理を実装・隔離検証済み（初回653件成功、追加2件を含む最終655件成功、DEC-174）で、2026-11-14に設計レビュー合格・ユーザー正式完了承認済みです。24-2は2026-11-14に設計レビュー合格・ユーザー正式完了承認済み（DEC-175、専用12件を含む全件667件成功）です。既存テストDB`test_project_a_dev`は0022一時適用後に0021へ復旧し、新制約なし・旧制約ありを確認しました。0022にデータ行書換え処理はありませんが、適用前後の全データ比較は未実施です。24-3は2026-11-14設計レビュー合格・ユーザー正式完了承認済み（DEC-176、専用33件・隔離全件回帰700件成功）。実ブラウザー・スマートフォン実機確認と`test_family_authentication.py`差分確認は24-4へ引継ぎ。マイグレーション履歴照会時の接続警告あり。24-4および25は未着手です。Chromeポップアップ設定の復元確認は未確認です。Project A全体は未完了です。
 
 - **設計・要件の正本**：要件は`00_master/Project-A_master.xlsx`、設計判断は`DECISIONS.md`、各工程の詳細は`01_requirements/`・`02_data-model/`・`03_ui/`の成果物を参照します。
 - **実装**：Django設定は`05_app/backend/config/`、モデル・管理コマンド・サービス・テストは`05_app/backend/core/`にあります。
@@ -188,7 +202,7 @@ C:\Project A\
 
 第22作業単位では22-1（DEC-155）・22-2（DEC-157）・22-3（DEC-160）の各区分が正式完了し、全体も2026-11-13に正式完了承認済み（DEC-161）です。22-3ではA2-2にNo.27公開切替・公開対象確認を追加し、`core/services/photos.py`・`core/services/notebooks.py`および`staff/notebook-photos/<relation_id>/image/`を利用します。公開処理は手動操作に接続し、定時実行には接続していません。DEC-159のC01補完により、公開時点の可変掲載情報をNo.29既存変更内容JSONへ版付きで保存し、公開後は保存値だけを表示します。欠損・破損時は元記録で代替せず表示を停止します。PostgreSQL隔離回帰555件成功、失敗0件、スキップ0件。旧公開データ件数は未確認で、開発DB `project_a_dev` に`core_notebook`テーブルがありません。
 
-第23作業単位は23-1「AI連絡帳下書き生成」、23-2「時刻設定・定時生成・自動公開」、23-3「公開済み連絡帳・写真の共通例外訂正」、23-4「職員向け検索・過去履歴」に分割済み（DEC-162）。23-1は設計レビュー合格・正式完了承認済み（DEC-162）。23-2はA案（職員操作とシステム自動実行の入口を分離し、共通業務処理を再利用）をDEC-165で採用し、DEC-166でA-4画面配置を是正しました。連絡帳時刻設定は`/staff/settings/notebook-public/`のA-4「連絡帳・公開設定」に独立し、施設運営設定(`/staff/settings/facility-operation/`)とは別URL・別権限です。新規テンプレート`core/templates/core/notebook_public_settings.html`を追加し、職員ページから機能別閲覧権限でリンクします。第2セクションは「後続工程で対応予定」の案内のみです。専用T01〜T28・画面是正U01〜U12、PostgreSQL隔離全件回帰603件成功・失敗0件・スキップ0件を確認し、2026-11-13正式完了承認済み（DEC-167）です。管理コマンドを毎分起動する設定手順は`05_app/README.md`に記録し、Windowsタスク登録・有効化と実API通信は未実施です。23-3はDEC-168の実装とDEC-169の操作別権限是正を含め、2026-11-13に設計レビュー合格・正式完了承認済み（DEC-170）です。P01〜P14を確認し、専用テスト21件、PostgreSQL隔離全件回帰624件成功、失敗0件、スキップ0件。23-4は2026-11-14に設計レビュー合格・正式完了承認済み（DEC-172、専用10件・隔離全件回帰634件成功、V01〜V03合格、No.26・27・29前後比較一致）。第24・第25作業単位は未着手・実装着手未承認です。第23作業単位全体は2026-11-14正式完了（DEC-173）、Chromeポップアップ設定の復元確認は未確認です。Project A全体は未完了です。
+第23作業単位は23-1「AI連絡帳下書き生成」、23-2「時刻設定・定時生成・自動公開」、23-3「公開済み連絡帳・写真の共通例外訂正」、23-4「職員向け検索・過去履歴」に分割済み（DEC-162）。23-1は設計レビュー合格・正式完了承認済み（DEC-162）。23-2はA案（職員操作とシステム自動実行の入口を分離し、共通業務処理を再利用）をDEC-165で採用し、DEC-166でA-4画面配置を是正しました。連絡帳時刻設定は`/staff/settings/notebook-public/`のA-4「連絡帳・公開設定」に独立し、施設運営設定(`/staff/settings/facility-operation/`)とは別URL・別権限です。新規テンプレート`core/templates/core/notebook_public_settings.html`を追加し、職員ページから機能別閲覧権限でリンクします。第2セクションは「後続工程で対応予定」の案内のみです。専用T01〜T28・画面是正U01〜U12、PostgreSQL隔離全件回帰603件成功・失敗0件・スキップ0件を確認し、2026-11-13正式完了承認済み（DEC-167）です。管理コマンドを毎分起動する設定手順は`05_app/README.md`に記録し、Windowsタスク登録・有効化と実API通信は未実施です。23-3はDEC-168の実装とDEC-169の操作別権限是正を含め、2026-11-13に設計レビュー合格・正式完了承認済み（DEC-170）です。P01〜P14を確認し、専用テスト21件、PostgreSQL隔離全件回帰624件成功、失敗0件、スキップ0件。23-4は2026-11-14に設計レビュー合格・正式完了承認済み（DEC-172、専用10件・隔離全件回帰634件成功、V01〜V03合格、No.26・27・29前後比較一致）。24-1では固定「家族・本人」ロールとNo.3権限、No.4に紐づくアカウント管理、No.4連絡先メールへの認証情報発行・再発行・緊急失効、停止・再開を実装し、追加2テストを含む最終655件のPostgreSQL隔離テストに成功しました（失敗0件・スキップ0件、DEC-174）。24-1は2026-11-14に設計レビュー合格・ユーザー正式完了承認済みです。24-2はログイン・一時パスワード変更・最小ホーム・ログアウトを実装し、専用12テスト、PostgreSQL隔離全件回帰667件成功、失敗0件・スキップ0件です（DEC-175）。24-2は2026-11-14に設計レビュー合格・ユーザー正式完了承認済み。24-3はDEC-176により2026-11-14設計レビュー合格・ユーザー正式完了承認済み（専用33件・全件700件成功）。24-4および25は未着手です。第23作業単位全体は2026-11-14正式完了（DEC-173）、Chromeポップアップ設定の復元確認は未確認です。Project A全体は未完了です。
 
 ## AI連携接続口（第20作業単位20-3）
 
