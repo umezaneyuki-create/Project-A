@@ -17,6 +17,7 @@
     <h1>職員ページ</h1>
     <p role="status">職員としてログイン中です。</p>
     <nav aria-label="職員管理">
+      {% if can_access_messages %}<p><a href="{% url 'staff-message-list' %}">家族連絡・メッセージ</a></p>{% endif %}
       {% if can_view_staff %}<p><a href="{% url 'staff-account-list' %}">職員アカウント管理</a></p>{% elif can_create_staff %}<p><a href="{% url 'staff-account-new' %}">職員アカウント登録</a></p>{% endif %}
       {% if can_view_family_accounts %}<p><a href="{% url 'family-account-list' %}">家族・本人アカウント管理</a></p>{% endif %}
       {% if can_view_roles %}<p><a href="{% url 'staff-role-list' %}">権限ロール管理</a></p>{% elif can_create_roles %}<p><a href="{% url 'staff-role-new' %}">職員系ロール登録</a></p>{% endif %}

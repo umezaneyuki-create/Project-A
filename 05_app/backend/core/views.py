@@ -8,6 +8,7 @@ import json
 import uuid
 from django.core.paginator import Paginator
 from django.core import signing
+from django.db import transaction
 from django.http import FileResponse, Http404, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -67,6 +68,10 @@ from core.forms import (
     StaffBasicEditForm,
     StaffLoginForm,
     FamilyLoginForm,
+    FamilyMessageDraftForm,
+    StaffMessageDraftForm,
+    StaffMessageRecipientForm,
+    StaffMessageSearchForm,
     FamilyTemporaryPasswordChangeForm,
     StaffRoleAssignmentForm,
     StaffRoleForm,
@@ -90,11 +95,13 @@ from core.forms import (
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
 from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, HolidayYear, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealMenuSource, MealRecord, OtherRecord
-from core.models import Notebook, NotebookPhotoRelation, Photo, PhotoFacilityUserRelation
+from core.models import ContactMessage, ContactMessageDraft, ContactMessageDraftRecipient, Notebook, NotebookPhotoRelation, Photo, PhotoFacilityUserRelation
 from core.services.family_accounts import (
     FamilyAccountError,
     change_family_account_status,
     deadline_access_stopped,
+    derive_facility_user_status,
+    family_login_state_valid,
     list_family_account_rows,
     register_family_account,
 )
@@ -148,6 +155,24 @@ from core.services.session_authentication import (
     logout_staff,
     mark_family_session_activity,
     mark_staff_session_activity,
+)
+from core.services.contact_messages import (
+    ContactMessageError,
+    create_message_draft,
+    delete_message_draft,
+    get_family_message_detail,
+    get_message_draft,
+    hide_family_message,
+    list_family_message_drafts,
+    list_family_messages,
+    send_message_draft,
+    send_staff_reply_draft,
+    list_staff_facility_messages,
+    list_staff_message_queue,
+    send_message_draft_batch,
+    change_message_response_status,
+    update_message_draft,
+    validate_family_message_source,
 )
 from core.services.photos import (
     PhotoOperationError,
@@ -398,6 +423,7 @@ def _staff_home_links(request):
         "can_access_photos": any(_can(request, "PHOTO_MANAGE", operation)
                                   for operation in ("view", "create", "edit", "delete")),
         "can_access_notebooks": _can(request, "NOTEBOOK_MANAGE", "view"),
+        "can_access_messages": _can(request, "MESSAGE_MANAGE", "view"),
     }
 
 
@@ -697,6 +723,228 @@ def family_notebook_photo_image(request, relation_id):
     return response
 
 
+def _family_message_access(request):
+    user = getattr(request, "user", None)
+    if not getattr(user, "is_authenticated", False):
+        return redirect("family-login")
+    if user.account_type not in {SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON}:
+        return HttpResponseForbidden("この画面を利用できません。")
+    return None
+
+
+def _family_message_source_id(value):
+    if not value:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise Http404 from exc
+    if parsed < 1:
+        raise Http404
+    return parsed
+
+
+@require_GET
+def family_message_list(request):
+    denied = _family_message_access(request)
+    if denied:
+        return denied
+    raw_start = request.GET.get("from", "").strip()
+    raw_end = request.GET.get("to", "").strip()
+    try:
+        start_date = date.fromisoformat(raw_start) if raw_start else None
+        end_date = date.fromisoformat(raw_end) if raw_end else None
+        if ((start_date and start_date.isoformat() != raw_start)
+                or (end_date and end_date.isoformat() != raw_end)
+                or (start_date and end_date and start_date > end_date)):
+            raise ValueError
+    except ValueError:
+        return render(request, "core/family_message_list.html", {
+            "messages_list": (), "draft_count": 0, "start_date": raw_start,
+            "end_date": raw_end, "date_error": True,
+        })
+    try:
+        _actor, rows = list_family_messages(
+            request, start_date=start_date, end_date=end_date,
+        )
+        messages_list = list(rows)
+        _actor, drafts = list_family_message_drafts(request)
+    except ContactMessageError as exc:
+        raise Http404 from exc
+    mark_family_session_activity(request)
+    return render(request, "core/family_message_list.html", {
+        "messages_list": messages_list,
+        "draft_count": drafts.count(),
+        "start_date": raw_start,
+        "end_date": raw_end,
+        "date_error": False,
+    })
+
+
+@require_GET
+def family_message_detail(request, message_id):
+    denied = _family_message_access(request)
+    if denied:
+        return denied
+    try:
+        message = get_family_message_detail(request, message_id)
+    except ContactMessageError as exc:
+        raise Http404 from exc
+    mark_family_session_activity(request)
+    return render(request, "core/family_message_detail.html", {
+        "message": message,
+        "sender_label": "施設" if message.sender.account_type == SystemUser.AccountType.STAFF else "あなた",
+    })
+
+
+@require_POST
+def family_message_hide(request, message_id):
+    denied = _family_message_access(request)
+    if denied:
+        return denied
+    try:
+        hide_family_message(request, message_id)
+    except ContactMessageError as exc:
+        raise Http404 from exc
+    mark_family_session_activity(request)
+    return redirect("family-message-list")
+
+
+@require_http_methods(["GET", "POST"])
+def family_message_new(request):
+    denied = _family_message_access(request)
+    if denied:
+        return denied
+    notebook_id = request.POST.get("notebook_id") if request.method == "POST" else request.GET.get("notebook_id")
+    reply_to_message_id = request.POST.get("reply_to_message_id") if request.method == "POST" else request.GET.get("reply_to_message_id")
+    notebook_id = _family_message_source_id(notebook_id)
+    reply_to_message_id = _family_message_source_id(reply_to_message_id)
+    try:
+        _actor, notebook, reply_to_message = validate_family_message_source(
+            request, notebook_id=notebook_id,
+            reply_to_message_id=reply_to_message_id,
+        )
+    except ContactMessageError as exc:
+        raise Http404 from exc
+    if request.method == "POST":
+        form = FamilyMessageDraftForm(request.POST)
+        if form.is_valid():
+            try:
+                draft = create_message_draft(
+                    request,
+                    content=form.cleaned_data["content"],
+                    facility_user_id=request.user.facility_user_id,
+                    notebook_id=notebook_id,
+                    reply_to_message_id=reply_to_message_id,
+                )
+            except ContactMessageError as exc:
+                form.add_error(None, str(exc))
+            else:
+                mark_family_session_activity(request)
+                return redirect("family-message-draft-detail", draft_id=draft.pk)
+    else:
+        form = FamilyMessageDraftForm()
+    if request.method == "GET":
+        mark_family_session_activity(request)
+    return render(request, "core/family_message_form.html", {
+        "form": form,
+        "notebook": notebook,
+        "reply_to_message": reply_to_message,
+        "page_title": "新しいメッセージ",
+        "notebook_id": notebook_id or "",
+        "reply_to_message_id": reply_to_message_id or "",
+    })
+
+
+@require_GET
+def family_message_draft_list(request):
+    denied = _family_message_access(request)
+    if denied:
+        return denied
+    try:
+        _actor, drafts = list_family_message_drafts(request)
+        draft_rows = list(drafts)
+    except ContactMessageError as exc:
+        raise Http404 from exc
+    mark_family_session_activity(request)
+    return render(request, "core/family_message_draft_list.html", {"drafts": draft_rows})
+
+
+@require_http_methods(["GET", "POST"])
+def family_message_draft_detail(request, draft_id):
+    denied = _family_message_access(request)
+    if denied:
+        return denied
+    try:
+        draft = get_message_draft(request, draft_id)
+        recipient = draft.recipients.select_related("facility_user").get().facility_user
+    except (ContactMessageError, ContactMessageDraftRecipient.DoesNotExist,
+            ContactMessageDraftRecipient.MultipleObjectsReturned) as exc:
+        raise Http404 from exc
+    error = None
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "save":
+            form = FamilyMessageDraftForm(request.POST)
+            if form.is_valid():
+                try:
+                    update_message_draft(request, draft.pk, content=form.cleaned_data["content"])
+                except ContactMessageError as exc:
+                    error = str(exc)
+                else:
+                    mark_family_session_activity(request)
+                    return redirect("family-message-draft-detail", draft_id=draft.pk)
+        elif action == "send":
+            form = FamilyMessageDraftForm(request.POST)
+            if "content" not in request.POST:
+                error = "本文を確認できません。下書きを保存してから送信してください。"
+                form = FamilyMessageDraftForm(initial={"content": draft.content or ""})
+            elif not form.is_valid():
+                error = "本文の形式を確認してください。"
+            else:
+                try:
+                    with transaction.atomic():
+                        # Match the common send service's actor-then-draft lock order.
+                        SystemUser.objects.select_for_update(of=("self",)).get(pk=request.user.pk)
+                        locked_draft = ContactMessageDraft.objects.select_for_update(of=("self",)).get(
+                            pk=draft.pk, author_id=request.user.pk,
+                        )
+                        if form.cleaned_data["content"] != (locked_draft.content or ""):
+                            error = "下書きを保存してから送信してください。"
+                        else:
+                            message = send_message_draft(request, locked_draft.pk)
+                except ContactMessageError as exc:
+                    error = str(exc)
+                else:
+                    if error is None:
+                        mark_family_session_activity(request)
+                        return redirect("family-message-detail", message_id=message.pk)
+        else:
+            form = FamilyMessageDraftForm(initial={"content": draft.content or ""})
+            error = "操作を確認できません。"
+    else:
+        form = FamilyMessageDraftForm(initial={"content": draft.content or ""})
+    if request.method == "GET":
+        mark_family_session_activity(request)
+    return render(request, "core/family_message_draft_detail.html", {
+        "draft": draft, "form": form, "recipient": recipient,
+        "error": error,
+    })
+
+
+@require_POST
+def family_message_draft_delete(request, draft_id):
+    denied = _family_message_access(request)
+    if denied:
+        return denied
+    try:
+        delete_message_draft(request, draft_id)
+    except ContactMessageError as exc:
+        raise Http404 from exc
+    mark_family_session_activity(request)
+    return redirect("family-message-draft-list")
+
+
 @require_POST
 def family_logout(request):
     user = getattr(request, "user", None)
@@ -714,6 +962,498 @@ def staff_home(request):
         return redirect("staff-login")
     request._staff_home_session_activity = True
     return render(request, "core/staff_home.html", _staff_home_links(request))
+
+
+def _staff_message_filter(request):
+    form = StaffMessageSearchForm(request.GET)
+    if not form.is_valid():
+        return form, None
+    values = form.cleaned_data
+    tab = values.get("tab") or "inbox"
+    status = values.get("status") or None
+    if tab == "inbox" and status not in {None, "未対応", "対応中", "対応済み"}:
+        form.add_error("status", "対応状況を確認してください。")
+        return form, None
+    if tab == "sent" and status not in {None, "未確認", "確認済み"}:
+        form.add_error("status", "確認状態を確認してください。")
+        return form, None
+    if tab == "drafts":
+        status = None
+    return form, {
+        "tab": tab,
+        "status": status,
+        "sender": values.get("sender") or None,
+        "start_date": values.get("start_date"),
+        "end_date": values.get("end_date"),
+        "ordering": values.get("ordering") or "newest",
+    }
+
+
+def _staff_message_return_to(value, default="/staff/messages/"):
+    if (isinstance(value, str) and value.startswith("/staff/messages/")
+            and not value.startswith("//") and "\\" not in value):
+        return value
+    return default
+
+
+@require_GET
+def staff_message_list(request):
+    _require_screen_permission(request, "MESSAGE_MANAGE", "view")
+    search_form, filters = _staff_message_filter(request)
+    if filters is None:
+        tab, rows = request.GET.get("tab", "inbox"), []
+        tab = tab if tab in {"inbox", "sent", "drafts"} else "inbox"
+    else:
+        tab = filters["tab"]
+        try:
+            _actor, query = list_staff_message_queue(request, **filters)
+            rows = list(query)
+            if tab == "drafts":
+                group_ids = [str(row.pk) for row in rows]
+                sent_group_ids = set(ContactMessage.objects.filter(
+                    sender_id=request.user.pk, broadcast_group_id__in=group_ids,
+                ).values_list("broadcast_group_id", flat=True)) if group_ids else set()
+                for row in rows:
+                    row.has_prior_success = str(row.pk) in sent_group_ids
+                    row.recipient_count = row.recipients.count()
+        except ContactMessageError:
+            raise Http404
+    return render(request, "core/staff_message_list.html", {
+        "tab": tab, "rows": rows, "search_form": search_form,
+        "return_to": request.get_full_path(),
+        "can_create": _can(request, "MESSAGE_MANAGE", "create"),
+        "can_edit": _can(request, "MESSAGE_MANAGE", "edit"),
+        "can_delete": _can(request, "MESSAGE_MANAGE", "delete"),
+    })
+
+
+def _staff_recipient_rows(search="", visit_date=None):
+    accounts = {
+        account.facility_user_id: account
+        for account in SystemUser.objects.filter(
+            account_type__in=(SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON),
+            facility_user__isnull=False,
+        ).select_related("facility_user", "permission_role")
+    }
+    facilities = FacilityUser.objects.order_by("name_kana", "pk")
+    if search:
+        facilities = facilities.filter(Q(full_name__icontains=search) | Q(name_kana__icontains=search))
+    result = []
+    for facility_user in facilities:
+        visit = derive_daily_visit(facility_user, visit_date) if visit_date else None
+        if visit and visit.status not in {"基本利用", "追加利用"}:
+            continue
+        account = accounts.get(facility_user.pk)
+        reason = ""
+        if account is None:
+            reason = "家族・本人アカウント未登録"
+        elif account.account_status != SystemUser.AccountStatus.ENABLED:
+            reason = "アカウント停止中"
+        elif account.credential_status != SystemUser.CredentialStatus.REGULAR:
+            reason = "認証情報が通常状態ではありません"
+        elif not family_login_state_valid(account, facility_user):
+            reason = "利用期限またはアカウント条件を確認してください"
+        result.append({
+            "facility_user": facility_user,
+            "account": account,
+            "facility_status": derive_facility_user_status(facility_user),
+            "sendable": not reason,
+            "reason": reason,
+            "visit_status": visit.status if visit else None,
+        })
+    return result
+
+
+@require_http_methods(["GET", "POST"])
+def staff_message_new(request):
+    _require_screen_permission(request, "MESSAGE_MANAGE", "create")
+    is_post = request.method == "POST"
+    search = request.POST.get("search", "") if is_post else request.GET.get("search", "")
+    visit_date_value = request.POST.get("visit_date", "") if is_post else request.GET.get("visit_date", "")
+    form = StaffMessageRecipientForm(request.POST if is_post else None,
+                                     initial={"search": search, "visit_date": visit_date_value})
+    try:
+        visit_date = date.fromisoformat(visit_date_value) if visit_date_value else None
+    except ValueError:
+        visit_date = None
+    recipients = _staff_recipient_rows(search, visit_date)
+    choices = [(str(row["facility_user"].pk), row["facility_user"].full_name)
+               for row in recipients if row["sendable"]]
+    form.fields["facility_user_ids"].choices = choices
+    draft_id = request.GET.get("draft") or request.POST.get("draft_id")
+    if draft_id:
+        try:
+            draft = get_message_draft(request, int(draft_id))
+        except (ValueError, ContactMessageError):
+            raise Http404
+        links = list(draft.recipients.select_related("facility_user").order_by("facility_user__name_kana"))
+        sent_rows = list(ContactMessage.objects.filter(
+            sender_id=request.user.pk, broadcast_group_id=str(draft.pk),
+        ).select_related("facility_user").order_by("facility_user__name_kana"))
+        has_prior_success = bool(sent_rows)
+        selected_ids = [link.facility_user_id for link in links]
+        selected_rows = _staff_recipient_rows()
+        selected_rows = [row for row in selected_rows
+                         if row["facility_user"].pk in selected_ids]
+        if is_post and request.POST.get("action") == "send":
+            try:
+                if request.POST.get("content", "") != (draft.content or ""):
+                    raise ContactMessageError("下書きの本文が画面表示と一致しません。先に保存してください。")
+                if not has_prior_success and len(links) == 1:
+                    message = send_message_draft(request, draft.pk)
+                    result = {"succeeded": [{"facility_user_id": message.facility_user_id,
+                                             "facility_user_name": message.facility_user.full_name,
+                                             "message_id": message.pk}], "failed": [],
+                              "draft_consumed": True, "broadcast_group_id": None}
+                else:
+                    result = send_message_draft_batch(
+                        request, draft.pk, submitted_content=request.POST.get("content", ""),
+                    )
+                if result["draft_consumed"]:
+                    return render(request, "core/staff_message_new.html", {
+                        "form": form, "recipients": recipients, "search": search,
+                        "send_result": result, "send_complete": True,
+                        "can_delete": _can(request, "MESSAGE_MANAGE", "delete"),
+                    })
+                fresh_draft = get_message_draft(request, draft.pk)
+                fresh_links = list(fresh_draft.recipients.select_related("facility_user").order_by(
+                    "facility_user__name_kana"))
+                fresh_ids = [link.facility_user_id for link in fresh_links]
+                selected_rows = [row for row in _staff_recipient_rows()
+                                 if row["facility_user"].pk in fresh_ids]
+                sent_rows = list(ContactMessage.objects.filter(
+                    sender_id=request.user.pk, broadcast_group_id=str(draft.pk),
+                ).select_related("facility_user").order_by("facility_user__name_kana"))
+                has_prior_success = bool(sent_rows)
+                return render(request, "core/staff_message_new.html", {
+                    "form": form, "recipients": recipients, "search": search,
+                    "draft": fresh_draft, "draft_recipients": selected_rows,
+                    "sent_rows": sent_rows, "has_prior_success": has_prior_success,
+                    "draft_recipient_ids": fresh_ids,
+                    "send_result": result, "expected_last_updated_at": fresh_draft.last_updated_at.isoformat(),
+                    "can_delete": _can(request, "MESSAGE_MANAGE", "delete"),
+                })
+            except ContactMessageError as exc:
+                form.add_error(None, str(exc))
+        return render(request, "core/staff_message_new.html", {
+            "form": form, "recipients": recipients, "search": search,
+            "draft": draft, "draft_recipients": selected_rows,
+            "sent_rows": sent_rows, "has_prior_success": has_prior_success,
+            "draft_recipient_ids": selected_ids,
+            "recipients": _staff_recipient_rows(),
+            "expected_last_updated_at": draft.last_updated_at.isoformat(),
+            "can_delete": _can(request, "MESSAGE_MANAGE", "delete"),
+        })
+    if is_post and request.POST.get("action") == "create_draft" and form.is_valid():
+        ids = [int(value) for value in form.cleaned_data["facility_user_ids"]]
+        if form.cleaned_data.get("facility_user_id"):
+            ids.append(form.cleaned_data["facility_user_id"])
+        ids = list(dict.fromkeys(ids))
+        available = {row["facility_user"].pk: row for row in recipients}
+        if not ids:
+            form.add_error(None, "宛先を1名以上選択してください。")
+        elif any(value not in available for value in ids):
+            form.add_error(None, "表示中の宛先を選択してください。")
+        elif any(not available[value]["sendable"] for value in ids):
+            form.add_error(None, "送信不可の宛先が含まれています。理由を確認してください。")
+        elif len(ids) == 1:
+            return redirect(f"/staff/messages/users/{ids[0]}/?compose=1")
+        else:
+            try:
+                draft = create_message_draft(request, facility_user_ids=ids)
+                return redirect(f"/staff/messages/new/?draft={draft.pk}")
+            except ContactMessageError as exc:
+                form.add_error(None, str(exc))
+    return render(request, "core/staff_message_new.html", {
+        "form": form, "recipients": recipients, "search": search,
+        "visit_date": visit_date_value,
+        "can_delete": _can(request, "MESSAGE_MANAGE", "delete"),
+    })
+
+
+@require_POST
+def staff_message_draft_autosave(request):
+    is_new = not request.POST.get("draft_id")
+    operation = "create" if is_new else "edit"
+    _require_screen_permission(request, "MESSAGE_MANAGE", operation)
+    form = StaffMessageDraftForm(request.POST)
+    if not form.is_valid():
+        return JsonResponse({"ok": False, "error": "下書きの入力を確認してください。"}, status=400)
+    values = form.cleaned_data
+    try:
+        if is_new:
+            if not (values.get("content") or "").strip():
+                return JsonResponse({"ok": False, "error": "本文を入力してください。"}, status=400)
+            raw_ids = request.POST.getlist("facility_user_ids")
+            try:
+                recipient_ids = [int(value) for value in raw_ids]
+            except ValueError:
+                return JsonResponse({"ok": False, "error": "宛先を確認してください。"}, status=400)
+            draft = create_message_draft(
+                request,
+                content=values["content"],
+                facility_user_id=values.get("facility_user_id"),
+                facility_user_ids=recipient_ids if recipient_ids else None,
+                reply_to_message_id=values.get("reply_to_message_id"),
+            )
+        else:
+            if not values.get("expected_last_updated_at"):
+                return JsonResponse({
+                    "ok": False, "conflict": True,
+                    "error": "下書きの更新情報を確認できません。画面を再読み込みしてください。",
+                }, status=409)
+            raw_ids = request.POST.getlist("facility_user_ids")
+            try:
+                recipient_ids = [int(value) for value in raw_ids]
+            except ValueError:
+                return JsonResponse({"ok": False, "error": "宛先を確認してください。"}, status=400)
+            draft = update_message_draft(
+                request, values["draft_id"], content=values["content"],
+                facility_user_ids=(recipient_ids if "recipient_selection_present" in request.POST
+                                   else recipient_ids if recipient_ids else None),
+                expected_last_updated_at=values["expected_last_updated_at"],
+            )
+    except ContactMessageError as exc:
+        status = 409 if "別の画面" in str(exc) or "更新情報" in str(exc) else 400
+        return JsonResponse({"ok": False, "conflict": status == 409, "error": str(exc)}, status=status)
+    return JsonResponse({
+        "ok": True, "draft_id": draft.pk,
+        "last_updated_at": draft.last_updated_at.isoformat(),
+        "status": "保存済み",
+    })
+
+
+@require_POST
+def staff_message_draft_delete(request, draft_id):
+    _require_screen_permission(request, "MESSAGE_MANAGE", "delete")
+    try:
+        draft = get_message_draft(request, draft_id)
+        facility_user_ids = list(draft.recipients.values_list("facility_user_id", flat=True))
+        delete_message_draft(request, draft_id)
+    except ContactMessageError:
+        raise Http404
+    if len(facility_user_ids) == 1:
+        return redirect(f"/staff/messages/users/{facility_user_ids[0]}/")
+    return redirect("/staff/messages/?tab=drafts")
+
+
+@require_POST
+def staff_message_response_status(request, message_id):
+    _require_screen_permission(request, "MESSAGE_MANAGE", "edit")
+    response_status = request.POST.get("response_status", "")
+    try:
+        message = change_message_response_status(
+            request, message_id, response_status=response_status,
+        )
+    except ContactMessageError as exc:
+        raise Http404 from exc
+    fallback = f"/staff/messages/users/{message.facility_user_id}/?message={message.pk}"
+    return redirect(_staff_message_return_to(request.POST.get("return_to"), fallback))
+
+
+@require_http_methods(["GET", "POST"])
+def staff_message_user_detail(request, facility_user_id):
+    _require_screen_permission(request, "MESSAGE_MANAGE", "view")
+    sender_filter = request.GET.get("sender", "").strip()
+    requested_status = request.GET.get("response_status", "").strip()
+    status_error = requested_status not in {"", "未対応", "対応中", "対応済み"}
+    response_status_filter = "" if status_error else requested_status
+    start_raw, end_raw = request.GET.get("from", ""), request.GET.get("to", "")
+    try:
+        start_date = date.fromisoformat(start_raw) if start_raw else None
+        end_date = date.fromisoformat(end_raw) if end_raw else None
+        if (start_date and start_date.isoformat() != start_raw) or (end_date and end_date.isoformat() != end_raw):
+            raise ValueError
+        if start_date and end_date and start_date > end_date:
+            raise ValueError
+    except ValueError:
+        start_date = end_date = None
+        date_error = True
+    else:
+        date_error = False
+    ordering = request.GET.get("ordering", "newest")
+    if ordering not in {"newest", "oldest"}:
+        ordering = "newest"
+    try:
+        _actor, facility_user, query = list_staff_facility_messages(
+            request, facility_user_id, sender=sender_filter or None,
+            start_date=start_date, end_date=end_date, ordering=ordering,
+            response_status=response_status_filter or None,
+        )
+        message_rows = [] if date_error or status_error else list(query)
+    except ContactMessageError as exc:
+        raise Http404 from exc
+
+    selected_id = request.GET.get("message") or request.POST.get("message_id")
+    selected_message = None
+    if selected_id:
+        try:
+            selected_id = int(selected_id)
+        except (TypeError, ValueError) as exc:
+            raise Http404 from exc
+        selected_message = query.select_related(
+            "sender", "notebook", "reply_to_message"
+        ).filter(pk=selected_id).first()
+        if selected_message is None:
+            raise Http404
+
+    draft_id = request.GET.get("draft") or request.POST.get("draft_id")
+    reply_to_id = request.GET.get("reply_to") or request.POST.get("reply_to_message_id")
+    compose = request.GET.get("compose") == "1"
+    draft = None
+    reply_source = None
+    if draft_id:
+        try:
+            draft = get_message_draft(request, int(draft_id))
+            recipient_links = list(draft.recipients.all())
+        except (ValueError, ContactMessageError) as exc:
+            raise Http404 from exc
+        if len(recipient_links) != 1 or recipient_links[0].facility_user_id != facility_user.pk:
+            raise Http404
+        if draft.reply_to_message_id:
+            reply_source = ContactMessage.objects.filter(
+                pk=draft.reply_to_message_id, facility_user_id=facility_user.pk,
+                sender__account_type__in=(SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON),
+            ).first()
+            if reply_source is None:
+                raise Http404
+    elif reply_to_id:
+        try:
+            reply_to_id = int(reply_to_id)
+        except (TypeError, ValueError) as exc:
+            raise Http404 from exc
+        reply_source = ContactMessage.objects.filter(
+            pk=reply_to_id, facility_user_id=facility_user.pk,
+            sender__account_type__in=(SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON),
+            response_status__isnull=False,
+        ).select_related("sender").first()
+        if reply_source is None:
+            raise Http404
+    composer_visible = bool(draft or reply_source or compose)
+    can_create = _can(request, "MESSAGE_MANAGE", "create")
+    operation_error = ""
+    review = False
+    expected_response_status = ""
+    bound_form = None
+
+    if request.method == "POST":
+        action = request.POST.get("action")
+        _require_screen_permission(request, "MESSAGE_MANAGE", "create")
+        bound_form = StaffMessageDraftForm(request.POST)
+        if not bound_form.is_valid():
+            operation_error = "入力内容を確認してください。"
+        elif action == "review":
+            if not bound_form.cleaned_data.get("draft_id"):
+                operation_error = "下書きの保存を完了してから内容を確認してください。"
+            else:
+                try:
+                    saved = get_message_draft(request, bound_form.cleaned_data["draft_id"])
+                except ContactMessageError:
+                    raise Http404
+                links = list(saved.recipients.all())
+                if len(links) != 1 or links[0].facility_user_id != facility_user.pk:
+                    raise Http404
+                if bound_form.cleaned_data["content"] != (saved.content or ""):
+                    operation_error = "下書きの保存を完了してから内容を確認してください。"
+                else:
+                    draft = saved
+                    if draft.reply_to_message_id:
+                        reply_source = ContactMessage.objects.filter(
+                            pk=draft.reply_to_message_id, facility_user_id=facility_user.pk,
+                            sender__account_type__in=(SystemUser.AccountType.FAMILY,
+                                                      SystemUser.AccountType.PERSON),
+                        ).first()
+                        if reply_source is None or reply_source.response_status is None:
+                            raise Http404
+                        expected_response_status = reply_source.response_status
+                    review = True
+                    composer_visible = True
+        elif action == "final_send":
+            values = bound_form.cleaned_data
+            if not values.get("draft_id") or "content" not in request.POST:
+                operation_error = "下書きを保存してから送信してください。"
+            else:
+                try:
+                    with transaction.atomic():
+                        SystemUser.objects.select_for_update(of=("self",)).get(pk=request.user.pk)
+                        locked_draft = ContactMessageDraft.objects.select_for_update(of=("self",)).get(
+                            pk=values["draft_id"], author_id=request.user.pk,
+                        )
+                        links = list(ContactMessageDraftRecipient.objects.select_for_update().filter(
+                            draft=locked_draft,
+                        ))
+                        if len(links) != 1 or links[0].facility_user_id != facility_user.pk:
+                            raise ContactMessageDraft.DoesNotExist
+                        if locked_draft.content != values["content"]:
+                            operation_error = "別の画面で下書きが更新されています。保存状態を確認してください。"
+                        elif locked_draft.reply_to_message_id:
+                            reply = send_staff_reply_draft(
+                                request, locked_draft.pk,
+                                response_status=values.get("response_status"),
+                                expected_response_status=values.get("expected_response_status"),
+                            )
+                        else:
+                            reply = send_message_draft(request, locked_draft.pk)
+                except (ContactMessageError, ContactMessageDraft.DoesNotExist) as exc:
+                    operation_error = str(exc) if isinstance(exc, ContactMessageError) else "下書きを確認できません。"
+                else:
+                    if not operation_error:
+                        return redirect(f"/staff/messages/users/{facility_user.pk}/?message={reply.pk}")
+                composer_visible = True
+                review = action == "final_send" and "expected_response_status" in request.POST
+                draft = ContactMessageDraft.objects.filter(
+                    pk=values.get("draft_id"), author_id=request.user.pk,
+                ).first()
+                if draft and draft.reply_to_message_id:
+                    reply_source = ContactMessage.objects.filter(pk=draft.reply_to_message_id).first()
+                    expected_response_status = values.get("expected_response_status", "")
+        else:
+            operation_error = "操作を確認できません。"
+        if operation_error and bound_form.cleaned_data.get("draft_id"):
+            draft = ContactMessageDraft.objects.filter(
+                pk=bound_form.cleaned_data["draft_id"], author_id=request.user.pk,
+            ).first()
+            composer_visible = True
+            if draft and draft.reply_to_message_id:
+                reply_source = ContactMessage.objects.filter(pk=draft.reply_to_message_id).first()
+                expected_response_status = bound_form.cleaned_data.get("expected_response_status", "")
+
+    if not composer_visible and not selected_message and not message_rows:
+        pass
+    return_to = _staff_message_return_to(
+        request.GET.get("return_to") or request.POST.get("return_to"),
+        f"/staff/messages/users/{facility_user.pk}/",
+    )
+    return render(request, "core/staff_message_detail.html", {
+        "facility_user": facility_user,
+        "messages_list": message_rows,
+        "selected_message": selected_message,
+        "draft": draft,
+        "reply_source": reply_source,
+        "composer_visible": composer_visible and can_create,
+        "can_create": can_create,
+        "can_edit": _can(request, "MESSAGE_MANAGE", "edit"),
+        "can_delete": _can(request, "MESSAGE_MANAGE", "delete"),
+        "can_view_notebooks": _can(request, "NOTEBOOK_MANAGE", "view"),
+        "date_error": date_error,
+        "status_error": status_error,
+        "sender_filter": sender_filter,
+        "response_status_filter": response_status_filter,
+        "start_date": start_raw,
+        "end_date": end_raw,
+        "ordering": ordering,
+        "return_to": return_to,
+        "operation_error": operation_error,
+        "review": review,
+        "expected_response_status": expected_response_status,
+        "form": bound_form or StaffMessageDraftForm(initial={
+            "content": draft.content if draft else "",
+            "facility_user_id": facility_user.pk,
+            "draft_id": draft.pk if draft else "",
+            "reply_to_message_id": (draft.reply_to_message_id if draft else
+                                     (reply_source.pk if reply_source else "")),
+        }),
+    })
 
 
 def _notebook_pending(request, facility_user_id, target_date):

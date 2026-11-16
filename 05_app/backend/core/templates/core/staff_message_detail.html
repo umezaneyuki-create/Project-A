@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><title>{{ facility_user.full_name }}さんの連絡</title></head><body>
+<main>
+  <p><a href="{{ return_to }}">メッセージ一覧へ戻る</a></p>
+  <h1>{{ facility_user.full_name }}さんの連絡履歴</h1>
+  <form method="get">
+    <label>送信者 <input name="sender" value="{{ sender_filter }}"></label>
+    <label>対応状況 <select name="response_status"><option value="">すべて</option><option value="未対応" {% if response_status_filter == '未対応' %}selected{% endif %}>未対応</option><option value="対応中" {% if response_status_filter == '対応中' %}selected{% endif %}>対応中</option><option value="対応済み" {% if response_status_filter == '対応済み' %}selected{% endif %}>対応済み</option></select></label>
+    <label>開始日 <input type="date" name="from" value="{{ start_date }}"></label>
+    <label>終了日 <input type="date" name="to" value="{{ end_date }}"></label>
+    <label>順序 <select name="ordering"><option value="newest">新しい順</option><option value="oldest" {% if ordering == 'oldest' %}selected{% endif %}>古い順</option></select></label>
+    <button type="submit">絞り込む</button>
+  </form>
+  {% if date_error %}<p role="alert">期間を確認してください。</p>{% endif %}
+  {% if status_error %}<p role="alert">対応状況を確認してください。</p>{% endif %}
+  <ol>
+  {% for item in messages_list %}<li>
+    <a href="?message={{ item.pk }}&amp;sender={{ sender_filter|urlencode }}&amp;response_status={{ response_status_filter|urlencode }}&amp;from={{ start_date|urlencode }}&amp;to={{ end_date|urlencode }}&amp;ordering={{ ordering }}">{{ item.sent_at }} — {{ item.sender.full_name }} — {{ item.content|truncatechars:80 }}</a>
+    {% if item.hidden_by_family %}<span>本人側非表示</span>{% endif %}
+    {% if item.response_status %}<span>対応状況：{{ item.response_status }}</span>{% else %}<span>確認状態：{{ item.confirmation_status }}</span>{% endif %}
+  </li>{% empty %}<li>該当する記録はありません。</li>{% endfor %}
+  </ol>
+  {% if selected_message %}
+    <section aria-labelledby="message-heading"><h2 id="message-heading">メッセージ詳細</h2>
+      <p>送信者：{{ selected_message.sender.full_name }}（{{ selected_message.sent_at }}）</p>
+      <div>{{ selected_message.content|linebreaksbr }}</div>
+      {% if selected_message.notebook_id and can_view_notebooks %}<p><a href="{% url 'notebook-detail' selected_message.facility_user_id %}">関連する連絡帳</a></p>{% endif %}
+      {% if selected_message.response_status and can_edit %}
+      <form method="post" action="{% url 'staff-message-response-status' selected_message.pk %}">{% csrf_token %}
+        <input type="hidden" name="return_to" value="{{ return_to }}">
+        <label>対応状況 <select name="response_status"><option value="未対応" {% if selected_message.response_status == '未対応' %}selected{% endif %}>未対応</option><option value="対応中" {% if selected_message.response_status == '対応中' %}selected{% endif %}>対応中</option><option value="対応済み" {% if selected_message.response_status == '対応済み' %}selected{% endif %}>対応済み</option></select></label>
+        <button type="submit">対応状況を更新</button>
+      </form>
+      {% endif %}
+      {% if selected_message.response_status and can_create %}<p><a href="?reply_to={{ selected_message.pk }}">返信する</a></p>{% endif %}
+    </section>
+  {% endif %}
+  {% if can_create %}<p><a href="?compose=1">新しい連絡を作成</a></p>{% endif %}
+  {% if composer_visible %}
+    <section aria-labelledby="compose-heading"><h2 id="compose-heading">{% if reply_source %}返信{% else %}新しい連絡{% endif %}</h2>
+      {% if operation_error %}<p role="alert">{{ operation_error }}</p>{% endif %}
+      {% if review %}
+        <form method="post">{% csrf_token %}
+          <input type="hidden" name="action" value="final_send"><input type="hidden" name="draft_id" value="{{ draft.pk }}">
+          <input type="hidden" name="content" value="{{ form.content.value|default:'' }}">
+          <p>送信内容を確認してください。</p><blockquote>{{ form.content.value|default:''|linebreaksbr }}</blockquote>
+          {% if reply_source %}
+            <input type="hidden" name="expected_response_status" value="{{ expected_response_status }}">
+            <label>送信後の対応状況 <select name="response_status" required><option value="">選択してください</option><option value="対応中">対応中</option><option value="対応済み">対応済み</option></select></label>
+          {% endif %}
+          <button type="submit">{% if reply_source %}確認して送信{% else %}送信{% endif %}</button>
+        </form>
+      {% else %}
+        <form method="post" id="staff-message-form" data-autosave="{% url 'staff-message-draft-autosave' %}">{% csrf_token %}
+          <input type="hidden" name="facility_user_id" value="{{ facility_user.pk }}">
+          <input type="hidden" name="reply_to_message_id" value="{{ reply_source.pk|default:'' }}">
+          <input type="hidden" name="draft_id" id="draft-id" value="{{ draft.pk|default:'' }}">
+          <input type="hidden" name="expected_last_updated_at" id="draft-version" value="{{ draft.last_updated_at|date:'c'|default:'' }}">
+          <input type="hidden" name="action" id="form-action" value="">
+          <label>本文 <textarea name="content" id="message-content" rows="8">{{ form.content.value|default:'' }}</textarea></label>
+          <p id="save-status" role="status">{% if draft %}保存済み{% else %}未保存{% endif %}</p>
+          <button type="button" id="save-draft">下書きを保存</button>
+          <button type="submit" name="action" value="review" id="review-send" {% if not draft %}disabled{% endif %}>送信</button>
+        </form>
+        {% if draft and can_delete %}<form method="post" action="{% url 'staff-message-draft-delete' draft.pk %}" onsubmit="return confirm('下書きを削除しますか？');">{% csrf_token %}<button type="submit">下書きを削除</button></form>{% endif %}
+        <script>
+        (() => {
+          const form = document.getElementById('staff-message-form');
+          if (!form) return;
+          const body = document.getElementById('message-content');
+          const draftId = document.getElementById('draft-id');
+          const version = document.getElementById('draft-version');
+          const status = document.getElementById('save-status');
+          const review = document.getElementById('review-send');
+          let timer = null, busy = false, failed = false, serial = 0, savedText = body.value;
+          const save = async () => {
+            if (busy) return false;
+            busy = true; failed = false; status.textContent = '保存中'; review.disabled = true;
+            const text = body.value;
+            const data = new FormData(form); data.delete('action');
+            try {
+              const response = await fetch(form.dataset.autosave, {method:'POST', body:data, headers:{'X-Requested-With':'XMLHttpRequest'}});
+              const result = await response.json();
+              if (!response.ok || !result.ok) throw new Error(result.error || '保存できませんでした');
+              draftId.value = result.draft_id; version.value = result.last_updated_at;
+              savedText = text;
+              if (body.value === savedText) status.textContent = '保存済み';
+              else { status.textContent = '未保存'; clearTimeout(timer); timer = setTimeout(save, 2000); }
+            } catch (error) { failed = true; status.textContent = error.message; }
+            finally { busy = false; review.disabled = failed || !draftId.value || body.value !== savedText; }
+            return !failed;
+          };
+          document.getElementById('save-draft').addEventListener('click', save);
+          body.addEventListener('input', () => { serial++; status.textContent = '未保存'; review.disabled = true; clearTimeout(timer); timer = setTimeout(save, 2000); });
+          form.addEventListener('submit', async event => {
+            if (event.submitter?.id !== 'review-send') return;
+            event.preventDefault(); clearTimeout(timer);
+            if (!draftId.value || body.value !== savedText) {
+              const ok = await save();
+              if (!ok || body.value !== savedText) return;
+            }
+            document.getElementById('form-action').value = 'review';
+            form.submit();
+          });
+        })();
+        </script>
+      {% endif %}
+    </section>
+  {% endif %}
+</main></body></html>

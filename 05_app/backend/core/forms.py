@@ -36,6 +36,58 @@ class FamilyLoginForm(StaffLoginForm):
     )
 
 
+class FamilyMessageDraftForm(forms.Form):
+    """An explicitly submitted family/person message draft; never autosaved."""
+
+    content = forms.CharField(
+        label="メッセージ本文", required=False, strip=False,
+        widget=forms.Textarea(attrs={"rows": 8, "autocomplete": "off"}),
+    )
+
+
+class StaffMessageSearchForm(forms.Form):
+    tab = forms.ChoiceField(choices=(
+        ("inbox", "受信トレイ"), ("sent", "送信済み"), ("drafts", "下書き"),
+    ), required=False)
+    status = forms.CharField(required=False, strip=True)
+    sender = forms.CharField(required=False, strip=True)
+    start_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",))
+    end_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",))
+    ordering = forms.ChoiceField(choices=(("newest", "新しい順"), ("oldest", "古い順")), required=False)
+
+    def clean(self):
+        cleaned = super().clean()
+        start, end = cleaned.get("start_date"), cleaned.get("end_date")
+        if start and end and start > end:
+            self.add_error("end_date", "終了日は開始日以降にしてください。")
+        return cleaned
+
+
+class StaffMessageRecipientForm(forms.Form):
+    facility_user_id = forms.IntegerField(required=False, min_value=1)
+    facility_user_ids = forms.MultipleChoiceField(required=False, choices=())
+    search = forms.CharField(required=False, strip=True)
+    visit_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",))
+
+    def __init__(self, *args, recipient_choices=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["facility_user_ids"].choices = recipient_choices
+
+
+class StaffMessageDraftForm(forms.Form):
+    content = forms.CharField(label="メッセージ本文", required=False, strip=False,
+                              widget=forms.Textarea(attrs={"rows": 8, "autocomplete": "off"}))
+    facility_user_id = forms.IntegerField(required=False, min_value=1)
+    draft_id = forms.IntegerField(required=False, min_value=1)
+    reply_to_message_id = forms.IntegerField(required=False, min_value=1)
+    expected_last_updated_at = forms.CharField(required=False, strip=True)
+    expected_response_status = forms.CharField(required=False, strip=True)
+    response_status = forms.ChoiceField(
+        required=False,
+        choices=(("", "選択してください"), ("対応中", "対応中"), ("対応済み", "対応済み")),
+    )
+
+
 class TemporaryPasswordChangeForm(forms.Form):
     login_identifier = forms.CharField(
         label="ログインID",

@@ -22,6 +22,7 @@
   <main>
     <header>
       <a href="{% url 'family-home' %}">一覧へ戻る</a>
+      <a href="{% url 'family-message-new' %}?notebook_id={{ notebook.pk }}">返信する</a>
       <h1>{{ notebook.target_date|date:"Y年n月j日" }}の連絡帳</h1>
       <p>対象：{{ facility_user.full_name }}</p>
       {% if corrected %}<p class="corrected" role="status">訂正済み（{{ corrected_at|date:"Y年n月j日 H:i" }}）</p>{% endif %}

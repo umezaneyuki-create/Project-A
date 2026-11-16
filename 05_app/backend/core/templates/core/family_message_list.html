@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>メッセージ | Project A</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; }
+    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; }
+    main { max-width: 48rem; margin: 0 auto; }
+    header, section, article { background: #fff; border: 1px solid #d7dde3; border-radius: .5rem; padding: 1rem; margin-bottom: 1rem; }
+    h1 { font-size: 1.45rem; margin: 0 0 .5rem; }
+    input, button, a.button { box-sizing: border-box; min-height: 2.75rem; padding: .55rem .8rem; font: inherit; }
+    a { color: #145da0; }
+    .preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body><main>
+  <header>
+    <a href="{% url 'family-home' %}">連絡帳へ戻る</a>
+    <h1>メッセージ</h1>
+    <p>ご自身に紐づく施設利用者のメッセージを表示しています。</p>
+    <p><a class="button" href="{% url 'family-message-new' %}">新しい連絡を作成</a>
+      <a class="button" href="{% url 'family-message-draft-list' %}">下書き（{{ draft_count }}）</a></p>
+  </header>
+  <section>
+    <h2>期間で絞り込む</h2>
+    <form method="get" action="{% url 'family-message-list' %}">
+      <label for="message-from">開始日</label>
+      <input id="message-from" type="date" name="from" value="{{ start_date }}">
+      <label for="message-to">終了日</label>
+      <input id="message-to" type="date" name="to" value="{{ end_date }}">
+      <button type="submit">検索</button><a href="{% url 'family-message-list' %}">解除</a>
+    </form>
+    {% if date_error %}<p role="alert">期間を確認してください。</p>{% endif %}
+  </section>
+  <section>
+    <h2>送受信履歴</h2>
+    {% for item in messages_list %}
+      <article>
+        <h3>{% if item.sender.account_type == "職員" %}施設{% else %}あなた{% endif %}からのメッセージ</h3>
+        <p>{{ item.sent_at|date:"Y年n月j日 H:i" }}</p>
+        {% if item.confirmation_status == "未確認" %}<p>未確認</p>{% endif %}
+        <p class="preview">{{ item.content|truncatechars:160 }}</p>
+        <a href="{% url 'family-message-detail' item.pk %}">詳細を読む</a>
+      </article>
+    {% empty %}<p>メッセージはありません。</p>{% endfor %}
+  </section>
+</main></body>
+</html>

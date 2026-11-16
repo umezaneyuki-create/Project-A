@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>下書き | Project A</title></head>
+<body><main>
+  <a href="{% url 'family-message-list' %}">メッセージへ戻る</a><h1>自分の下書き</h1>
+  {% for draft in drafts %}
+    <article>
+      <p>最終更新：{{ draft.last_updated_at|date:"Y年n月j日 H:i" }}</p>
+      <p>{{ draft.content|default:"（本文未入力）"|truncatechars:100 }}</p>
+      {% if draft.notebook_id %}<p>公開済み連絡帳への返信</p>{% elif draft.reply_to_message_id %}<p>メッセージへの返信</p>{% else %}<p>新しい連絡</p>{% endif %}
+      <a href="{% url 'family-message-draft-detail' draft.pk %}">下書きを開く</a>
+    </article>
+  {% empty %}<p>下書きはありません。</p>{% endfor %}
+</main></body>
+</html>

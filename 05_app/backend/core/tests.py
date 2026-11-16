@@ -28,6 +28,9 @@ from .models import (
     BathSlot,
     BathPlan,
     BathRecord,
+    ContactMessage,
+    ContactMessageDraft,
+    ContactMessageDraftRecipient,
     ActivityMaster,
     ActivityPlan,
     ActivityRecord,
@@ -2009,6 +2012,9 @@ class DatabaseConstraintTests(TestCase):
             BathRecord.objects.count(),
             Notebook.objects.count(),
             NotebookPhotoRelation.objects.count(),
+            ContactMessage.objects.count(),
+            ContactMessageDraft.objects.count(),
+            ContactMessageDraftRecipient.objects.count(),
         )
         cls.role = PermissionRole.objects.create(
             role_name="テスト職員",
@@ -2066,6 +2072,9 @@ class DatabaseConstraintTests(TestCase):
             "core_holidaydetail",
             "core_notebook",
             "core_notebookphotorelation",
+            "core_contactmessage",
+            "core_contactmessagedraft",
+            "core_contactmessagedraftrecipient",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -2077,7 +2086,7 @@ class DatabaseConstraintTests(TestCase):
         self.assertNotIn("auth_user", tables)
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
-        self.assertEqual(self.initial_model_row_counts, (0,) * 29)
+        self.assertEqual(self.initial_model_row_counts, (0,) * 32)
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")

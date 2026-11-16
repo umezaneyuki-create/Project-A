@@ -27,6 +27,9 @@
     <header>
       <h1>公開済み連絡帳</h1>
       <p role="status">家族・本人としてログインしています。</p>
+      <nav aria-label="家族・本人メニュー">
+        <a href="{% url 'family-message-list' %}">メッセージ</a>
+      </nav>
       <form method="post" action="{% url 'family-logout' %}">
         {% csrf_token %}<button type="submit">ログアウト</button>
       </form>

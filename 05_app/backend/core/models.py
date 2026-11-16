@@ -1572,6 +1572,156 @@ class NotebookPhotoRelation(models.Model):
         ]
 
 
+class ContactMessage(models.Model):
+    """No.28: immutable sent message record."""
+
+    class MessageType(models.TextChoices):
+        NOTEBOOK_REPLY = "連絡帳返信", "連絡帳返信"
+        GENERAL = "一般連絡", "一般連絡"
+
+    class ResponseStatus(models.TextChoices):
+        UNHANDLED = "未対応", "未対応"
+        IN_PROGRESS = "対応中", "対応中"
+        COMPLETED = "対応済み", "対応済み"
+
+    class ConfirmationStatus(models.TextChoices):
+        UNCONFIRMED = "未確認", "未確認"
+        CONFIRMED = "確認済み", "確認済み"
+
+    id = models.BigAutoField(primary_key=True, verbose_name="連絡メッセージID")
+    facility_user = models.ForeignKey(
+        FacilityUser, on_delete=models.PROTECT, related_name="contact_messages", verbose_name="施設利用者ID"
+    )
+    sender = models.ForeignKey(
+        SystemUser, on_delete=models.PROTECT, related_name="sent_contact_messages", verbose_name="送信者ID"
+    )
+    notebook = models.ForeignKey(
+        Notebook, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="contact_messages", verbose_name="連絡帳ID",
+    )
+    reply_to_message = models.ForeignKey(
+        "self", on_delete=models.PROTECT, null=True, blank=True,
+        related_name="replies", verbose_name="返信元メッセージID",
+    )
+    message_type = models.CharField(max_length=6, choices=MessageType, verbose_name="メッセージ区分")
+    content = models.TextField(verbose_name="内容")
+    response_status = models.CharField(
+        max_length=4, choices=ResponseStatus, null=True, blank=True, verbose_name="対応状況"
+    )
+    confirmation_status = models.CharField(
+        max_length=4, choices=ConfirmationStatus, null=True, blank=True, verbose_name="確認状態"
+    )
+    confirmed_at = models.DateTimeField(null=True, blank=True, verbose_name="確認日時")
+    hidden_by_family = models.BooleanField(default=False, verbose_name="家族・本人側非表示")
+    sent_at = models.DateTimeField(verbose_name="送信日時")
+    broadcast_group_id = models.CharField(
+        max_length=64, null=True, blank=True, verbose_name="一斉送信グループID"
+    )
+
+    class Meta:
+        verbose_name = "連絡メッセージ"
+        verbose_name_plural = "連絡メッセージ"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(message_type__in=("連絡帳返信", "一般連絡")),
+                name="core_message_type_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(content__regex=r"[^[:space:]]"), name="core_message_content_nonblank"
+            ),
+            models.CheckConstraint(
+                condition=Q(response_status__isnull=True)
+                | Q(response_status__in=("未対応", "対応中", "対応済み")),
+                name="core_message_response_values",
+            ),
+            models.CheckConstraint(
+                condition=Q(confirmation_status__isnull=True)
+                | Q(confirmation_status__in=("未確認", "確認済み")),
+                name="core_message_confirmation_values",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    (Q(confirmation_status__isnull=True) & Q(confirmed_at__isnull=True))
+                    | (Q(confirmation_status="未確認") & Q(confirmed_at__isnull=True))
+                    | (Q(confirmation_status="確認済み") & Q(confirmed_at__isnull=False))
+                ),
+                name="core_message_confirmation_pair",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(response_status__isnull=False, confirmation_status__isnull=True)
+                    | Q(response_status__isnull=True, confirmation_status__isnull=False)
+                ),
+                name="core_message_direction_status_exclusive",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(message_type="連絡帳返信", notebook__isnull=False, reply_to_message__isnull=True)
+                    | Q(message_type="一般連絡", notebook__isnull=True)
+                ),
+                name="core_message_notebook_type_pair",
+            ),
+        ]
+
+
+class ContactMessageDraft(models.Model):
+    """No.33: owner-only unsent message draft."""
+
+    id = models.BigAutoField(primary_key=True, verbose_name="連絡メッセージ下書きID")
+    author = models.ForeignKey(
+        SystemUser, on_delete=models.PROTECT, related_name="contact_message_drafts", verbose_name="作成者ID"
+    )
+    notebook = models.ForeignKey(
+        Notebook, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="contact_message_drafts", verbose_name="連絡帳ID",
+    )
+    reply_to_message = models.ForeignKey(
+        ContactMessage, on_delete=models.PROTECT, null=True, blank=True,
+        related_name="reply_drafts", verbose_name="返信元メッセージID",
+    )
+    content = models.TextField(null=True, blank=True, verbose_name="内容")
+    created_at = models.DateTimeField(default=timezone.now, verbose_name="作成日時")
+    last_updated_at = models.DateTimeField(default=timezone.now, verbose_name="最終更新日時")
+
+    class Meta:
+        verbose_name = "連絡メッセージ下書き"
+        verbose_name_plural = "連絡メッセージ下書き"
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(notebook__isnull=True) | Q(reply_to_message__isnull=True),
+                name="core_message_draft_source_exclusive",
+            ),
+            models.UniqueConstraint(
+                fields=("author", "reply_to_message"),
+                condition=Q(reply_to_message__isnull=False),
+                name="core_message_draft_author_reply_uniq",
+            ),
+        ]
+
+
+class ContactMessageDraftRecipient(models.Model):
+    """No.34: recipient relation for a No.33 draft."""
+
+    id = models.BigAutoField(primary_key=True, verbose_name="連絡メッセージ下書き宛先ID")
+    draft = models.ForeignKey(
+        ContactMessageDraft, on_delete=models.PROTECT, related_name="recipients",
+        verbose_name="連絡メッセージ下書きID",
+    )
+    facility_user = models.ForeignKey(
+        FacilityUser, on_delete=models.PROTECT, related_name="contact_message_draft_recipients",
+        verbose_name="施設利用者ID",
+    )
+
+    class Meta:
+        verbose_name = "連絡メッセージ下書き宛先"
+        verbose_name_plural = "連絡メッセージ下書き宛先"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("draft", "facility_user"), name="core_message_draft_recipient_uniq"
+            ),
+        ]
+
+
 class MealRecord(TimestampedModel):
     """No.19: facility-user intake record for one No.8 meal menu."""
 
