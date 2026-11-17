@@ -9,6 +9,7 @@ from django.utils import timezone
 
 from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealMenuSource, MealRecord, OtherRecord, PermissionRole, Photo, SystemUser, VisitPlanChange, WeeklyPlanVersion
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
+from core.services.operation_history_reader import ENTITY_CHOICES
 
 
 class StaffLoginForm(forms.Form):
@@ -54,6 +55,66 @@ class StaffMessageSearchForm(forms.Form):
     start_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",))
     end_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",))
     ordering = forms.ChoiceField(choices=(("newest", "新しい順"), ("oldest", "古い順")), required=False)
+
+    def clean(self):
+        cleaned = super().clean()
+        start, end = cleaned.get("start_date"), cleaned.get("end_date")
+        if start and end and start > end:
+            self.add_error("end_date", "終了日は開始日以降にしてください。")
+        return cleaned
+
+
+class OperationHistorySearchForm(forms.Form):
+    """Read-only No.29 search filters; actor selection resolves to a user ID."""
+
+    start_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",), label="操作日時（開始）")
+    end_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",), label="操作日時（終了）")
+    operation_types = forms.MultipleChoiceField(
+        required=False, label="操作種別",
+        choices=tuple((value, value) for value in (
+            "登録", "変更", "削除", "状態変更", "関連追加", "関連削除", "確認",
+        )),
+    )
+    target_entity = forms.ChoiceField(
+        required=False, label="対象Entity", choices=(("", "全て"), *ENTITY_CHOICES),
+    )
+    actor_name = forms.CharField(required=False, strip=True, max_length=100, label="操作者氏名検索")
+    actor_id = forms.ChoiceField(required=False, label="操作者（システム利用者ID）", choices=(("", "全て"),))
+    actor_type = forms.ChoiceField(
+        required=False, label="実行主体区分",
+        choices=(("", "全て"), ("person", "システム利用者"), ("system", "システム")),
+    )
+    target_record_id = forms.CharField(required=False, strip=True, max_length=100, label="対象レコードID")
+
+    def __init__(self, *args, actor_choices=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["actor_id"].choices = (("", "全て"), *tuple(actor_choices))
+
+    def clean(self):
+        cleaned = super().clean()
+        start, end = cleaned.get("start_date"), cleaned.get("end_date")
+        if start and end and start > end:
+            self.add_error("end_date", "終了日は開始日以降にしてください。")
+        if cleaned.get("target_record_id") and not cleaned.get("target_entity"):
+            self.add_error("target_entity", "対象レコードIDを指定する場合は対象Entityを選択してください。")
+        if cleaned.get("actor_id") and not cleaned.get("actor_name"):
+            self.add_error("actor_name", "操作者IDを選ぶ前に氏名を検索してください。")
+        elif cleaned.get("actor_name") and not cleaned.get("actor_id"):
+            self.add_error("actor_id", "氏名候補から操作者IDを選択してください。")
+        return cleaned
+
+
+class SystemLogSearchForm(forms.Form):
+    """Read-only No.30 search filters."""
+
+    start_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",), label="発生日時（開始）")
+    end_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",), label="発生日時（終了）")
+    log_levels = forms.MultipleChoiceField(
+        required=False, label="ログレベル",
+        choices=(("INFO", "INFO"), ("WARN", "WARN"), ("ERROR", "ERROR")),
+    )
+    source = forms.CharField(required=False, strip=True, max_length=200, label="発生箇所・処理")
+    system_log_id = forms.IntegerField(required=False, min_value=1, label="システムログID")
 
     def clean(self):
         cleaned = super().clean()
@@ -177,6 +238,53 @@ class NotebookAutomationScheduleForm(forms.Form):
 
 class NotebookAutomationConfirmForm(forms.Form):
     confirm_change = forms.BooleanField(label="変更内容と翌日適用を確認しました", required=True)
+
+
+class NotebookPublicDefaultsForm(forms.Form):
+    health_special_note = forms.ChoiceField(
+        label="No.16 健康記録・特記事項", choices=(("非公開", "非公開"), ("公開", "公開")),
+    )
+    health_confirmation_comment = forms.ChoiceField(
+        label="No.16 健康記録・確認コメント", choices=(("非公開", "非公開"), ("公開", "公開")),
+    )
+    bath_special_note = forms.ChoiceField(
+        label="No.18 入浴記録・特記事項", choices=(("非公開", "非公開"), ("公開", "公開")),
+    )
+    meal_special_note = forms.ChoiceField(
+        label="No.19 食事記録・特記事項", choices=(("非公開", "非公開"), ("公開", "公開")),
+    )
+    water_special_note = forms.ChoiceField(
+        label="No.20 水分記録・特記事項", choices=(("非公開", "非公開"), ("公開", "公開")),
+    )
+    activity_observation = forms.ChoiceField(
+        label="No.22 活動観察記録・公開状態", choices=(("非公開", "非公開"), ("公開", "公開")),
+    )
+    insight_other = forms.ChoiceField(
+        label="No.23 その他記録（気づき）・公開状態", choices=(("非公開", "非公開"), ("公開", "公開")),
+    )
+
+    def clean(self):
+        cleaned = super().clean()
+        if "bath_confirmation_comment" in self.data:
+            raise forms.ValidationError("No.18確認コメントは非公開固定で、A-4から変更できません。")
+        return cleaned
+
+
+class NotebookPublicDefaultsConfirmForm(forms.Form):
+    confirm_change = forms.BooleanField(label="変更内容を確認しました", required=True)
+    confirm_ai_reference = forms.BooleanField(
+        label="公開初期値がAI連絡帳の参照対象となる可能性を確認しました", required=False,
+    )
+
+    def __init__(self, *args, requires_ai_reference=False, **kwargs):
+        self.requires_ai_reference = requires_ai_reference
+        super().__init__(*args, **kwargs)
+
+    def clean(self):
+        cleaned = super().clean()
+        if self.requires_ai_reference and not cleaned.get("confirm_ai_reference"):
+            self.add_error("confirm_ai_reference", "公開への変更に伴うAI連絡帳の参照可能性を確認してください。")
+        return cleaned
 
 
 class StaffAccountListForm(forms.Form):
@@ -607,7 +715,6 @@ class HealthThresholdForm(forms.Form):
     pulse_lower = forms.IntegerField(required=False, min_value=1, label="脈拍下限（回/分）")
     pulse_upper = forms.IntegerField(required=False, min_value=1, label="脈拍上限（回/分）")
     oxygen_saturation_lower = forms.IntegerField(required=False, min_value=0, max_value=100, label="SpO₂下限（%）")
-    confirm_health_settings = forms.BooleanField(label="変更前後と要確認表示への影響を確認しました")
 
     def clean(self):
         cleaned = super().clean()

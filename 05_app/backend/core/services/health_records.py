@@ -20,6 +20,12 @@ from core.models import (
 )
 from core.services.facility_user_management import derive_facility_user_status
 from core.services.notebooks import lock_notebook_publication_day, require_notebook_delete_allowed
+from core.services.record_publication_defaults import (
+    HEALTH_RECORD_CONFIRMATION_COMMENT_PUBLISH_CODE,
+    HEALTH_RECORD_SPECIAL_NOTE_PUBLISH_CODE,
+    PublicationDefaultsError,
+    read_publication_default,
+)
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -172,7 +178,15 @@ def register_health_measurement(request, facility_user_id, target_date, values, 
             health_record = HealthRecord.objects.filter(facility_user=facility_user, target_date=target_date).first()
             created_health_record = health_record is None
             if created_health_record:
-                # Approved No.32 initial publishing defaults are non-public.
+                try:
+                    confirmation_comment_publish_status = read_publication_default(
+                        HEALTH_RECORD_CONFIRMATION_COMMENT_PUBLISH_CODE, for_update=True,
+                    )
+                    special_note_publish_status = read_publication_default(
+                        HEALTH_RECORD_SPECIAL_NOTE_PUBLISH_CODE, for_update=True,
+                    )
+                except PublicationDefaultsError as exc:
+                    raise HealthRecordOperationError(str(exc)) from exc
                 health_record = HealthRecord.objects.create(
                     facility_user=facility_user,
                     target_date=target_date,
@@ -182,12 +196,12 @@ def register_health_measurement(request, facility_user_id, target_date, values, 
                     confirmed_pulse=None,
                     confirmed_oxygen_saturation=None,
                     special_note="",
-                    special_note_publish_status=HealthRecord.PublishStatus.PRIVATE,
+                    special_note_publish_status=special_note_publish_status,
                     confirmation_status=HealthRecord.ConfirmationStatus.UNCONFIRMED,
                     confirmed_by=None,
                     confirmed_at=None,
                     confirmation_comment="",
-                    confirmation_comment_publish_status=HealthRecord.PublishStatus.PRIVATE,
+                    confirmation_comment_publish_status=confirmation_comment_publish_status,
                     confirmed_temperature_source=None,
                     confirmed_blood_pressure_source=None,
                     confirmed_pulse_source=None,

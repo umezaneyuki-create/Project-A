@@ -18,6 +18,7 @@ from core.models import (
 from core.services.facility_operations import evaluate_facility_day
 from core.services.facility_user_management import applicable_weekly_plan, derive_facility_user_status
 from core.services.staff_permissions import has_staff_permission
+from core.services.system_log_reader import make_safe_error_info
 
 
 class VisitScheduleOperationError(Exception):
@@ -370,5 +371,5 @@ def log_recheck_failure(exc, *, target_date=None):
         source="No.9日別再判定",
         event_details="日別来所状態の再判定に失敗しました。処理は完了扱いにしていません。",
         related_info={"target_date": (target_date or timezone.localdate()).isoformat()},
-        error_info={"error_type": type(exc).__name__, "message": str(exc)[:1000]},
+        error_info=make_safe_error_info("VISIT_SCHEDULE_ERROR"),
     )

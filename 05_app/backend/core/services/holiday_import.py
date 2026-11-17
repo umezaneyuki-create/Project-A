@@ -33,6 +33,7 @@ from core.models import (
     VisitPlanChange,
 )
 from core.services.staff_permissions import has_staff_permission
+from core.services.system_log_reader import make_safe_error_info
 
 
 OFFICIAL_CSV_URL = "https://www8.cao.go.jp/chosei/shukujitsu/syukujitsu.csv"
@@ -421,10 +422,7 @@ def _write_log(level, event: str, *, run_id: str, related: dict, error: Exceptio
             source="No.39・40公式祝日CSV取込",
             event_details=event[:1000],
             related_info={"holiday_import_run_id": run_id, **related},
-            error_info=(
-                {"error_type": type(error).__name__, "message": str(error)[:1000]}
-                if error is not None else None
-            ),
+            error_info=make_safe_error_info("HOLIDAY_IMPORT_ERROR") if error is not None else None,
         )
     except Exception:
         logger.exception("祝日CSV処理のNo.30ログ記録に失敗しました。run_id=%s", run_id)

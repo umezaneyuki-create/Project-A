@@ -10,6 +10,8 @@ from core.views import (
     family_account_new,
     family_account_detail,
     staff_home,
+    operation_history_list,
+    system_log_list,
     staff_login,
     staff_logout,
     family_login,
@@ -83,6 +85,8 @@ from core.views import (
 
 
 urlpatterns = [
+    path("staff/operation-history/", operation_history_list, name="operation-history-list"),
+    path("staff/system-logs/", system_log_list, name="system-log-list"),
     path("family/login/", family_login, name="family-login"),
     path("family/change-temporary-password/", family_temporary_password_change, name="family-temporary-password-change"),
     path("family/", family_home, name="family-home"),

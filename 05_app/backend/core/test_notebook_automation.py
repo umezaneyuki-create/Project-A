@@ -448,14 +448,16 @@ class NotebookAutomationTests(TransactionTestCase):
         history = OperationHistory.objects.get(target_entity="No.32", target_record_id=str(setting.pk))
         self.assertEqual(history.actor_id, self.staff.pk)
 
-    def test_u09_public_defaults_section_is_static_and_has_no_form_controls(self):
+    def test_u09_public_defaults_section_fails_closed_when_settings_are_missing(self):
         response = self._staff_client().get(reverse("notebook-public-settings"))
         html = response.content.decode()
         match = re.search(r'<section id="daytime-record-public-defaults">(.*?)</section>', html, re.S)
         self.assertIsNotNone(match)
         section = match.group(1)
         self.assertIn("日中記録の公開初期値", section)
-        self.assertIn("後続工程で対応予定", section)
+        self.assertIn("No.32", section)
+        self.assertEqual(section.count("<th>No."), 8)
+        self.assertFalse(SystemSetting.objects.exists())
         for control in ("<form", "<input", "<button", "<select", "<textarea"):
             self.assertNotIn(control, section)
 

@@ -3,6 +3,7 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入浴枠設定 | Project A</title></head>
 <body><main>
   <h1>A-4 入浴枠設定</h1>
+  {% if can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}?target_entity=No.35">入浴枠設定の変更履歴</a> · <a href="{% url 'operation-history-list' %}?target_entity=No.32">入浴枠設定値の変更履歴</a></p>{% endif %}
   <p>未設定の時刻は自動補完されません。プレビューでは設定を保存しません。</p>
   {% if saved %}<p role="status">入浴枠設定を保存しました。</p>{% endif %}
   <section>

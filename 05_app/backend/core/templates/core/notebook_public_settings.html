@@ -5,6 +5,7 @@
 body{font-family:system-ui,sans-serif;margin:1.5rem;color:#20252b;background:#f5f7f9}main{max-width:58rem;margin:auto;background:#fff;padding:1.5rem;border:1px solid #d7dde3;border-radius:.5rem}section{margin:1rem 0;padding:1rem;border:1px solid #ccd4dc;border-radius:.35rem}label{display:inline-grid;gap:.25rem;margin:.35rem}input,button{font:inherit;padding:.4rem}button{cursor:pointer}.error{color:#a40000}.notice{padding:.7rem;background:#fff6d7}
 </style></head>
 <body><main><h1>連絡帳・公開設定</h1>
+{% if can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}?target_entity=No.32">連絡帳・公開設定の変更履歴</a></p>{% endif %}
 {% if notice %}<p role="status" class="notice">{{ notice }}</p>{% endif %}
 {% if error %}<p role="alert" class="error">{{ error }}</p>{% endif %}
 <section id="notebook-automation-settings"><h2>連絡帳の自動処理時刻</h2>
@@ -20,5 +21,31 @@ body{font-family:system-ui,sans-serif;margin:1.5rem;color:#20252b;background:#f5
 {% else %}<p>設定変更は連絡帳自動処理設定の管理権限を持つ職員に限られます。</p>{% endif %}
 <h3>最新の自動処理結果</h3>{% for log in results %}<p>{{ log.occurred_at|date:"Y-m-d H:i" }}（{{ log.related_info.kind }}／{{ log.log_level }}）：{{ log.event_details }}</p>{% empty %}<p>実行結果はありません。</p>{% endfor %}
 </section>
-<section id="daytime-record-public-defaults"><h2>日中記録の公開初期値</h2><p>後続工程で対応予定</p></section>
+<section id="daytime-record-public-defaults"><h2>日中記録の公開初期値</h2>
+{% if public_defaults_notice %}<p role="status" class="notice">{{ public_defaults_notice }}</p>{% endif %}
+{% if public_defaults_error %}<p role="alert" class="error">{{ public_defaults_error }}</p>{% endif %}
+<p>設定変更後に新規作成する記録へ適用します。既存記録・連絡帳は変更しません。公開初期値の変更だけで家族・本人への送信や連絡帳の自動公開は行いません。</p>
+{% if can_manage_public_defaults and public_defaults_form %}
+{% if public_defaults_form.errors %}<div role="alert" class="error">{{ public_defaults_form.errors }}</div>{% endif %}
+<form method="post">{% csrf_token %}<input type="hidden" name="public_defaults_action" value="preview">
+<table><thead><tr><th>記録</th><th>対象</th><th>初期値</th></tr></thead><tbody>
+{% for row in public_default_rows %}<tr><th>{{ row.entity }}</th><td>{{ row.target }}</td><td>{% if row.bound_field %}{{ row.bound_field }}{% else %}非公開（固定）{% endif %}</td></tr>{% endfor %}
+</tbody></table><button type="submit">変更内容を確認</button></form>
+{% else %}
+<table><thead><tr><th>記録</th><th>対象</th><th>初期値</th></tr></thead><tbody>
+{% for row in public_default_rows %}<tr><th>{{ row.entity }}</th><td>{{ row.target }}</td><td>{% if row.editable %}{{ row.value }}{% else %}非公開（固定）{% endif %}</td></tr>{% endfor %}
+</tbody></table>
+{% if not can_manage %}<p>設定変更は連絡帳・公開設定の管理権限を持つ職員に限られます。</p>{% endif %}
+{% endif %}
+{% if public_defaults_preview %}<h3>公開初期値の変更確認</h3>
+<table><thead><tr><th>記録</th><th>対象</th><th>変更前</th><th>変更後</th></tr></thead><tbody>
+{% for row in public_defaults_preview.rows %}<tr><th>{{ row.entity }}</th><td>{{ row.target }}</td><td>{{ row.before }}</td><td>{{ row.after }}</td></tr>{% endfor %}
+</tbody></table>
+{% if public_defaults_preview.requires_ai_reference %}<p role="alert" class="notice">公開初期値はAI連絡帳の参照対象となる可能性があります。公開値の設定だけで送信や自動公開は行いません。</p>{% endif %}
+{% if public_defaults_confirm_form.errors %}<div role="alert" class="error">{{ public_defaults_confirm_form.errors }}</div>{% endif %}
+<form method="post">{% csrf_token %}<input type="hidden" name="public_defaults_action" value="confirm"><input type="hidden" name="public_defaults_preview_id" value="{{ public_defaults_preview.preview_id }}">
+<p>{{ public_defaults_confirm_form.confirm_change }} {{ public_defaults_confirm_form.confirm_change.label }}</p>
+{% if public_defaults_preview.requires_ai_reference %}<p>{{ public_defaults_confirm_form.confirm_ai_reference }} {{ public_defaults_confirm_form.confirm_ai_reference.label }}</p>{% endif %}
+<button type="submit">確認した変更を保存</button></form>{% endif %}
+</section>
 <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p></main></body></html>

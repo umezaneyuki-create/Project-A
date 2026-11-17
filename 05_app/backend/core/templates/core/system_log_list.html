@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>システムログ | Project A</title>
+  <style>
+    body { margin: 0; padding: 1.25rem; color: #20252b; background: #f5f7f9; font-family: system-ui, sans-serif; }
+    main { max-width: 72rem; margin: 2vh auto; padding: 1.5rem; background: #fff; border: 1px solid #d7dde3; border-radius: .5rem; }
+    .error { color: #a32020; } .muted { color: #59636e; } .scroll { overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; } th, td { padding: .5rem; border-bottom: 1px solid #d7dde3; text-align: left; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    fieldset { margin: 1rem 0; border: 1px solid #d7dde3; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>システムログ</h1>
+  <p>読み取り専用です。ERRORは記録時のログレベルを示し、現在も障害が続いていることを示しません。</p>
+  <form method="get">
+    {{ form.as_p }}
+    {% if form.non_field_errors %}<div class="error">{{ form.non_field_errors }}</div>{% endif %}
+    <button type="submit">検索</button>
+    <button type="button" onclick="window.location.reload()">再読み込み</button>
+  </form>
+
+  {% if not search_valid %}<p role="alert">検索条件を確認してください。</p>
+  {% elif fetch_error %}<p class="error" role="alert">システムログを取得できませんでした。時間をおいて再度お試しください。</p>
+  {% elif page_obj is not None %}
+    <section aria-labelledby="results-heading">
+      <h2 id="results-heading">検索結果</h2>
+      {% if page_obj.paginator.count == 0 %}<p>該当するログはありません。</p>
+      {% else %}
+        <p>{{ page_obj.paginator.count }}件／{{ page_obj.number }}ページ目</p>
+        <div class="scroll"><table>
+          <thead><tr><th>発生日時</th><th>レベル</th><th>発生箇所・処理</th><th>事象概要</th><th>詳細</th></tr></thead>
+          <tbody>{% for log in page_obj.object_list %}<tr>
+            <td>{{ log.occurred_at|date:"Y-m-d H:i:s" }}</td>
+            <td>{{ log.log_level }}</td>
+            <td>{{ log.source }}</td>
+            <td>{{ log.event_details }}</td>
+            <td><a href="{{ log.detail_url }}">詳細</a></td>
+          </tr>{% endfor %}</tbody>
+        </table></div>
+        <nav aria-label="検索結果ページ">
+          {% for page_number, page_url in page_urls.items %}<a href="{{ page_url }}"{% if page_number == page_obj.number %} aria-current="page"{% endif %}>{{ page_number }}</a> {% endfor %}
+        </nav>
+      {% endif %}
+    </section>
+  {% endif %}
+
+  {% if detail_error %}<section><p role="alert">このログ詳細は表示できません。</p></section>
+  {% elif detail %}<section aria-labelledby="detail-heading">
+    <h2 id="detail-heading">ログ詳細</h2>
+    <dl>
+      <dt>システムログID</dt><dd>{{ detail.pk }}</dd>
+      <dt>発生日時</dt><dd>{{ detail.occurred_at|date:"Y-m-d H:i:s" }}</dd>
+      <dt>ログレベル</dt><dd>{{ detail.log_level }}</dd>
+      <dt>発生箇所・処理</dt><dd>{{ detail.source }}</dd>
+      <dt>事象内容</dt><dd>{{ detail.event_details }}</dd>
+      <dt>関連情報</dt><dd>{% if detail.related_info is None %}－{% else %}<pre>{{ related_info_json }}</pre>{% endif %}</dd>
+      <dt>エラー情報</dt><dd>
+        {% if detail.error_info is None %}－
+        {% elif error_info_label %}{{ error_info_label }}
+        {% else %}<span class="muted">安全性未確認のため詳細非表示</span>{% endif %}
+      </dd>
+    </dl>
+  </section>{% endif %}
+</main>
+</body>
+</html>

@@ -33,6 +33,7 @@ from core.models import (
     WaterRecord,
 )
 from core.services.staff_permissions import has_staff_permission
+from core.services.system_log_reader import make_safe_error_info
 
 
 WATER_CUP_ML_CODE = "WATER_CUP_STANDARD_ML"
@@ -392,7 +393,7 @@ def _operation_log(level, event, *, actor, data=None, error=None):
         SystemLog.objects.create(
             occurred_at=timezone.now(), log_level=level, source="No.38施設営業設定版管理",
             event_details=event[:1000], related_info={"actor_id": actor.pk, **(data or {})},
-            error_info={"error_type": type(error).__name__, "message": str(error)[:1000]} if error else None,
+            error_info=make_safe_error_info("FACILITY_OPERATION_ERROR") if error else None,
         )
     except Exception:
         pass

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>変更・操作履歴 | Project A</title>
+  <style>
+    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; font-family: system-ui, sans-serif; }
+    main { max-width: 90rem; margin: auto; padding: 1.25rem; background: #fff; border: 1px solid #d7dde3; border-radius: .5rem; }
+    section { margin: 1rem 0; padding: 1rem; border: 1px solid #d7dde3; border-radius: .4rem; }
+    form.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .75rem; align-items: end; }
+    label { display: grid; gap: .25rem; } input, select, button { min-height: 2.5rem; padding: .4rem .6rem; font: inherit; }
+    select[multiple] { min-height: 8rem; } table { width: 100%; border-collapse: collapse; min-width: 68rem; }
+    th, td { border: 1px solid #d7dde3; padding: .45rem; text-align: left; vertical-align: top; }
+    .scroll { overflow-x: auto; } .error { color: #a32020; } .muted { color: #59636e; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f7f9; padding: .75rem; }
+    .pages { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
+  </style>
+</head>
+<body><main>
+  <p><a href="{% url 'staff-home' %}">職員ページ</a></p>
+  <h1>変更・操作履歴</h1>
+  <p class="muted">No.29に保存された履歴のみ表示します。変更内容の再構成、編集、削除、復元、CSV出力はできません。</p>
+
+  <section aria-labelledby="search-heading">
+    <h2 id="search-heading">検索条件</h2>
+    <form class="filters" method="get">
+      <label>{{ form.start_date.label }}{{ form.start_date }}{% if form.start_date.errors %}<span class="error">{{ form.start_date.errors }}</span>{% endif %}</label>
+      <label>{{ form.end_date.label }}{{ form.end_date }}{% if form.end_date.errors %}<span class="error">{{ form.end_date.errors }}</span>{% endif %}</label>
+      <label>{{ form.operation_types.label }}{{ form.operation_types }}{% if form.operation_types.errors %}<span class="error">{{ form.operation_types.errors }}</span>{% endif %}</label>
+      <label>{{ form.target_entity.label }}{{ form.target_entity }}{% if form.target_entity.errors %}<span class="error">{{ form.target_entity.errors }}</span>{% endif %}</label>
+      <label>{{ form.actor_name.label }}{{ form.actor_name }}<span class="muted">氏名を入力して候補を検索し、次にIDを選択してください。</span>{% if form.actor_name.errors %}<span class="error">{{ form.actor_name.errors }}</span>{% endif %}</label>
+      <label>{{ form.actor_id.label }}{{ form.actor_id }}{% if form.actor_id.errors %}<span class="error">{{ form.actor_id.errors }}</span>{% endif %}</label>
+      <label>{{ form.actor_type.label }}{{ form.actor_type }}{% if form.actor_type.errors %}<span class="error">{{ form.actor_type.errors }}</span>{% endif %}</label>
+      <label>{{ form.target_record_id.label }}{{ form.target_record_id }}{% if form.target_record_id.errors %}<span class="error">{{ form.target_record_id.errors }}</span>{% endif %}</label>
+      {% if form.non_field_errors %}<div class="error">{{ form.non_field_errors }}</div>{% endif %}
+      <button type="submit">検索</button>
+    </form>
+  </section>
+
+  {% if fetch_error %}<p class="error" role="alert">履歴を取得できませんでした。時間をおいて再度お試しください。</p>
+  {% elif not search_valid %}<p class="muted">入力内容を確認してください。条件が正しい場合に検索します。</p>
+  {% elif page_obj %}
+    <section aria-labelledby="results-heading">
+      <h2 id="results-heading">検索結果</h2>
+      {% if page_obj.paginator.count == 0 %}<p>該当する履歴はありません。</p>
+      {% else %}
+        <p>{{ page_obj.paginator.count }}件／{{ page_obj.number }}ページ目</p>
+        <div class="scroll"><table>
+          <thead><tr><th>操作日時</th><th>操作種別</th><th>対象Entity</th><th>対象レコードID</th><th>実行主体</th><th>詳細</th></tr></thead>
+          <tbody>{% for row in page_obj %}<tr>
+            <td>{{ row.operated_at|date:"Y-m-d H:i:s" }}</td><td>{{ row.operation_type }}</td>
+            <td>{{ row.target_entity }}</td><td>{{ row.target_record_id }}</td>
+            <td>{% if row.actor_type == 'システム' %}システム{% else %}{{ row.actor.full_name }}（ID: {{ row.actor_id }}）{% endif %}</td>
+            <td><a href="{{ row.detail_url }}">保存内容を確認</a></td>
+          </tr>{% endfor %}</tbody>
+        </table></div>
+        <nav class="pages" aria-label="検索結果ページ">
+          {% for page_number, page_url in page_urls.items %}<a href="{{ page_url }}"{% if page_number == page_obj.number %} aria-current="page"{% endif %}>{{ page_number }}</a>{% endfor %}
+        </nav>
+      {% endif %}
+    </section>
+  {% endif %}
+
+  {% if detail_error %}<section><p class="error" role="alert">この履歴は表示できません。</p></section>
+  {% elif detail %}<section aria-labelledby="detail-heading">
+    <h2 id="detail-heading">履歴詳細</h2>
+    <dl>
+      <dt>変更操作履歴ID</dt><dd>{{ detail.pk }}</dd>
+      <dt>対象Entity</dt><dd>{{ detail.target_entity }}</dd>
+      <dt>対象レコードID</dt><dd>{{ detail.target_record_id }}</dd>
+      <dt>操作種別</dt><dd>{{ detail.operation_type }}</dd>
+      <dt>実行主体区分</dt><dd>{{ detail.actor_type }}</dd>
+      <dt>操作者</dt><dd>{% if detail.actor_id %}{{ detail.actor.full_name }}（ID: {{ detail.actor_id }}）{% else %}システム{% endif %}</dd>
+      <dt>操作日時</dt><dd>{{ detail.operated_at|date:"Y-m-d H:i:s" }}</dd>
+      <dt>変更内容</dt><dd>{% if detail.change_details is None %}変更内容の記録がありません{% else %}<pre>{{ detail_change_json }}</pre>{% endif %}</dd>
+    </dl>
+  </section>{% endif %}
+</main></body></html>

@@ -12,6 +12,11 @@ from core.models import FacilityCalendar, FacilityUser, OperationHistory, System
 from core.services.facility_operations import WATER_CUP_ML_CODE, WATER_SETTING_LOCK_ID
 from core.services.facility_user_management import derive_facility_user_status
 from core.services.notebooks import lock_notebook_publication_day
+from core.services.record_publication_defaults import (
+    WATER_RECORD_SPECIAL_NOTE_PUBLISH_CODE,
+    PublicationDefaultsError,
+    read_publication_default,
+)
 from core.services.staff_permissions import has_staff_permission
 
 
@@ -96,8 +101,11 @@ def _request_lock_key(nonce):
     return int.from_bytes(sha256(nonce.encode("ascii")).digest()[:8], "big", signed=True)
 
 
-def register_water_cup(request, facility_user_id, request_token):
+def register_water_cup(request, facility_user_id, request_token, *, special_note=""):
     """Save one cup and No.29 history atomically, honoring a single tap token."""
+    if not isinstance(special_note, str):
+        raise WaterRecordOperationError("特記事項を確認してください。")
+    special_note = special_note.strip()
     payload = _decode_request_token(
         request_token, actor_id=request.user.pk, facility_user_id=facility_user_id
     )
@@ -151,15 +159,27 @@ def register_water_cup(request, facility_user_id, request_token):
             if str(cup_ml) != str(raw_value).strip() or not 1 <= cup_ml <= 1000:
                 raise WaterRecordOperationError("水分1杯の換算量設定が不正です。施設管理者に確認してください。")
 
+            if special_note:
+                try:
+                    note_publish_status = read_publication_default(
+                        WATER_RECORD_SPECIAL_NOTE_PUBLISH_CODE, for_update=True,
+                    )
+                except PublicationDefaultsError as exc:
+                    raise WaterRecordOperationError(str(exc)) from exc
+                note_confirmation_status = WaterRecord.NoteConfirmationStatus.UNCONFIRMED
+            else:
+                note_publish_status = None
+                note_confirmation_status = None
+
             record = WaterRecord.objects.create(
                 facility_user=facility_user,
                 recorded_by=actor,
                 cup_count=1,
                 cup_ml=cup_ml,
                 drink_type="",
-                special_note="",
-                note_publish_status=None,
-                note_confirmation_status=None,
+                special_note=special_note,
+                note_publish_status=note_publish_status,
+                note_confirmation_status=note_confirmation_status,
                 note_confirmed_by=None,
                 note_confirmed_at=None,
             )
@@ -175,7 +195,9 @@ def register_water_cup(request, facility_user_id, request_token):
                         "cup_count": 1,
                         "cup_ml": cup_ml,
                         "drink_type": "",
-                        "special_note": "",
+                        "special_note": record.special_note,
+                        "note_publish_status": record.note_publish_status,
+                        "note_confirmation_status": record.note_confirmation_status,
                         "created_at": record.created_at.isoformat(),
                     },
                     "request_nonce": payload["nonce"],

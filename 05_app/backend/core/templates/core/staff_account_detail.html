@@ -18,6 +18,7 @@
 <body><main>
   <p><a href="{% url 'staff-home' %}">職員ページ</a> · <a href="{% url 'staff-account-list' %}">職員一覧</a></p>
   <h1>{% if is_new %}職員アカウント登録{% else %}職員アカウント詳細{% endif %}</h1>
+  {% if not is_new and can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}?target_entity=No.1&amp;target_record_id={{ user.pk }}">この職員の変更・操作履歴</a></p>{% endif %}
   {% if message %}<p class="{% if message_level == 'error' %}error{% endif %}" role="status">{{ message }}</p>{% endif %}
   {% if is_new %}
     <p>登録直後は無効・認証情報未発行です。ログイン識別子は自動生成されます。</p>

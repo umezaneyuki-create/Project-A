@@ -1,11 +1,12 @@
 """Small public views for the current staff credential setup flow."""
 
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, ValidationError
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 import calendar
 import json
 import uuid
+from urllib.parse import urlencode
 from django.core.paginator import Paginator
 from django.core import signing
 from django.db import transaction
@@ -91,9 +92,13 @@ from core.forms import (
     PublishedNotebookCorrectionForm,
     NotebookAutomationScheduleForm,
     NotebookAutomationConfirmForm,
+    NotebookPublicDefaultsForm,
+    NotebookPublicDefaultsConfirmForm,
+    OperationHistorySearchForm,
+    SystemLogSearchForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, HolidayYear, OperationHistory, PermissionRole, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
+from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, HolidayYear, OperationHistory, PermissionRole, SystemLog, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealMenuSource, MealRecord, OtherRecord
 from core.models import ContactMessage, ContactMessageDraft, ContactMessageDraftRecipient, Notebook, NotebookPhotoRelation, Photo, PhotoFacilityUserRelation
 from core.services.family_accounts import (
@@ -111,6 +116,13 @@ from core.services.notebooks import (
     get_published_display, list_family_published_notebooks, publish_notebook,
     reconfirm_notebook_vitals, save_and_confirm_notebook, search_notebook_history,
     start_notebook_edit,
+)
+from core.services.record_publication_defaults import (
+    PUBLICATION_DEFAULTS_DISPLAY_ROWS,
+    PublicationDefaultsError,
+    read_publication_defaults,
+    requires_ai_reference_confirmation,
+    save_publication_defaults,
 )
 from core.services.notebook_corrections import (
     NotebookCorrectionError, correct_published_notebook, correction_status,
@@ -143,6 +155,8 @@ from core.services.credential_issuance import (
     prepare_staff_credentials_for_in_person,
 )
 from core.services.staff_permissions import has_staff_permission
+from core.services.operation_history_reader import authorized_operation_histories
+from core.services.system_log_reader import safe_error_info_label, system_logs_for_search
 from core.services.visit_schedule import (
     VisitScheduleOperationError,
     cancel_visit_change,
@@ -382,6 +396,8 @@ def _require_screen_permission(request, function, operation):
 def _staff_home_links(request):
     return {
         "can_view_staff": _can(request, "STAFF_ACCOUNT", "view"),
+        "can_view_operation_history": _can(request, "OPERATION_HISTORY_VIEW", "view"),
+        "can_view_system_logs": _can(request, "SYSTEM_LOG_VIEW", "view"),
         "can_create_staff": _can(request, "STAFF_ACCOUNT", "create"),
         "can_view_roles": _can(request, "ROLE_MANAGE", "view"),
         "can_create_roles": _can(request, "ROLE_MANAGE", "create"),
@@ -389,6 +405,7 @@ def _staff_home_links(request):
         "can_manage_operation_settings": _can(request, "FACILITY_OPERATION_SETTING", "manage"),
         "can_view_notebook_system_settings": _can(request, "NOTEBOOK_SYSTEM_SETTING", "view"),
         "can_manage_bath_settings": _can(request, "BATH_RECORD_SETTING", "manage"),
+        "can_view_bath_settings": _can(request, "BATH_RECORD_SETTING", "view"),
         "can_view_bath_slot_settings": _can(request, "BATH_SLOT_SETTING", "view"),
         "can_access_bath_plans": _can(request, "BATH_PLAN", "view"),
         "can_access_bath_records": any(_can(request, "BATH_RECORD", operation)
@@ -962,6 +979,203 @@ def staff_home(request):
         return redirect("staff-login")
     request._staff_home_session_activity = True
     return render(request, "core/staff_home.html", _staff_home_links(request))
+
+
+@require_GET
+def operation_history_list(request):
+    _require_screen_permission(request, "OPERATION_HISTORY_VIEW", "view")
+    today = timezone.localdate()
+    start_default = today - timedelta(days=29)
+    data = request.GET.copy()
+    if "start_date" not in data and "end_date" not in data:
+        data["start_date"] = start_default.isoformat()
+        data["end_date"] = today.isoformat()
+
+    initial = {"start_date": start_default, "end_date": today}
+    raw_dates_valid = True
+    parsed_dates = {}
+    for field_name in ("start_date", "end_date"):
+        raw_value = data.get(field_name)
+        if raw_value:
+            try:
+                parsed_dates[field_name] = OperationHistorySearchForm.base_fields[field_name].clean(raw_value)
+            except ValidationError:
+                raw_dates_valid = False
+    raw_start = parsed_dates.get("start_date")
+    raw_end = parsed_dates.get("end_date")
+    if raw_start and raw_end and raw_start > raw_end:
+        raw_dates_valid = False
+
+    actor_name = data.get("actor_name", "").strip()
+    actor_choices = ()
+    fetch_error = False
+    try:
+        histories = authorized_operation_histories(request) if raw_dates_valid else OperationHistory.objects.none()
+        if raw_dates_valid and actor_name:
+            candidate_histories = histories
+            if raw_start:
+                candidate_histories = candidate_histories.filter(operated_at__date__gte=raw_start)
+            if raw_end:
+                candidate_histories = candidate_histories.filter(operated_at__date__lte=raw_end)
+            actor_rows = candidate_histories.filter(actor__full_name__icontains=actor_name).values_list(
+                "actor_id", "actor__full_name",
+            ).distinct().order_by("actor__full_name", "actor_id")
+            actor_choices = tuple((str(actor_id), f"{name}（ID: {actor_id}）") for actor_id, name in actor_rows)
+    except Exception:
+        histories = OperationHistory.objects.none()
+        fetch_error = True
+    form = OperationHistorySearchForm(data, initial=initial, actor_choices=actor_choices)
+    page_obj = None
+    page_urls = {}
+    detail = None
+    detail_change_json = ""
+    detail_error = False
+    if form.is_valid() and not fetch_error:
+        values = form.cleaned_data
+        queryset = histories
+        if values.get("start_date"):
+            queryset = queryset.filter(operated_at__date__gte=values["start_date"])
+        if values.get("end_date"):
+            queryset = queryset.filter(operated_at__date__lte=values["end_date"])
+        if values.get("operation_types"):
+            queryset = queryset.filter(operation_type__in=values["operation_types"])
+        if values.get("target_entity"):
+            queryset = queryset.filter(target_entity=values["target_entity"])
+        if values.get("actor_id"):
+            queryset = queryset.filter(actor_id=values["actor_id"])
+        if values.get("actor_type") == "person":
+            queryset = queryset.filter(actor_type=OperationHistory.ActorType.SYSTEM_USER)
+        elif values.get("actor_type") == "system":
+            queryset = queryset.filter(actor_type=OperationHistory.ActorType.SYSTEM)
+        if values.get("target_record_id"):
+            queryset = queryset.filter(target_record_id=values["target_record_id"])
+        queryset = queryset.order_by("-operated_at", "pk")
+        try:
+            page_obj = Paginator(queryset, 50).get_page(request.GET.get("page", "1"))
+            # Evaluate the current page before constructing the response so DB
+            # errors are distinguishable from a valid zero-result search.
+            list(page_obj.object_list)
+            detail_id = request.GET.get("detail", "")
+            if detail_id:
+                if detail_id.isdigit():
+                    detail = queryset.filter(pk=int(detail_id)).first()
+                if detail is None:
+                    detail_error = True
+                elif detail.change_details is not None:
+                    detail_change_json = json.dumps(detail.change_details, ensure_ascii=False, indent=2)
+            last_page = page_obj.paginator.num_pages
+            visible_pages = {1, last_page, *range(max(1, page_obj.number - 2), min(last_page, page_obj.number + 2) + 1)}
+            for page_number in sorted(visible_pages):
+                params = request.GET.copy()
+                params.pop("detail", None)
+                params["page"] = str(page_number)
+                page_urls[page_number] = f"{request.path}?{urlencode(params, doseq=True)}"
+        except Exception:
+            page_obj = None
+            detail = None
+            page_urls = {}
+            fetch_error = True
+
+    # Detail links preserve every selected filter and never point to the target record.
+    detail_urls = {}
+    if page_obj is not None and not fetch_error:
+        for history in page_obj.object_list:
+            params = request.GET.copy()
+            params["detail"] = str(history.pk)
+            detail_urls[history.pk] = f"{request.path}?{urlencode(params, doseq=True)}"
+            history.detail_url = detail_urls[history.pk]
+
+    return render(request, "core/operation_history_list.html", {
+        "form": form,
+        "page_obj": page_obj,
+        "page_urls": page_urls,
+        "detail": detail,
+        "detail_change_json": detail_change_json,
+        "detail_error": detail_error,
+        "detail_urls": detail_urls,
+        "fetch_error": fetch_error,
+        "search_valid": form.is_valid(),
+        "default_start_date": start_default,
+        "default_end_date": today,
+    })
+
+
+@require_GET
+def system_log_list(request):
+    _require_screen_permission(request, "SYSTEM_LOG_VIEW", "view")
+    today = timezone.localdate()
+    start_default = today - timedelta(days=6)
+    data = request.GET.copy()
+    if not data:
+        data["start_date"] = start_default.isoformat()
+        data["end_date"] = today.isoformat()
+        data.setlist("log_levels", [SystemLog.LogLevel.WARN, SystemLog.LogLevel.ERROR])
+
+    form = SystemLogSearchForm(data, initial={
+        "start_date": start_default,
+        "end_date": today,
+        "log_levels": [SystemLog.LogLevel.WARN, SystemLog.LogLevel.ERROR],
+    })
+    page_obj = None
+    page_urls = {}
+    detail = None
+    related_info_json = ""
+    error_info_label = None
+    detail_error = False
+    fetch_error = False
+
+    if form.is_valid():
+        try:
+            queryset = system_logs_for_search(**form.cleaned_data)
+            page_obj = Paginator(queryset, 50).get_page(request.GET.get("page", "1"))
+            # Evaluate only the current page; keep database errors distinct from zero results.
+            list(page_obj.object_list)
+            detail_id = request.GET.get("detail", "")
+            if detail_id:
+                if detail_id.isdigit():
+                    detail = queryset.filter(pk=int(detail_id)).first()
+                if detail is None:
+                    detail_error = True
+                else:
+                    if detail.related_info is not None:
+                        related_info_json = json.dumps(detail.related_info, ensure_ascii=False, indent=2)
+                    if detail.error_info is not None:
+                        error_info_label = safe_error_info_label(detail.error_info)
+            last_page = page_obj.paginator.num_pages
+            visible_pages = {1, last_page, *range(max(1, page_obj.number - 2), min(last_page, page_obj.number + 2) + 1)}
+            for page_number in sorted(visible_pages):
+                params = request.GET.copy()
+                params.pop("detail", None)
+                params["page"] = str(page_number)
+                page_urls[page_number] = f"{request.path}?{urlencode(params, doseq=True)}"
+        except Exception:
+            page_obj = None
+            detail = None
+            page_urls = {}
+            fetch_error = True
+
+    detail_urls = {}
+    if page_obj is not None and not fetch_error:
+        for log in page_obj.object_list:
+            params = request.GET.copy()
+            params["detail"] = str(log.pk)
+            log.detail_url = f"{request.path}?{urlencode(params, doseq=True)}"
+            detail_urls[log.pk] = log.detail_url
+
+    return render(request, "core/system_log_list.html", {
+        "form": form,
+        "page_obj": page_obj,
+        "page_urls": page_urls,
+        "detail": detail,
+        "detail_error": detail_error,
+        "detail_urls": detail_urls,
+        "related_info_json": related_info_json,
+        "error_info_label": error_info_label,
+        "fetch_error": fetch_error,
+        "search_valid": form.is_valid(),
+        "default_start_date": start_default,
+        "default_end_date": today,
+    })
 
 
 def _staff_message_filter(request):
@@ -2231,7 +2445,89 @@ def notebook_public_settings(request):
         return _render_notebook_public_settings(request)
 
     if not _can(request, "NOTEBOOK_SYSTEM_SETTING", "manage"):
-        raise PermissionDenied("連絡帳自動処理時刻を変更する権限がありません。")
+        raise PermissionDenied("連絡帳・公開設定を変更する権限がありません。")
+
+    defaults_session_key = "notebook_public_defaults_preview"
+    action = request.POST.get("public_defaults_action")
+    if action == "preview":
+        try:
+            before = read_publication_defaults()
+        except PublicationDefaultsError as exc:
+            return _render_notebook_public_settings(request, public_defaults_error=str(exc), can_manage=True)
+        defaults_form = NotebookPublicDefaultsForm(request.POST)
+        if not defaults_form.is_valid():
+            return _render_notebook_public_settings(
+                request, public_defaults_form=defaults_form, can_manage=True,
+            )
+        after = dict(defaults_form.cleaned_data)
+        requires_ai = requires_ai_reference_confirmation(before, after)
+        preview_id = uuid.uuid4().hex
+        request.session[defaults_session_key] = {
+            "preview_id": preview_id,
+            "actor_id": request.user.pk,
+            "before": before,
+            "after": after,
+        }
+        return _render_notebook_public_settings(
+            request,
+            public_defaults_form=defaults_form,
+            public_defaults_preview=_public_defaults_preview(before, after, preview_id),
+            public_defaults_confirm_form=NotebookPublicDefaultsConfirmForm(
+                requires_ai_reference=requires_ai,
+            ),
+            can_manage=True,
+        )
+
+    if action == "confirm":
+        preview = request.session.get(defaults_session_key)
+        submitted_preview_id = request.POST.get("public_defaults_preview_id", "")
+        if (not isinstance(preview, dict)
+                or preview.get("actor_id") != request.user.pk
+                or not submitted_preview_id
+                or submitted_preview_id != preview.get("preview_id")):
+            return _render_notebook_public_settings(
+                request, error="公開初期値の確認情報が失効しました。設定を再確認してください。",
+                can_manage=True,
+            )
+        before = preview.get("before")
+        after = preview.get("after")
+        requires_ai = (isinstance(before, dict) and isinstance(after, dict)
+                       and requires_ai_reference_confirmation(before, after))
+        confirm_form = NotebookPublicDefaultsConfirmForm(
+            request.POST, requires_ai_reference=requires_ai,
+        )
+        if not confirm_form.is_valid():
+            return _render_notebook_public_settings(
+                request,
+                public_defaults_preview=_public_defaults_preview(before, after, submitted_preview_id),
+                public_defaults_confirm_form=confirm_form,
+                can_manage=True,
+            )
+        try:
+            result = save_publication_defaults(
+                request,
+                expected_values=before,
+                values=after,
+                confirm_ai_reference=confirm_form.cleaned_data.get("confirm_ai_reference", False),
+            )
+        except PublicationDefaultsError as exc:
+            return _render_notebook_public_settings(
+                request,
+                error=str(exc),
+                public_defaults_preview=_public_defaults_preview(before, after, submitted_preview_id),
+                public_defaults_confirm_form=confirm_form,
+                can_manage=True,
+            )
+        request.session.pop(defaults_session_key, None)
+        request.session["public_defaults_notice"] = (
+            f"公開初期値を保存しました（変更{result['changed']}項目）。"
+        )
+        return redirect("notebook-public-settings")
+
+    if action is not None:
+        return _render_notebook_public_settings(
+            request, error="公開初期値の操作を確認してください。", can_manage=True,
+        )
 
     action = request.POST.get("notebook_automation_action")
     if action == "preview":
@@ -2280,6 +2576,26 @@ def notebook_public_settings(request):
     )
 
 
+def _public_defaults_preview(before, after, preview_id):
+    rows = []
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return {"rows": rows, "preview_id": preview_id, "requires_ai_reference": False}
+    for entity, target, field, editable in PUBLICATION_DEFAULTS_DISPLAY_ROWS:
+        rows.append({
+            "entity": entity,
+            "target": target,
+            "before": "非公開" if field is None else before.get(field, ""),
+            "after": "非公開" if field is None else after.get(field, ""),
+            "editable": editable,
+            "changed": editable and before.get(field) != after.get(field),
+        })
+    return {
+        "rows": rows,
+        "preview_id": preview_id,
+        "requires_ai_reference": requires_ai_reference_confirmation(before, after),
+    }
+
+
 def _render_facility_operation_settings(request, current, *, form=None, holiday_preview=None,
                                         preview_token="", holiday_error="", operation_form=None,
                                         operation_preview=None, operation_preview_token=""):
@@ -2313,10 +2629,15 @@ def _render_facility_operation_settings(request, current, *, form=None, holiday_
         "holiday_error": holiday_error,
         "holiday_preview": holiday_preview,
         "preview_token": preview_token,
+        "can_view_operation_history": _can(request, "OPERATION_HISTORY_VIEW", "view"),
     })
 
 
-def _render_notebook_public_settings(request, *, form=None, preview=None, error="", can_manage=None):
+def _render_notebook_public_settings(
+    request, *, form=None, preview=None, error="", can_manage=None,
+    public_defaults_form=None, public_defaults_preview=None,
+    public_defaults_confirm_form=None, public_defaults_error="",
+):
     from core.services.notebook_automation import latest_automation_results, schedule_display
 
     schedule = schedule_display()
@@ -2327,14 +2648,41 @@ def _render_notebook_public_settings(request, *, form=None, preview=None, error=
             "generate_time": initial.get("generate", ""),
             "publish_time": initial.get("publish", ""),
         })
+    public_defaults = {}
+    if not public_defaults_error:
+        try:
+            public_defaults = read_publication_defaults()
+        except PublicationDefaultsError as exc:
+            public_defaults_error = str(exc)
+    if public_defaults_form is None and can_manage and not public_defaults_error:
+        public_defaults_form = NotebookPublicDefaultsForm(initial=public_defaults)
+    public_default_rows = []
+    for entity, target, field, editable in PUBLICATION_DEFAULTS_DISPLAY_ROWS:
+        bound_field = public_defaults_form[field] if public_defaults_form is not None and field else None
+        public_default_rows.append({
+            "entity": entity,
+            "target": target,
+            "field": field,
+            "value": "非公開" if field is None else public_defaults.get(field, ""),
+            "editable": editable,
+            "bound_field": bound_field,
+        })
     return render(request, "core/notebook_public_settings.html", {
         "schedule": schedule,
         "form": form,
         "preview": preview,
         "error": error,
         "notice": request.session.pop("notebook_automation_notice", ""),
+        "public_defaults_notice": request.session.pop("public_defaults_notice", ""),
+        "public_defaults_form": public_defaults_form,
+        "public_default_rows": public_default_rows,
+        "public_defaults_preview": public_defaults_preview,
+        "public_defaults_confirm_form": public_defaults_confirm_form,
+        "public_defaults_error": public_defaults_error,
+        "can_manage_public_defaults": can_manage and not public_defaults_error,
         "can_manage": can_manage,
         "results": latest_automation_results(),
+        "can_view_operation_history": _can(request, "OPERATION_HISTORY_VIEW", "view"),
     })
 
 
@@ -2343,6 +2691,47 @@ def water_cup_setting(request):
     setting = SystemSetting.objects.filter(setting_code=WATER_CUP_ML_CODE, is_active=True).first()
     health_values = health_threshold_settings()
     health_form = HealthThresholdForm(initial=health_values)
+    confirmation = None
+
+    def canonical_health_values(values):
+        return {
+            key: ("" if value in (None, "") else format(value, "f") if hasattr(value, "as_tuple") else str(value))
+            for key, value in values.items()
+        }
+
+    def confirm_payload(action, before, after):
+        return signing.dumps({
+            "actor_id": request.user.pk, "action": action,
+            "before": before, "after": after,
+        }, salt="core.water-cup-setting-confirmation")
+
+    def confirmation_is_current(token, action, before, after):
+        try:
+            payload = signing.loads(
+                token, salt="core.water-cup-setting-confirmation", max_age=900,
+            )
+        except signing.BadSignature:
+            return False
+        return payload == {
+            "actor_id": request.user.pk, "action": action,
+            "before": before, "after": after,
+        }
+
+    def build_confirmation(action, before, after, raw_fields):
+        return {
+            "action": action,
+            "token": confirm_payload(action, before, after),
+            "rows": [
+                {"label": "水分1杯の標準換算量（mL）",
+                 "before": before or "未設定", "after": after}
+            ] if action == "water" else [
+                {"label": health_form.fields[key].label, "before": before[key] or "未設定",
+                 "after": after[key] or "未設定"}
+                for key in health_values
+            ],
+            "fields": raw_fields,
+        }
+
     if request.method == "GET":
         _require_screen_permission(request, "BATH_RECORD_SETTING", "view")
         form = WaterCupSettingForm(initial={"milliliters": setting.setting_value} if setting else None)
@@ -2350,32 +2739,62 @@ def water_cup_setting(request):
             "form": form, "setting": setting, "health_form": health_form,
             "health_values": health_values, "can_manage_settings": _can(request, "BATH_RECORD_SETTING", "manage"),
             "can_view_bath_slot_settings": _can(request, "BATH_SLOT_SETTING", "view"),
+            "can_view_operation_history": _can(request, "OPERATION_HISTORY_VIEW", "view"),
         })
     if not _can(request, "BATH_RECORD_SETTING", "manage"):
         raise PermissionDenied("この操作を実行する権限がありません。")
     if request.POST.get("setting_action") == "health":
         health_form = HealthThresholdForm(request.POST)
         if health_form.is_valid():
-            try:
-                save_health_thresholds(request, {
-                    key: health_form.cleaned_data[key] for key in health_threshold_settings()
-                })
-                return redirect("water-cup-setting")
-            except FacilityOperationError as exc:
-                health_form.add_error(None, str(exc))
+            after = canonical_health_values({
+                key: health_form.cleaned_data[key] for key in health_values
+            })
+            before = canonical_health_values(health_values)
+            step = request.POST.get("confirmation_step")
+            if step == "confirm":
+                if (not confirmation_is_current(request.POST.get("confirmation_token", ""), "health", before, after)):
+                    health_form.add_error(None, "設定値がプレビュー後に変更されたか、確認情報が無効です。もう一度確認してください。")
+                else:
+                    try:
+                        save_health_thresholds(request, {
+                            key: health_form.cleaned_data[key] for key in health_values
+                        })
+                        return redirect("water-cup-setting")
+                    except FacilityOperationError as exc:
+                        health_form.add_error(None, str(exc))
+            else:
+                raw_fields = [
+                    {"name": key, "value": after[key]}
+                    for key in health_values
+                ]
+                confirmation = build_confirmation("health", before, after, raw_fields)
         form = WaterCupSettingForm(initial={"milliliters": setting.setting_value} if setting else None)
     else:
         form = WaterCupSettingForm(request.POST)
         if form.is_valid():
-            try:
-                save_water_cup_ml(request, form.cleaned_data["milliliters"])
-                return redirect("water-cup-setting")
-            except FacilityOperationError as exc:
-                form.add_error(None, str(exc))
+            after = str(form.cleaned_data["milliliters"])
+            before = setting.setting_value if setting else ""
+            step = request.POST.get("confirmation_step")
+            if step == "confirm":
+                if not confirmation_is_current(request.POST.get("confirmation_token", ""), "water", before, after):
+                    form.add_error(None, "設定値がプレビュー後に変更されたか、確認情報が無効です。もう一度確認してください。")
+                else:
+                    try:
+                        save_water_cup_ml(request, after)
+                        return redirect("water-cup-setting")
+                    except FacilityOperationError as exc:
+                        form.add_error(None, str(exc))
+            else:
+                confirmation = build_confirmation(
+                    "water", before, after,
+                    [{"name": "milliliters", "value": after}],
+                )
     return render(request, "core/water_cup_setting.html", {
         "form": form, "setting": setting, "health_form": health_form,
         "health_values": health_values, "can_manage_settings": True,
         "can_view_bath_slot_settings": _can(request, "BATH_SLOT_SETTING", "view"),
+        "can_view_operation_history": _can(request, "OPERATION_HISTORY_VIEW", "view"),
+        "confirmation": confirmation,
     })
 
 
@@ -2391,6 +2810,7 @@ def bath_slot_settings(request):
             "form": form, "active_slots": active_slots(), "current": current,
             "can_manage": can_manage, "preview_slots": None,
             "saved": request.GET.get("saved") == "1",
+            "can_view_operation_history": _can(request, "OPERATION_HISTORY_VIEW", "view"),
         })
     if not can_manage:
         raise PermissionDenied("入浴枠設定の管理権限がありません。")
@@ -2422,6 +2842,7 @@ def bath_slot_settings(request):
         "form": form, "active_slots": active_slots(), "current": current_bath_slot_values(),
         "can_manage": can_manage, "preview_slots": preview_slots, "preview_token": preview_token,
         "saved": False,
+        "can_view_operation_history": _can(request, "OPERATION_HISTORY_VIEW", "view"),
     })
 
 
@@ -3385,6 +3806,7 @@ def staff_account_detail(request, user_id):
         "can_edit": _can(request, "STAFF_ACCOUNT", "edit"),
         "can_manage": _can(request, "STAFF_ACCOUNT", "manage"),
         "can_view_roles": _can(request, "ROLE_MANAGE", "view"),
+        "can_view_operation_history": _can(request, "OPERATION_HISTORY_VIEW", "view"),
         "was_enabled": was_enabled,
         "message": message,
         "message_level": message_level,
@@ -3565,6 +3987,7 @@ def staff_role_detail(request, role_id):
         "can_edit": _can(request, "ROLE_MANAGE", "edit") and role.target_account_group == PermissionRole.AccountGroup.STAFF,
         "can_manage": _can(request, "ROLE_MANAGE", "manage") and role.target_account_group == PermissionRole.AccountGroup.STAFF,
         "can_view_staff": _can(request, "STAFF_ACCOUNT", "view"),
+        "can_view_operation_history": _can(request, "OPERATION_HISTORY_VIEW", "view"),
         "was_enabled": was_enabled,
         "message": message,
         "message_level": message_level,

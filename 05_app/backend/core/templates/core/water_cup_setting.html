@@ -1,11 +1,48 @@
 <!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入浴・記録設定 | Project A</title></head>
-<body><main><h1>入浴・記録設定</h1><section><h2>水分1杯の標準換算量</h2>
+<body><main><h1>入浴・記録設定</h1>{% if can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}?target_entity=No.32">水分・健康基準値の変更履歴</a></p>{% endif %}<section><h2>水分1杯の標準換算量</h2>
 {% if setting %}<p>現在の設定：{{ setting.setting_value }}mL</p>{% else %}<p>未設定です。初期値は自動設定されません。</p>{% endif %}
-{% if can_manage_settings %}<form method="post">{% csrf_token %}<input type="hidden" name="setting_action" value="water">{{ form.as_p }}<button type="submit">設定を保存</button></form>{% endif %}</section>
+{% if can_manage_settings %}<form method="post">{% csrf_token %}<input type="hidden" name="setting_action" value="water">{{ form.as_p }}<button type="submit">変更内容を確認</button></form>{% endif %}</section>
 <section><h2>健康測定の要確認基準値</h2>
 <p>未設定の項目は判定しません。設定を変更すると当日の表示が再判定されますが、測定値・確定値・確認状態は変更されません。</p>
 <ul>{% for field, value in health_values.items %}<li>{{ field }}：{% if value %}{{ value }}{% else %}未設定{% endif %}</li>{% endfor %}</ul>
-{% if can_manage_settings %}<form method="post">{% csrf_token %}<input type="hidden" name="setting_action" value="health">{{ health_form.as_p }}<button type="submit">健康基準値を保存</button></form>{% endif %}</section>
+{% if can_manage_settings %}<form method="post">{% csrf_token %}<input type="hidden" name="setting_action" value="health">{{ health_form.as_p }}<button type="submit">変更内容を確認</button></form>{% endif %}</section>
 {% if can_view_bath_slot_settings %}<p><a href="{% url 'bath-slot-settings' %}">入浴枠設定を開く</a></p>{% endif %}
-<p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p></main></body></html>
+<p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p></main>
+{% if confirmation %}<dialog id="setting-confirmation" open aria-labelledby="setting-confirmation-title">
+<h2 id="setting-confirmation-title">設定変更の確認</h2>
+<table><thead><tr><th>項目</th><th>変更前</th><th>変更後</th></tr></thead><tbody>
+{% for row in confirmation.rows %}<tr><th>{{ row.label }}</th><td>{{ row.before }}</td><td>{{ row.after }}</td></tr>{% endfor %}
+</tbody></table>
+{% if confirmation.action == "water" %}
+<p>保存後に作成する新規水分記録へ適用します。過去の水分記録の換算量は変更しません。</p>
+{% else %}
+<p>当日の健康測定における「要確認」表示は、変更後の有効基準値で再判定します。</p>
+<p>測定値、No.16確定値、確認状態は自動変更しません。過去時点の判定状態を再現する属性や履歴は追加しません。</p>
+{% endif %}
+<form method="post">
+{% csrf_token %}<input type="hidden" name="setting_action" value="{{ confirmation.action }}">
+<input type="hidden" name="confirmation_step" value="confirm">
+<input type="hidden" name="confirmation_token" value="{{ confirmation.token }}">
+{% for item in confirmation.fields %}<input type="hidden" name="{{ item.name }}" value="{{ item.value }}">{% endfor %}
+<button type="submit">確定して保存</button>
+<button type="button" data-confirm-cancel>キャンセル</button>
+<noscript><a href="{% url 'water-cup-setting' %}">入力画面へ戻る</a></noscript>
+</form></dialog>
+<script>
+(() => {
+  const dialog = document.getElementById("setting-confirmation");
+  if (dialog) {
+    const cancelButton = dialog.querySelector("[data-confirm-cancel]");
+    if (cancelButton) cancelButton.addEventListener("click", () => {
+      if (typeof dialog.close === "function") dialog.close();
+      else dialog.removeAttribute("open");
+    });
+    if (typeof dialog.showModal === "function") {
+      dialog.removeAttribute("open");
+      dialog.showModal();
+    }
+  }
+})();
+</script>{% endif %}
+</body></html>

@@ -283,6 +283,162 @@ class FacilitySettingsTests(TestCase):
         self.assertContains(water, "水分1杯の標準換算量")
         self.assertNotContains(water, "連絡帳自動公開時刻")
 
+    def test_water_setting_requires_preview_then_confirm_and_does_not_change_old_records(self):
+        self.client.force_login(self.user)
+        from core.models import WaterRecord
+        old_record = WaterRecord.objects.create(
+            facility_user=self.facility_user, recorded_by=self.user, cup_count=2, cup_ml=200,
+        )
+        preview = self.client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": "250",
+        })
+        self.assertEqual(preview.status_code, 200)
+        self.assertContains(preview, "変更前")
+        self.assertContains(preview, "未設定")
+        self.assertContains(preview, "250")
+        self.assertContains(preview, "新規水分記録へ適用")
+        self.assertContains(preview, "過去の水分記録の換算量は変更しません")
+        self.assertContains(preview, "確定して保存")
+        self.assertContains(preview, "data-confirm-cancel")
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.32").exists())
+
+        canceled = self.client.get("/staff/settings/water-cup/")
+        self.assertEqual(canceled.status_code, 200)
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+
+        confirmation = preview.context["confirmation"]
+        payload = {
+            "setting_action": "water", "confirmation_step": "confirm",
+            "confirmation_token": confirmation["token"],
+            **{item["name"]: item["value"] for item in confirmation["fields"]},
+        }
+        saved = self.client.post("/staff/settings/water-cup/", payload)
+        self.assertEqual(saved.status_code, 302)
+        self.assertEqual(SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value, "250")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+        old_record.refresh_from_db()
+        self.assertEqual((old_record.cup_count, old_record.cup_ml), (2, 200))
+
+        same_preview = self.client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": "250",
+        })
+        same_confirmation = same_preview.context["confirmation"]
+        self.client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "confirmation_step": "confirm",
+            "confirmation_token": same_confirmation["token"],
+            **{item["name"]: item["value"] for item in same_confirmation["fields"]},
+        })
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+
+    def test_water_setting_invalid_or_unconfirmed_values_are_not_saved(self):
+        self.client.force_login(self.user)
+        invalid = self.client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": "1001",
+        })
+        self.assertEqual(invalid.status_code, 200)
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.32").exists())
+
+        direct = self.client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "confirmation_step": "confirm", "milliliters": "250",
+        })
+        self.assertEqual(direct.status_code, 200)
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+
+    def test_health_threshold_preview_confirms_all_nine_values_before_atomic_save(self):
+        from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS
+        self.client.force_login(self.user)
+        values = {field: "" for field in HEALTH_THRESHOLD_FIELDS}
+        values.update({"temperature_lower": "35.0", "temperature_upper": "38.0",
+                       "systolic_lower": "90", "systolic_upper": "140"})
+        preview = self.client.post("/staff/settings/water-cup/", {
+            "setting_action": "health", **values,
+        })
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(len(preview.context["confirmation"]["rows"]), 9)
+        self.assertContains(preview, "当日の健康測定における「要確認」表示")
+        self.assertContains(preview, "No.16確定値")
+        self.assertContains(preview, "測定値")
+        self.assertContains(preview, "未設定")
+        self.assertFalse(SystemSetting.objects.filter(setting_category="健康測定").exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.32").exists())
+
+        canceled = self.client.get("/staff/settings/water-cup/")
+        self.assertEqual(canceled.status_code, 200)
+        self.assertFalse(SystemSetting.objects.filter(setting_category="健康測定").exists())
+
+        confirmation = preview.context["confirmation"]
+        payload = {
+            "setting_action": "health", "confirmation_step": "confirm",
+            "confirmation_token": confirmation["token"],
+            **{item["name"]: item["value"] for item in confirmation["fields"]},
+        }
+        saved = self.client.post("/staff/settings/water-cup/", payload)
+        self.assertEqual(saved.status_code, 302)
+        self.assertEqual(SystemSetting.objects.filter(setting_category="健康測定", is_active=True).count(), 4)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 4)
+
+    def test_health_threshold_confirmation_rejects_missing_tampered_and_expired_tokens(self):
+        from django.core import signing
+        from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS
+        self.client.force_login(self.user)
+        values = {field: "" for field in HEALTH_THRESHOLD_FIELDS}
+        values["temperature_lower"] = "35.5"
+        preview = self.client.post("/staff/settings/water-cup/", {
+            "setting_action": "health", **values,
+        })
+        self.assertEqual(preview.status_code, 200)
+        confirmation = preview.context["confirmation"]
+        base_payload = {
+            "setting_action": "health", "confirmation_step": "confirm",
+            **{item["name"]: item["value"] for item in confirmation["fields"]},
+        }
+
+        attempts = [
+            {**base_payload},
+            {**base_payload, "confirmation_token": confirmation["token"][:-1] +
+             ("A" if confirmation["token"][-1] != "A" else "B")},
+        ]
+        signed_data = signing.loads(
+            confirmation["token"], salt="core.water-cup-setting-confirmation",
+        )
+        with patch("django.core.signing.time.time", return_value=1):
+            expired_token = signing.dumps(
+                signed_data, salt="core.water-cup-setting-confirmation",
+            )
+        attempts.append({**base_payload, "confirmation_token": expired_token})
+
+        for payload in attempts:
+            with self.subTest(token=payload.get("confirmation_token", "missing")):
+                response = self.client.post("/staff/settings/water-cup/", payload)
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(SystemSetting.objects.filter(setting_category="健康測定").exists())
+                self.assertFalse(OperationHistory.objects.filter(target_entity="No.32").exists())
+
+    def test_view_only_bath_record_settings_user_has_home_link_but_cannot_post(self):
+        FunctionPermission.objects.filter(
+            permission_role=self.role, business_function="BATH_RECORD_SETTING",
+        ).update(manage_permission=FunctionPermission.PermissionValue.DENY)
+        self.client.force_login(self.user)
+        home = self.client.get("/staff/")
+        self.assertContains(home, "入浴・記録設定（水分・健康基準値）")
+        self.assertEqual(self.client.get("/staff/settings/water-cup/").status_code, 200)
+        denied = self.client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": "250",
+        })
+        self.assertEqual(denied.status_code, 403)
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+
+    def test_bath_record_settings_without_view_permission_has_no_home_link_or_direct_get(self):
+        FunctionPermission.objects.filter(
+            permission_role=self.role, business_function="BATH_RECORD_SETTING",
+        ).update(view_permission=FunctionPermission.PermissionValue.DENY,
+                 manage_permission=FunctionPermission.PermissionValue.DENY)
+        self.client.force_login(self.user)
+        self.assertNotContains(self.client.get("/staff/"), "入浴・記録設定（水分・健康基準値）")
+        self.assertEqual(self.client.get("/staff/settings/water-cup/").status_code, 403)
+
     def test_missing_permission_refuses_write_without_creating_records(self):
         from core.services.facility_operations import FacilityOperationError, save_water_cup_ml
         FunctionPermission.objects.filter(permission_role=self.role, business_function="BATH_RECORD_SETTING").update(
@@ -331,14 +487,14 @@ class FacilitySettingsTests(TestCase):
 
     def test_health_threshold_form_validates_pairs_formats_and_no_medical_defaults(self):
         from core.forms import HealthThresholdForm
-        base = {"confirm_health_settings": "on"}
-        valid = HealthThresholdForm({**base, "temperature_lower": "35.5", "systolic_lower": "90", "oxygen_saturation_lower": "0"})
+        valid = HealthThresholdForm({"temperature_lower": "35.5", "systolic_lower": "90", "oxygen_saturation_lower": "0"})
         self.assertTrue(valid.is_valid(), valid.errors)
-        bad_pair = HealthThresholdForm({**base, "pulse_lower": "80", "pulse_upper": "80"})
+        self.assertNotIn("confirm_health_settings", valid.fields)
+        bad_pair = HealthThresholdForm({"pulse_lower": "80", "pulse_upper": "80"})
         self.assertFalse(bad_pair.is_valid())
-        bad_fraction = HealthThresholdForm({**base, "temperature_lower": "35.55"})
+        bad_fraction = HealthThresholdForm({"temperature_lower": "35.55"})
         self.assertFalse(bad_fraction.is_valid())
-        bad_spo2 = HealthThresholdForm({**base, "oxygen_saturation_lower": "101"})
+        bad_spo2 = HealthThresholdForm({"oxygen_saturation_lower": "101"})
         self.assertFalse(bad_spo2.is_valid())
         self.assertIsNone(HealthThresholdForm().initial.get("temperature_lower"))
 
@@ -5728,6 +5884,16 @@ class HealthMeasurementTests(TestCase):
             care_level=FacilityUser.CareLevel.CARE_1,
             start_date=self.target_date,
         )
+        SystemSetting.objects.create(
+            setting_code="HEALTH_RECORD_SPECIAL_NOTE_PUBLISH_STATUS",
+            setting_name="健康記録特記事項公開初期値", setting_category="公開初期値",
+            setting_value="非公開", value_type="区分", is_active=True,
+        )
+        SystemSetting.objects.create(
+            setting_code="HEALTH_RECORD_CONFIRMATION_COMMENT_PUBLISH_STATUS",
+            setting_name="健康記録確認コメント公開初期値", setting_category="公開初期値",
+            setting_value="非公開", value_type="区分", is_active=True,
+        )
         self.client.post("/staff/login/", {
             "login_identifier": self.staff.login_identifier,
             "password": self.password,
@@ -6431,6 +6597,16 @@ class HealthMeasurementConcurrencyTests(TransactionTestCase):
             name_kana="カクウノケンコウソクテイキョウゴウタイショウシャ",
             care_level=FacilityUser.CareLevel.CARE_1,
             start_date=self.target_date,
+        )
+        SystemSetting.objects.create(
+            setting_code="HEALTH_RECORD_SPECIAL_NOTE_PUBLISH_STATUS",
+            setting_name="健康記録特記事項公開初期値", setting_category="公開初期値",
+            setting_value="非公開", value_type="区分", is_active=True,
+        )
+        SystemSetting.objects.create(
+            setting_code="HEALTH_RECORD_CONFIRMATION_COMMENT_PUBLISH_STATUS",
+            setting_name="健康記録確認コメント公開初期値", setting_category="公開初期値",
+            setting_value="非公開", value_type="区分", is_active=True,
         )
         self.tokens = [
             issue_health_measurement_token(

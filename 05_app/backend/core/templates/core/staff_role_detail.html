@@ -16,6 +16,9 @@
 <body><main>
   <p><a href="{% url 'staff-home' %}">職員ページ</a> · <a href="{% url 'staff-role-list' %}">権限ロール一覧</a></p>
   <h1>{% if is_new %}職員系ロール登録{% else %}権限ロール詳細{% endif %}</h1>
+  {% if not is_new and can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}?target_entity=No.2&amp;target_record_id={{ role.pk }}">このロールの変更履歴</a></p>
+    <details><summary>このロールの機能別権限の変更履歴</summary><ul>{% for item in matrix %}{% if item.row %}<li>{{ item.code }}：<a href="{% url 'operation-history-list' %}?target_entity=No.3&amp;target_record_id={{ item.row.pk }}">履歴を確認</a></li>{% endif %}{% endfor %}</ul></details>
+  {% endif %}
   {% if message %}<p class="{% if message_level == 'error' %}error{% endif %}" role="status">{{ message }}</p>{% endif %}
   {% if is_new %}
     <p>新規ロールは職員系・無効・割当なしで登録し、適用操作は不許可、対象外操作は対象外で初期化します。</p>
