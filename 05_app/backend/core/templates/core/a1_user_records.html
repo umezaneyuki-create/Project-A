@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>利用者ビュー（当日・過去） | Project A</title>
+</head>
+<body>
+  <main>
+    <p><a href="{% url 'today-facility-users' %}">本日の利用者へ戻る</a></p>
+    <h1>利用者ビュー（当日・過去）</h1>
+
+    <form method="get" action="{% url 'a1-user-records' %}">
+      <p>
+        <label for="facility-user">利用者</label>
+        <select id="facility-user" name="facility_user_id" required>
+          <option value="">利用者を選択</option>
+          {% for user in users %}
+            <option value="{{ user.pk }}"{% if selected_user and selected_user.pk == user.pk %} selected{% endif %}>
+              {{ user.full_name }}{% if user.name_kana %}（{{ user.name_kana }}）{% endif %}
+            </option>
+          {% endfor %}
+        </select>
+      </p>
+      <p>
+        <label for="target-date">対象日</label>
+        <input id="target-date" type="date" name="target_date" value="{{ target_date|date:'Y-m-d' }}" required>
+      </p>
+      <p>
+        <label for="record-type">記録種別</label>
+        <select id="record-type" name="record_type">
+          <option value="all"{% if record_type == "all" %} selected{% endif %}>閲覧可能な全種別</option>
+          {% for key, label in type_choices %}
+            <option value="{{ key }}"{% if record_type == key %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+      </p>
+      <button type="submit">検索</button>
+    </form>
+
+    {% if no_visible_types %}
+      <p>閲覧できる記録種別がありません。</p>
+    {% elif has_search %}
+      <h2>{{ selected_user.full_name }}：{{ target_date|date:"Y年n月j日" }}</h2>
+      {% if timed_entries %}
+        <section aria-labelledby="timed-records">
+          <h3 id="timed-records">時刻を確認できる記録</h3>
+          <ol>
+            {% for entry in timed_entries %}
+              <li>
+                <article>
+                  <h4>{{ entry.record_type_label }} — {{ entry.title }}</h4>
+                  <p>{{ entry.timestamp_label }}：{{ entry.timestamp_text }}</p>
+                  <dl>
+                    {% for label, value in entry.details %}
+                      {% if value %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endif %}
+                    {% endfor %}
+                  </dl>
+                  {% if entry.detail_url %}<p><a href="{{ entry.detail_url }}">既存画面で詳細を開く</a></p>{% endif %}
+                </article>
+              </li>
+            {% endfor %}
+          </ol>
+        </section>
+      {% endif %}
+
+      {% if untimed_entries %}
+        <section aria-labelledby="untimed-records">
+          <h3 id="untimed-records">時刻指定なし</h3>
+          <ol>
+            {% for entry in untimed_entries %}
+              <li>
+                <article>
+                  <h4>{{ entry.record_type_label }} — {{ entry.title }}</h4>
+                  {% if entry.timestamp_label %}<p>{{ entry.timestamp_label }}：{{ target_date|date:"Y-m-d" }}</p>{% endif %}
+                  <dl>
+                    {% for label, value in entry.details %}
+                      {% if value %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endif %}
+                    {% endfor %}
+                  </dl>
+                  {% if entry.detail_url %}<p><a href="{{ entry.detail_url }}">既存画面で詳細を開く</a></p>{% endif %}
+                </article>
+              </li>
+            {% endfor %}
+          </ol>
+        </section>
+      {% endif %}
+
+      {% if not entries %}<p>閲覧可能な記録はありません。</p>{% endif %}
+    {% endif %}
+  </main>
+</body>
+</html>

@@ -45,13 +45,23 @@ def issue_water_cup_token(*, actor_id, facility_user_id):
     }, salt=WATER_REQUEST_SALT)
 
 
-def _decode_request_token(token, *, actor_id, facility_user_id):
+def issue_water_entry_token(*, actor_id, facility_user_id):
+    """Create a short-lived token for an explicit water note/cup entry."""
+    return signing.dumps({
+        "actor_id": int(actor_id),
+        "facility_user_id": int(facility_user_id),
+        "operation": "water_record_entry",
+        "nonce": uuid4().hex,
+    }, salt=WATER_REQUEST_SALT)
+
+
+def _decode_request_token(token, *, actor_id, facility_user_id, operation="water_cup_add"):
     try:
         payload = signing.loads(token, salt=WATER_REQUEST_SALT, max_age=WATER_REQUEST_MAX_AGE_SECONDS)
         if (
             payload.get("actor_id") != int(actor_id)
             or payload.get("facility_user_id") != int(facility_user_id)
-            or payload.get("operation") != "water_cup_add"
+            or payload.get("operation") != operation
             or not isinstance(payload.get("nonce"), str)
             or len(payload["nonce"]) != 32
         ):
@@ -207,6 +217,119 @@ def register_water_cup(request, facility_user_id, request_token, *, special_note
             return WaterCupResult(record=record, created=True)
     except DatabaseError as exc:
         raise WaterRecordOperationError("水分記録を保存できませんでした。画面を確認して再操作してください。") from exc
+
+
+def register_water_entry(request, facility_user_id, request_token, *, entry_type, cup_count=None,
+                         drink_type="", special_note=""):
+    """Create a note-only or cups-and-note record, separate from the one-tap path."""
+    if (entry_type not in {"note_only", "cups_and_note"}
+            or not isinstance(special_note, str)
+            or not isinstance(drink_type, str)):
+        raise WaterRecordOperationError("水分記録内容を確認してください。")
+    special_note = special_note.strip()
+    drink_type = drink_type.strip()
+    if not special_note:
+        raise WaterRecordOperationError("特記事項を入力してください。")
+    if entry_type == "note_only":
+        if cup_count is not None:
+            raise WaterRecordOperationError("特記事項のみの場合、杯数は入力できません。")
+        saved_cup_count = None
+        cup_ml = None
+    else:
+        if isinstance(cup_count, bool) or not isinstance(cup_count, int) or cup_count < 1:
+            raise WaterRecordOperationError("提供杯数は1以上で入力してください。")
+        saved_cup_count = cup_count
+        cup_ml = None
+
+    payload = _decode_request_token(
+        request_token,
+        actor_id=request.user.pk,
+        facility_user_id=facility_user_id,
+        operation="water_record_entry",
+    )
+    if connection.vendor != "postgresql":
+        raise WaterRecordOperationError("水分記録の重複防止に必要なDB機能を利用できません。")
+
+    try:
+        with transaction.atomic():
+            today = timezone.localdate()
+            lock_notebook_publication_day(today)
+            actor = _actor_for(request, "create")
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_request_lock_key(payload["nonce"])])
+
+            prior_history = OperationHistory.objects.filter(
+                target_entity=WATER_RECORD_ENTITY,
+                operation_type=OperationHistory.OperationType.CREATE,
+                change_details__request_nonce=payload["nonce"],
+            ).first()
+            if prior_history is not None:
+                record_id = (prior_history.change_details or {}).get("record_id")
+                record = WaterRecord.objects.filter(pk=record_id).first() if record_id else None
+                return WaterCupResult(record=record, created=False)
+
+            try:
+                facility_user = FacilityUser.objects.select_for_update().get(pk=facility_user_id)
+            except FacilityUser.DoesNotExist as exc:
+                raise WaterRecordOperationError("対象の施設利用者を確認できません。") from exc
+            if derive_facility_user_status(facility_user, today) != "利用中":
+                raise WaterRecordOperationError("本日のNo.4利用可能期間外のため、水分を記録できません。")
+            if FacilityCalendar.objects.filter(
+                    target_date=today, day_type=FacilityCalendar.DayType.CLOSED).exists():
+                raise WaterRecordOperationError("施設が当日休業のため、水分を記録できません。")
+
+            if entry_type == "cups_and_note":
+                # Serialize the setting snapshot with the existing No.32 water-cup writer.
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_advisory_xact_lock(%s)", [WATER_SETTING_LOCK_ID])
+                setting = SystemSetting.objects.filter(setting_code=WATER_CUP_ML_CODE).first()
+                if setting is None:
+                    raise WaterRecordOperationError("水分1杯の換算量が未設定です。特記事項のみで登録するか、施設管理者に初回登録を依頼してください。")
+                if not setting.is_active:
+                    raise WaterRecordOperationError("水分1杯の換算量設定が無効です。施設管理者に確認してください。")
+                raw_value = setting.setting_value
+                try:
+                    cup_ml = int(raw_value)
+                except (TypeError, ValueError) as exc:
+                    raise WaterRecordOperationError("水分1杯の換算量設定が不正です。施設管理者に確認してください。") from exc
+                if str(cup_ml) != str(raw_value).strip() or not 1 <= cup_ml <= 1000:
+                    raise WaterRecordOperationError("水分1杯の換算量設定が不正です。施設管理者に確認してください。")
+
+            try:
+                note_publish_status = read_publication_default(
+                    WATER_RECORD_SPECIAL_NOTE_PUBLISH_CODE, for_update=True,
+                )
+            except PublicationDefaultsError as exc:
+                raise WaterRecordOperationError(str(exc)) from exc
+
+            record = WaterRecord.objects.create(
+                facility_user=facility_user,
+                recorded_by=actor,
+                cup_count=saved_cup_count,
+                cup_ml=cup_ml,
+                drink_type=drink_type,
+                special_note=special_note,
+                note_publish_status=note_publish_status,
+                note_confirmation_status=WaterRecord.NoteConfirmationStatus.UNCONFIRMED,
+                note_confirmed_by=None,
+                note_confirmed_at=None,
+            )
+            _history(
+                actor=actor,
+                record_id=record.pk,
+                operation=OperationHistory.OperationType.CREATE,
+                details={
+                    "before": None,
+                    "after": {
+                        **_record_snapshot(record),
+                    },
+                    "request_nonce": payload["nonce"],
+                    "record_id": record.pk,
+                },
+            )
+            return WaterCupResult(record=record, created=True)
+    except DatabaseError as exc:
+        raise WaterRecordOperationError("水分記録と変更履歴の保存に失敗しました。変更は取り消されました。") from exc
 
 
 def _record_snapshot(record):

@@ -1,3 +1,4 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
@@ -6,14 +7,16 @@
   <title>水分記録 | Project A</title>
 </head>
 <body>
-  <main>
+  <main data-a1-voice-page="water">
     <p><a href="{% url 'today-facility-users' %}">本日の利用者一覧へ戻る</a></p>
     <h1>{{ facility_user.full_name }}さんの水分記録</h1>
-    <p>{{ today|date:"Y年n月j日" }} · 1杯換算 {{ cup_ml|default:"未設定" }}{% if cup_ml %}mL{% endif %}</p>
+    <p>{{ today|date:"Y年n月j日" }}{% if can_view_water %} · 1杯換算 {{ cup_ml|default:"未設定" }}{% if cup_ml %}mL{% endif %}{% endif %}</p>
     {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
-    {% if setting_message %}<p role="status">{{ setting_message }}</p>{% endif %}
-    <p>合計 {{ summary.cup_count }}杯 · 推定 {{ summary.estimated_ml }}mL</p>
-    {% if summary.last_water %}<p>最終水分：{{ summary.last_water.created_at|date:"H:i" }}（{{ summary.last_water.cup_count }}杯）</p>{% else %}<p>最終水分：記録なし</p>{% endif %}
+    {% if can_view_water and setting_message %}<p role="status">{{ setting_message }}</p>{% endif %}
+    {% if can_view_water %}
+      <p>合計 {{ summary.cup_count }}杯 · 推定 {{ summary.estimated_ml }}mL</p>
+      {% if summary.last_water %}<p>最終水分：{{ summary.last_water.created_at|date:"H:i" }}（{{ summary.last_water.cup_count }}杯）</p>{% else %}<p>最終水分：記録なし</p>{% endif %}
+    {% endif %}
     {% if can_create_water and water_token %}
       <form method="post" action="{% url 'water-record-add' facility_user.pk %}">
         {% csrf_token %}
@@ -21,23 +24,38 @@
         <button type="submit">水分＋1杯（{{ cup_ml }}mL）</button>
       </form>
     {% endif %}
-    <h2>本日の記録</h2>
-    {% if summary.records %}
-      <ol>
-      {% for record in summary.records %}
-        {% if record.cup_count %}
-        <li>
-          {{ record.created_at|date:"H:i" }} · {{ record.cup_count }}杯（{{ record.cup_ml }}mL/杯）
-          {% if can_delete_water %}
-            <form method="post" action="{% url 'water-record-cancel' facility_user.pk record.pk %}" onsubmit="return confirm('この水分記録1件を取り消しますか？');">
-              {% csrf_token %}<button type="submit">この1件を取り消す</button>
-            </form>
-          {% endif %}
-        </li>
-        {% endif %}
-      {% endfor %}
-      </ol>
-    {% else %}<p>本日の記録はありません。</p>{% endif %}
+    {% if can_create_water %}
+      <section aria-labelledby="water-entry-heading">
+        <h2 id="water-entry-heading">水分記録を入力</h2>
+        <form method="post" action="{% url 'water-record-add' facility_user.pk %}">
+          {% csrf_token %}
+          <input type="hidden" name="record_action" value="create_entry">
+          <input type="hidden" name="water_entry_token" value="{{ water_entry_token }}">
+          {{ water_entry_form.as_p }}
+          <button type="submit">水分記録を保存</button>
+        </form>
+      </section>
+    {% endif %}
+    {% if can_view_water %}
+      <h2>本日の記録</h2>
+      {% if summary.records %}
+        <ol>
+        {% for record in summary.records %}
+          <li>
+            {{ record.created_at|date:"H:i" }} · {% if record.cup_count %}{{ record.cup_count }}杯（{{ record.cup_ml }}mL/杯）{% else %}特記事項のみ{% endif %}
+            {% if record.drink_type %} · {{ record.drink_type }}{% endif %}
+            {% if record.special_note %}<p>特記事項：{{ record.special_note }}</p><p>公開状態：{{ record.note_publish_status }} · 確認状態：{{ record.note_confirmation_status }}{% if record.note_confirmed_at %}（{{ record.note_confirmed_at|date:"Y-m-d H:i" }}）{% endif %}</p>{% endif %}
+            {% if can_delete_water %}
+              <form method="post" action="{% url 'water-record-cancel' facility_user.pk record.pk %}" onsubmit="return confirm('この水分記録1件を取り消しますか？');">
+                {% csrf_token %}<button type="submit">この1件を取り消す</button>
+              </form>
+            {% endif %}
+          </li>
+        {% endfor %}
+        </ol>
+      {% else %}<p>本日の記録はありません。</p>{% endif %}
+    {% endif %}
   </main>
+  <script src="{% static 'core/a1_voice_input.js' %}"></script>
 </body>
 </html>

@@ -617,6 +617,31 @@ class WaterCupSettingForm(forms.Form):
     milliliters = forms.IntegerField(label="水分1杯の標準換算量（mL）", min_value=1, max_value=1000)
 
 
+class WaterRecordEntryForm(forms.Form):
+    ENTRY_NOTE_ONLY = "note_only"
+    ENTRY_CUPS_AND_NOTE = "cups_and_note"
+    entry_type = forms.ChoiceField(
+        label="入力方法",
+        choices=((ENTRY_NOTE_ONLY, "特記事項のみ"), (ENTRY_CUPS_AND_NOTE, "杯数＋特記事項")),
+    )
+    cup_count = forms.IntegerField(label="提供杯数", required=False, min_value=1)
+    drink_type = forms.CharField(label="飲料種別", required=False, strip=True)
+    special_note = forms.CharField(
+        label="特記事項", required=True, strip=True,
+        widget=forms.Textarea(attrs={"rows": 3}),
+    )
+
+    def clean(self):
+        cleaned = super().clean()
+        entry_type = cleaned.get("entry_type")
+        cup_count = cleaned.get("cup_count")
+        if entry_type == self.ENTRY_NOTE_ONLY and cup_count is not None:
+            self.add_error("cup_count", "特記事項のみの場合、杯数は入力できません。")
+        elif entry_type == self.ENTRY_CUPS_AND_NOTE and cup_count is None:
+            self.add_error("cup_count", "杯数＋特記事項では杯数を入力してください。")
+        return cleaned
+
+
 class BathSlotSettingForm(forms.Form):
     overall_start = forms.TimeField(label="入浴全体開始時刻", input_formats=("%H:%M",), widget=forms.TimeInput(format="%H:%M", attrs={"type": "time"}))
     overall_end = forms.TimeField(label="入浴全体終了時刻", input_formats=("%H:%M",), widget=forms.TimeInput(format="%H:%M", attrs={"type": "time"}))
@@ -756,6 +781,13 @@ class HealthMeasurementForm(forms.Form):
         if (systolic is None) != (diastolic is None):
             raise forms.ValidationError("血圧を記録する場合は、収縮期・拡張期の両方を入力してください。")
         return cleaned
+
+
+class HealthSpecialNoteForm(forms.Form):
+    special_note = forms.CharField(
+        label="特記事項", required=False, strip=True,
+        widget=forms.Textarea(attrs={"rows": 3}),
+    )
 
 
 class HealthMeasurementCorrectionForm(forms.Form):

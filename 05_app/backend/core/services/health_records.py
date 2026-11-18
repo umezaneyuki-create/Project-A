@@ -31,6 +31,8 @@ from core.services.staff_permissions import has_staff_permission
 
 HEALTH_REQUEST_SALT = "project-a.health-measurement-register"
 HEALTH_REQUEST_MAX_AGE_SECONDS = 3600
+HEALTH_NOTE_SALT = "project-a.health-special-note"
+HEALTH_NOTE_MAX_AGE_SECONDS = 1800
 HEALTH_RECORD_ENTITY = "No.16"
 HEALTH_MEASUREMENT_ENTITY = "No.17"
 HEALTH_ADOPTION_SALT = "project-a.health-record-adoption"
@@ -65,6 +67,13 @@ class HealthRecordOperationError(Exception):
 class HealthMeasurementResult:
     record: HealthMeasurementRecord | None
     created: bool
+
+
+@dataclass(frozen=True)
+class HealthSpecialNoteResult:
+    record: HealthRecord
+    created: bool
+    changed: bool
 
 
 def issue_health_measurement_token(*, actor_id, facility_user_id, target_date):
@@ -263,6 +272,169 @@ def register_health_measurement(request, facility_user_id, target_date, values, 
         raise HealthRecordOperationError("健康測定を保存できませんでした。画面を確認して再操作してください。") from exc
 
 
+def issue_health_special_note_token(*, actor_id, facility_user_id, target_date, health_record=None):
+    operation = "edit" if health_record else "create"
+    return signing.dumps({
+        "actor_id": int(actor_id),
+        "facility_user_id": int(facility_user_id),
+        "target_date": target_date.isoformat(),
+        "health_record_id": health_record.pk if health_record else None,
+        "health_updated_at": health_record.updated_at.isoformat() if health_record else None,
+        "operation": operation,
+        "nonce": uuid4().hex,
+    }, salt=HEALTH_NOTE_SALT)
+
+
+def save_health_special_note(request, *, facility_user_id, target_date, special_note, token):
+    """Create or edit only the No.16 special note, atomically with its No.29 entry."""
+    try:
+        payload = signing.loads(token, salt=HEALTH_NOTE_SALT, max_age=HEALTH_NOTE_MAX_AGE_SECONDS)
+        if (payload.get("actor_id") != int(request.user.pk)
+                or payload.get("facility_user_id") != int(facility_user_id)
+                or payload.get("target_date") != target_date.isoformat()
+                or payload.get("operation") not in {"create", "edit"}
+                or not isinstance(payload.get("nonce"), str)):
+            raise signing.BadSignature("health note token mismatch")
+        int(payload["nonce"], 16)
+    except (signing.BadSignature, signing.SignatureExpired, KeyError, TypeError, ValueError) as exc:
+        raise HealthRecordOperationError("画面が古いか、送信内容を確認できません。再読み込みしてください。") from exc
+
+    if not isinstance(target_date, date) or not isinstance(special_note, str):
+        raise HealthRecordOperationError("健康特記事項を確認してください。")
+    special_note = special_note.strip()
+    operation = payload["operation"]
+    if operation == "create" and not special_note:
+        raise HealthRecordOperationError("新規の健康記録には特記事項を入力してください。")
+    if operation == "edit" and payload.get("health_record_id") is None:
+        raise HealthRecordOperationError("対象の健康記録を確認できません。")
+    if connection.vendor != "postgresql":
+        raise HealthRecordOperationError("健康記録の重複防止に必要なDB機能を利用できません。")
+
+    try:
+        with transaction.atomic():
+            lock_notebook_publication_day(target_date)
+            required_operations = ("create",) if operation == "create" else ("view", "edit")
+            if not all(has_staff_permission(request, "HEALTH_RECORD", item) for item in required_operations):
+                raise HealthRecordOperationError("健康特記事項を保存する権限がありません。")
+            try:
+                actor = SystemUser.objects.get(pk=request.user.pk)
+            except Exception as exc:
+                raise HealthRecordOperationError("記録職員を確認できません。") from exc
+
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_request_lock_key(payload["nonce"])])
+            prior = OperationHistory.objects.filter(
+                target_entity=HEALTH_RECORD_ENTITY,
+                change_details__request_nonce=payload["nonce"],
+            ).first()
+            if prior is not None:
+                record = HealthRecord.objects.filter(pk=prior.target_record_id).first()
+                if record is None:
+                    raise HealthRecordOperationError("対象の健康記録を確認できません。")
+                return HealthSpecialNoteResult(record=record, created=False, changed=False)
+
+            try:
+                facility_user = FacilityUser.objects.select_for_update().get(pk=facility_user_id)
+            except FacilityUser.DoesNotExist as exc:
+                raise HealthRecordOperationError("対象の施設利用者を確認できません。") from exc
+            if derive_facility_user_status(facility_user, target_date) != "利用中":
+                raise HealthRecordOperationError("対象日はNo.4の利用可能期間外のため、健康記録を保存できません。")
+            if (target_date == timezone.localdate() and FacilityCalendar.objects.filter(
+                    target_date=target_date, day_type=FacilityCalendar.DayType.CLOSED).exists()):
+                raise HealthRecordOperationError("施設が当日休業のため、健康記録を保存できません。")
+
+            record = HealthRecord.objects.select_for_update().filter(
+                facility_user=facility_user, target_date=target_date,
+            ).first()
+            if operation == "create":
+                if record is not None:
+                    raise HealthRecordOperationError("健康記録の状態が変わりました。再読み込みしてください。")
+                try:
+                    # Keep the established A-4 row lock order: comment, then special note.
+                    comment_status = read_publication_default(
+                        HEALTH_RECORD_CONFIRMATION_COMMENT_PUBLISH_CODE, for_update=True,
+                    )
+                    note_status = read_publication_default(
+                        HEALTH_RECORD_SPECIAL_NOTE_PUBLISH_CODE, for_update=True,
+                    )
+                except PublicationDefaultsError as exc:
+                    raise HealthRecordOperationError(str(exc)) from exc
+                record = HealthRecord.objects.create(
+                    facility_user=facility_user,
+                    target_date=target_date,
+                    confirmed_temperature=None,
+                    confirmed_systolic_blood_pressure=None,
+                    confirmed_diastolic_blood_pressure=None,
+                    confirmed_pulse=None,
+                    confirmed_oxygen_saturation=None,
+                    special_note=special_note,
+                    special_note_publish_status=note_status,
+                    confirmation_status=HealthRecord.ConfirmationStatus.UNCONFIRMED,
+                    confirmed_by=None,
+                    confirmed_at=None,
+                    confirmation_comment="",
+                    confirmation_comment_publish_status=comment_status,
+                    confirmed_temperature_source=None,
+                    confirmed_blood_pressure_source=None,
+                    confirmed_pulse_source=None,
+                    confirmed_oxygen_saturation_source=None,
+                )
+                after = {
+                    "facility_user_id": facility_user.pk,
+                    "target_date": target_date.isoformat(),
+                    "special_note": record.special_note,
+                    "special_note_publish_status": record.special_note_publish_status,
+                    "confirmation_comment": record.confirmation_comment,
+                    "confirmation_comment_publish_status": record.confirmation_comment_publish_status,
+                    "confirmation_status": record.confirmation_status,
+                    "confirmed_temperature": None,
+                    "confirmed_systolic_blood_pressure": None,
+                    "confirmed_diastolic_blood_pressure": None,
+                    "confirmed_pulse": None,
+                    "confirmed_oxygen_saturation": None,
+                    "confirmed_temperature_source_id": None,
+                    "confirmed_blood_pressure_source_id": None,
+                    "confirmed_pulse_source_id": None,
+                    "confirmed_oxygen_saturation_source_id": None,
+                    "confirmed_by_id": None,
+                    "confirmed_at": None,
+                    "created_at": record.created_at.isoformat(),
+                    "updated_at": record.updated_at.isoformat(),
+                }
+                _history(
+                    entity=HEALTH_RECORD_ENTITY,
+                    record_id=record.pk,
+                    actor=actor,
+                    operation=OperationHistory.OperationType.CREATE,
+                    before=None,
+                    after=after,
+                    nonce=payload["nonce"],
+                )
+                return HealthSpecialNoteResult(record=record, created=True, changed=True)
+
+            if (record is None or record.pk != payload.get("health_record_id")
+                    or record.updated_at.isoformat() != payload.get("health_updated_at")):
+                raise HealthRecordOperationError("画面表示後に健康記録が変更されています。再読み込みしてください。")
+            if record.special_note == special_note:
+                return HealthSpecialNoteResult(record=record, created=False, changed=False)
+
+            before = {"special_note": record.special_note}
+            record.special_note = special_note
+            record.save(update_fields=("special_note", "updated_at"))
+            _history(
+                entity=HEALTH_RECORD_ENTITY,
+                record_id=record.pk,
+                actor=actor,
+                operation=OperationHistory.OperationType.UPDATE,
+                before=before,
+                after={"special_note": record.special_note},
+                nonce=payload["nonce"],
+            )
+            return HealthSpecialNoteResult(record=record, created=False, changed=True)
+    except DatabaseError as exc:
+        raise HealthRecordOperationError("健康記録と変更履歴の保存に失敗しました。変更は取り消されました。") from exc
+
+
 def health_measurements_for_day(facility_user, target_date):
     return HealthMeasurementRecord.objects.filter(
         health_record__facility_user=facility_user,
@@ -354,7 +526,12 @@ def _history(*, entity, record_id, actor, operation, before, after, nonce, nonce
     )
 
 
-def adopt_health_measurement(request, *, health_record_id, measurement_id, group, token):
+def adopt_health_measurement(request, *, health_record_id, measurement_id, group, token,
+                             confirmation_comment=None):
+    if confirmation_comment is not None and not isinstance(confirmation_comment, str):
+        raise HealthRecordOperationError("確認コメントを確認してください。")
+    if confirmation_comment is not None:
+        confirmation_comment = confirmation_comment.strip()
     try:
         payload = signing.loads(token, salt=HEALTH_ADOPTION_SALT, max_age=HEALTH_ADOPTION_MAX_AGE_SECONDS)
         if (payload.get("actor_id") != int(request.user.pk)
@@ -391,6 +568,7 @@ def adopt_health_measurement(request, *, health_record_id, measurement_id, group
             before = {
                 "source_id": getattr(record, config["source"] + "_id"),
                 **{field: _serializable(getattr(record, field)) for field in config["confirmed"]},
+                "confirmation_comment": record.confirmation_comment,
                 "confirmation_status": record.confirmation_status,
                 "confirmed_by_id": record.confirmed_by_id,
                 "confirmed_at": _serializable(record.confirmed_at),
@@ -399,12 +577,15 @@ def adopt_health_measurement(request, *, health_record_id, measurement_id, group
             for field, value in zip(config["confirmed"], values):
                 setattr(record, field, value)
             record.confirmed_by, record.confirmed_at = actor, now
+            if confirmation_comment is not None:
+                record.confirmation_comment = confirmation_comment
             state_after = health_record_adoption_state(record)
             record.confirmation_status = state_after["confirmation_status"]
             record.save()
             after = {
                 "group": group, "source_id": measurement.pk,
                 **{field: _serializable(getattr(record, field)) for field in config["confirmed"]},
+                "confirmation_comment": record.confirmation_comment,
                 "confirmation_status": record.confirmation_status,
                 "confirmed_by_id": actor.pk, "confirmed_at": now.isoformat(),
             }

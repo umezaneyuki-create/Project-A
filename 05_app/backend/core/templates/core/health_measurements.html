@@ -1,3 +1,4 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
@@ -6,7 +7,7 @@
   <title>健康測定 | Project A</title>
 </head>
 <body>
-  <main>
+  <main data-a1-voice-page="health">
     <p><a href="{% url 'today-facility-users' %}">本日の利用者一覧へ戻る</a></p>
     <h1>{{ facility_user.full_name }}さんの健康測定</h1>
     <p>{{ target_date|date:"Y年n月j日" }}{% if is_past_day %}（過去日）{% else %}（当日）{% endif %}</p>
@@ -23,6 +24,21 @@
         <input type="hidden" name="health_token" value="{{ health_token }}">
         {{ form.as_p }}
         <button type="submit">記録する</button>
+      </form>
+    {% endif %}
+    {% if can_view_health and health_record %}
+      <h2>No.16 特記事項</h2>
+      <p>{{ health_record.special_note|default:"－" }}</p>
+    {% endif %}
+    {% if can_save_health_note %}
+      <h2>No.16 特記事項を入力</h2>
+      <form method="post">
+        {% csrf_token %}
+        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+        <input type="hidden" name="health_action" value="save_special_note">
+        <input type="hidden" name="health_note_token" value="{{ health_note_token }}">
+        {{ health_note_form.as_p }}
+        <button type="submit">特記事項を保存</button>
       </form>
     {% endif %}
     {% if can_view_health %}
@@ -133,6 +149,7 @@
                   <input type="hidden" name="group" value="{{ group }}">
                   <input type="hidden" name="measurement_id" value="{{ item.pk }}">
                   <input type="hidden" name="adoption_token" value="{{ token }}">
+                  <label>確認コメント（任意）<textarea name="confirmation_comment" rows="2">{{ health_record.confirmation_comment }}</textarea></label>
                   <button type="submit">{% if group == 'temperature' %}体温{% elif group == 'blood_pressure' %}血圧{% elif group == 'pulse' %}脈拍{% else %}SpO₂{% endif %}を採用・再確認</button>
                 </form>
               {% endfor %}
@@ -155,5 +172,6 @@
       {% if can_confirm_health and bulk_ineligible_reasons %}<p>一括確認の対象外：{{ bulk_ineligible_reasons|join:'、' }}</p>{% endif %}
     {% endif %}
   </main>
+  <script src="{% static 'core/a1_voice_input.js' %}"></script>
 </body>
 </html>

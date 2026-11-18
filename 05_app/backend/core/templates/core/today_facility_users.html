@@ -10,6 +10,7 @@
     <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
     <h1>本日の利用者</h1>
     <p>{{ today|date:"Y年n月j日" }}</p>
+    <p><a href="{% url 'a1-user-records' %}">利用者ビュー（当日・過去）</a></p>
     {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
     {% if setting_message %}<p role="status">{{ setting_message }}</p>{% endif %}
     <nav aria-label="日中業務">

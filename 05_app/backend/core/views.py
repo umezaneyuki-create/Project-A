@@ -40,6 +40,7 @@ from core.forms import (
     PhotoDeleteForm,
     FacilityOperationInitialForm,
     HealthMeasurementForm,
+    HealthSpecialNoteForm,
     HealthMeasurementCorrectionForm,
     MealMenuCreateForm,
     MealMenuDeleteForm,
@@ -79,6 +80,7 @@ from core.forms import (
     StaffRoleListForm,
     TemporaryPasswordChangeForm,
     WaterCupSettingForm,
+    WaterRecordEntryForm,
     BathSlotSettingForm,
     BathPlanDateForm,
     BathPlanSaveForm,
@@ -248,14 +250,18 @@ from core.services.water_records import (
     cancel_water_record,
     current_water_cup_ml,
     issue_water_cup_token,
+    issue_water_entry_token,
     register_water_cup,
+    register_water_entry,
     water_day_summary,
 )
 from core.services.health_records import (
     HealthRecordOperationError,
     health_measurements_for_day,
     issue_health_measurement_token,
+    issue_health_special_note_token,
     register_health_measurement,
+    save_health_special_note,
     adopt_health_measurement,
     bulk_adopt_health_measurements,
     health_record_adoption_state,
@@ -268,6 +274,7 @@ from core.services.health_records import (
     delete_health_measurement,
     delete_empty_health_record,
 )
+from core.services.a1_user_records import a1_user_records_context
 from core.services.meal_menus import (
     DuplicateMealMenuError,
     MealMenuOperationError,
@@ -3280,6 +3287,31 @@ def today_facility_users(request):
     })
 
 
+@require_GET
+def a1_user_records(request):
+    raw_user_id = request.GET.get("facility_user_id", "").strip()
+    if raw_user_id:
+        try:
+            facility_user_id = int(raw_user_id)
+        except (TypeError, ValueError):
+            raise PermissionDenied("対象利用者を確認できません。")
+    else:
+        facility_user_id = None
+
+    raw_date = request.GET.get("target_date", "").strip()
+    try:
+        target_date = date.fromisoformat(raw_date) if raw_date else timezone.localdate()
+    except (TypeError, ValueError):
+        raise PermissionDenied("対象日を確認できません。")
+
+    record_type = request.GET.get("record_type", "all") or "all"
+    context = a1_user_records_context(
+        request, facility_user_id=facility_user_id,
+        target_date=target_date, record_type=record_type,
+    )
+    return render(request, "core/a1_user_records.html", context)
+
+
 @require_http_methods(["GET", "POST"])
 def health_measurements(request, facility_user_id):
     can_view = _can(request, "HEALTH_RECORD", "view")
@@ -3315,10 +3347,31 @@ def health_measurements(request, facility_user_id):
         "error": "健康測定を記録できませんでした。権限・対象日・入力内容を確認してください。",
         "operation_saved": "健康記録の操作を保存し、変更履歴を記録しました。",
         "operation_error": "操作を完了できませんでした。権限・対象・理由・最新状態を確認してください。",
+        "note_saved": "健康記録の特記事項を保存しました。",
+        "note_unchanged": "特記事項に変更はありません。",
     }.get(result_code)
 
     if request.method == "POST":
         health_action = request.POST.get("health_action")
+        if health_action == "save_special_note":
+            note_form = HealthSpecialNoteForm(request.POST)
+            if not note_form.is_valid():
+                result_code = "operation_error"
+            else:
+                try:
+                    result = save_health_special_note(
+                        request,
+                        facility_user_id=facility_user.pk,
+                        target_date=target_date,
+                        special_note=note_form.cleaned_data["special_note"],
+                        token=request.POST.get("health_note_token", ""),
+                    )
+                    result_code = "note_saved" if result.changed else "note_unchanged"
+                except HealthRecordOperationError:
+                    result_code = "operation_error"
+            if can_view:
+                return redirect(f"/staff/facility-users/{facility_user.pk}/health/?date={target_date.isoformat()}&result={result_code}")
+            return redirect("/staff/today/?result=health_saved")
         if health_action in {"correct_measurement", "replace_source", "release_source", "delete_measurement", "delete_health_record"}:
             if not can_view:
                 raise PermissionDenied("健康記録を閲覧する権限がありません。")
@@ -3376,6 +3429,7 @@ def health_measurements(request, facility_user_id):
                     request, health_record_id=record.pk,
                     measurement_id=int(request.POST.get("measurement_id", "")),
                     group=request.POST.get("group", ""), token=request.POST.get("adoption_token", ""),
+                    confirmation_comment=request.POST.get("confirmation_comment"),
                 )
                 result_code = "confirmed"
             except (HealthRecord.DoesNotExist, ValueError, HealthRecordOperationError):
@@ -3403,6 +3457,19 @@ def health_measurements(request, facility_user_id):
 
     history = health_measurements_for_day(facility_user, target_date) if can_view else ()
     health_record = HealthRecord.objects.filter(facility_user=facility_user, target_date=target_date).first() if can_view else None
+    can_save_health_note = (
+        (can_view and bool(health_record) and can_edit)
+        or (can_create and (not can_view or health_record is None))
+    )
+    health_note_form = HealthSpecialNoteForm(
+        initial={"special_note": health_record.special_note if health_record else ""}
+    ) if can_save_health_note else None
+    health_note_token = issue_health_special_note_token(
+        actor_id=request.user.pk,
+        facility_user_id=facility_user.pk,
+        target_date=target_date,
+        health_record=health_record if can_view else None,
+    ) if can_save_health_note else None
     adoption_state = health_record_adoption_state(health_record) if can_view else None
     thresholds = health_threshold_settings() if can_view else {}
     can_confirm = can_view and can_confirm
@@ -3489,6 +3556,9 @@ def health_measurements(request, facility_user_id):
         "bulk_ineligible_reasons": bulk_ineligible_reasons,
         "form": form,
         "health_token": token,
+        "health_note_form": health_note_form,
+        "health_note_token": health_note_token,
+        "can_save_health_note": can_save_health_note,
         "message": message,
         "previous_date": target_date - timedelta(days=1),
         "next_date": target_date + timedelta(days=1),
@@ -3503,37 +3573,82 @@ def health_measurements(request, facility_user_id):
 
 @require_http_methods(["GET"])
 def water_record_list(request, facility_user_id):
-    if not _can(request, "WATER_RECORD", "view"):
-        raise PermissionDenied("水分記録を閲覧する権限がありません。")
+    can_view = _can(request, "WATER_RECORD", "view")
+    can_create = _can(request, "WATER_RECORD", "create")
+    if not (can_view or can_create):
+        raise PermissionDenied("水分記録を閲覧または作成する権限がありません。")
     facility_user = get_object_or_404(FacilityUser, pk=facility_user_id)
     if derive_facility_user_status(facility_user, timezone.localdate()) != "利用中":
         raise PermissionDenied("本日のNo.4利用可能期間外の利用者記録は表示できません。")
-    summary = water_day_summary(facility_user)
+    return render(request, "core/water_record_list.html", _water_record_page_context(
+        request, facility_user, result_code=request.GET.get("result"),
+    ))
+
+
+def _water_record_page_context(request, facility_user, *, result_code=None, entry_form=None):
+    can_view = _can(request, "WATER_RECORD", "view")
+    can_create = _can(request, "WATER_RECORD", "create")
     cup_ml = current_water_cup_ml()
+    summary = water_day_summary(facility_user) if can_view else None
     result_messages = {
         "saved": "水分1杯を記録しました。",
         "duplicate": "この送信操作は処理済みです。二重登録はしていません。",
         "cancelled": "水分記録1件を取り消しました。",
         "error": "水分記録を処理できませんでした。利用期間・換算量設定・権限を確認してください。",
+        "entry_saved": "水分記録を登録しました。",
+        "entry_duplicate": "この水分記録はすでに登録されています。",
+        "entry_error": "水分記録を保存できませんでした。内容・利用期間・設定・権限を確認してください。",
     }
-    return render(request, "core/water_record_list.html", {
+    return {
         "facility_user": facility_user,
         "today": timezone.localdate(),
         "cup_ml": cup_ml,
         "summary": summary,
-        "can_create_water": _can(request, "WATER_RECORD", "create"),
+        "can_view_water": can_view,
+        "can_create_water": can_create,
         "can_delete_water": _can(request, "WATER_RECORD", "delete"),
         "water_token": issue_water_cup_token(actor_id=request.user.pk, facility_user_id=facility_user.pk)
-        if _can(request, "WATER_RECORD", "create") and cup_ml is not None else None,
-        "result_message": result_messages.get(request.GET.get("result")),
+        if can_create and cup_ml is not None else None,
+        "water_entry_token": issue_water_entry_token(
+            actor_id=request.user.pk, facility_user_id=facility_user.pk,
+        ) if can_create else None,
+        "water_entry_form": entry_form or WaterRecordEntryForm(
+            initial={"entry_type": WaterRecordEntryForm.ENTRY_NOTE_ONLY}
+        ) if can_create else None,
+        "result_message": result_messages.get(result_code),
         "setting_message": "水分1杯の換算量が未設定または無効です。換算量を設定するまで杯数記録はできません。" if cup_ml is None else None,
-    })
+    }
 
 
 @require_POST
 def water_record_add(request, facility_user_id):
     if not _can(request, "WATER_RECORD", "create"):
         raise PermissionDenied("水分記録を作成する権限がありません。")
+    if request.POST.get("record_action") == "create_entry":
+        facility_user = get_object_or_404(FacilityUser, pk=facility_user_id)
+        if derive_facility_user_status(facility_user, timezone.localdate()) != "利用中":
+            raise PermissionDenied("本日のNo.4利用可能期間外の利用者記録は保存できません。")
+        form = WaterRecordEntryForm(request.POST)
+        result_code = "entry_error"
+        if form.is_valid():
+            try:
+                result = register_water_entry(
+                    request,
+                    facility_user_id,
+                    request.POST.get("water_entry_token", ""),
+                    entry_type=form.cleaned_data["entry_type"],
+                    cup_count=form.cleaned_data["cup_count"],
+                    drink_type=form.cleaned_data["drink_type"],
+                    special_note=form.cleaned_data["special_note"],
+                )
+                result_code = "entry_saved" if result.created else "entry_duplicate"
+                return redirect(f"/staff/water-records/{facility_user_id}/?result={result_code}")
+            except WaterRecordOperationError:
+                pass
+        return render(request, "core/water_record_list.html", _water_record_page_context(
+            request, facility_user, result_code=result_code, entry_form=form,
+        ))
+
     try:
         result = register_water_cup(request, facility_user_id, request.POST.get("water_token", ""))
         result_code = "saved" if result.created else "duplicate"

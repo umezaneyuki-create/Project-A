@@ -5678,10 +5678,12 @@ class WaterRecordViewTests(TestCase):
         )
         self.assertEqual(added.status_code, 302)
         self.assertEqual(WaterRecord.objects.count(), 1)
-        self.assertEqual(
-            self.client.get(f"/staff/water-records/{self.facility_user.pk}/").status_code,
-            403,
-        )
+        page = self.client.get(f"/staff/water-records/{self.facility_user.pk}/")
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "水分記録を入力")
+        self.assertNotContains(page, "合計")
+        self.assertNotContains(page, "最終水分")
+        self.assertNotContains(page, "1杯（200mL/杯）")
 
     def test_missing_or_invalid_setting_and_inactive_no4_period_refuse_creation(self):
         from .services.water_records import issue_water_cup_token

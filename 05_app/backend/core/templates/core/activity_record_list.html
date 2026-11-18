@@ -1,3 +1,4 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
@@ -6,7 +7,7 @@
   <title>活動記録 | Project A</title>
 </head>
 <body>
-  <main>
+  <main data-a1-voice-page="activity">
     <p><a href="{% url 'today-facility-users' %}">本日の利用者へ戻る</a></p>
     <h1>活動記録</h1>
     <form method="get">
@@ -104,5 +105,6 @@
     document.getElementById("select-all-users")?.addEventListener("click", () => userChoices.forEach(choice => { choice.checked = true; }));
     document.getElementById("clear-users")?.addEventListener("click", () => userChoices.forEach(choice => { choice.checked = false; }));
   </script>
+  <script src="{% static 'core/a1_voice_input.js' %}"></script>
 </body>
 </html>

@@ -12,10 +12,12 @@ import re
 import sys
 import tempfile
 import time
+import uuid
+import re
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Callable
@@ -43,13 +45,28 @@ MAX_OUTPUT_TOKENS = 1500
 PROMPT_VERSION = "meal-menu-ai-v1"
 SCHEMA_VERSION = "meal-menu-ai-output-v1"
 SCHEMA_NAME = "meal_menu_candidates"
+FIELD_THRESHOLDS_PERCENT = {
+    "target_date": 95,
+    "meal_type": 95,
+    "menu_content": 90,
+    "notes": 90,
+}
+REVIEW_CASES = {
+    "unreadable_or_missing_required": (
+        ("MM-AI-09", 0, "menu_content"),
+        ("MM-AI-10", 0, "menu_content"),
+        ("MM-AI-12", 0, "target_date"),
+    ),
+    "out_of_month": (("MM-AI-11", 0, "target_date"),),
+}
 MODEL_FOR_KIND = {
-    "initial": "gpt-5.6-luna",
-    "retry": "gpt-5.6-luna",
+    "initial": "gpt-6-luna",
+    "retry": "gpt-6-luna",
     "mini": "gpt-5.4-mini",
 }
 PRICES_USD_PER_MILLION = {
-    # Standard text-token rates checked against official OpenAI model pages on 2026-11-11.
+    # Standard short-context text-token rates checked against official OpenAI model pages on 2026-11-18.
+    "gpt-6-luna": {"input": Decimal("0.10"), "cached_input": Decimal("0.01"), "output": Decimal("0.50")},
     "gpt-5.6-luna": {"input": Decimal("0.20"), "cached_input": Decimal("0.02"), "output": Decimal("1.20")},
     "gpt-5.4-mini": {"input": Decimal("0.75"), "cached_input": Decimal("0.075"), "output": Decimal("4.50")},
 }
@@ -91,11 +108,37 @@ class EvaluationError(Exception):
 
 
 class ResponseFailure(EvaluationError):
-    def __init__(self, status, category, request_id=None):
-        self.status = status
-        self.category = category
-        self.request_id = request_id
-        super().__init__(f"Responses API failed: status={status}, category={category}")
+    def __init__(self, status, category="判定不能", request_id=None, error_type=None, error_code=None, error_param=None):
+        self.status = status if ((isinstance(status, int) and 100 <= status <= 599)
+                                 or (isinstance(status, str) and status in {
+            "unknown", "invalid", "refused", "incomplete"
+        })) else "unknown"
+        self.category = category if isinstance(category, str) and category in SAFE_RESPONSE_CATEGORIES else "判定不能"
+        self.request_id = _safe_diagnostic_value("request_id", request_id)
+        self.error_type = _safe_diagnostic_value("error_type", error_type)
+        self.error_code = _safe_diagnostic_value("error_code", error_code)
+        self.error_param = _safe_diagnostic_value("error_param", error_param)
+        super().__init__(f"Responses API failed: status={self.status}, category={self.category}")
+
+    def safe_diagnostics(self):
+        return {
+            "http_status": self.status,
+            "error_type": self.error_type,
+            "error_code": self.error_code,
+            "error_param": self.error_param,
+            "request_id": self.request_id,
+            "category": self.category,
+        }
+
+
+SAFE_RESPONSE_CATEGORIES = {
+    "判定不能", "認証・権限エラー", "利用制限エラー", "APIクライアントエラー", "APIサーバーエラー", "APIエラー",
+    "timeout", "TimeoutError", "ConnectionError", "ConnectionRefusedError", "RemoteDisconnected",
+    "max_output_tokens", "content_filter", "tool_call", "not_completed", "missing", "model_refusal",
+    "missing_output_text", "invalid_structured_json", "schema_mismatch", "invalid_meal_type",
+    "invalid_target_date", "invalid_menu_content", "invalid_notes", "invalid_review_fields", "invalid_response_json",
+    "missing_usage",
+}
 
 
 def _utc_now():
@@ -352,6 +395,417 @@ def score_records(expected, actual):
     return metrics, row_details
 
 
+def _nonempty(value):
+    return value is not None and _norm(str(value)) != ""
+
+
+def _percent(numerator, denominator):
+    if denominator <= 0:
+        return None
+    return round(numerator * 100.0 / denominator, 2)
+
+
+def _field_status(correct, denominator, threshold, complete):
+    if not complete or denominator <= 0:
+        return "判定不能"
+    return "合格" if correct * 100 >= threshold * denominator else "不合格"
+
+
+def _review_rate(expected_count, detected_count, complete):
+    if not complete or expected_count <= 0:
+        return None
+    return round(detected_count * 100.0 / expected_count, 2)
+
+
+def _critical_candidate_id(fixture_id, row_number, field):
+    return f"{fixture_id}:row-{row_number + 1:02d}:{field}"
+
+
+def aggregate_evaluation(results, *, review_decisions=None):
+    """Aggregate one model/attempt across the fixed 12 fixtures without network access."""
+    manifest, golden_payload = _load_fixture_data()
+    fixtures = manifest.get("fixtures", [])
+    fixture_ids = [item.get("id") for item in fixtures]
+    if len(fixtures) != 12 or len(set(fixture_ids)) != 12 or set(fixture_ids) != set(golden_payload.get("fixtures", {})):
+        raise EvaluationError("The fixed 12-fixture manifest/golden set is inconsistent.")
+
+    decisions = dict(review_decisions or {})
+    if any(value not in ("confirmed", "not_critical") for value in decisions.values()):
+        raise EvaluationError("Critical-candidate decisions must be confirmed or not_critical.")
+
+    result_by_fixture = {}
+    api_failures = []
+    for result in results:
+        fixture_id = result.get("fixture_id")
+        if fixture_id not in fixture_ids:
+            raise EvaluationError(f"Unexpected fixture result: {fixture_id}")
+        if fixture_id in result_by_fixture or fixture_id in api_failures:
+            raise EvaluationError(f"Duplicate fixture result: {fixture_id}")
+        if result.get("status", "completed") != "completed":
+            api_failures.append(fixture_id)
+            continue
+        if not isinstance(result.get("extracted_records"), list):
+            raise EvaluationError(f"Extracted records are missing or invalid: {fixture_id}")
+        result_by_fixture[fixture_id] = result
+
+    missing_fixture_ids = sorted(set(fixture_ids) - set(result_by_fixture) - set(api_failures))
+    consistent_metadata = True
+    for key in ("model", "attempt_kind", "attempt_number_for_kind"):
+        values = {row.get(key) for row in result_by_fixture.values() if row.get(key) is not None}
+        if len(values) > 1:
+            consistent_metadata = False
+    if not consistent_metadata:
+        raise EvaluationError("Results mix models or attempt numbers; summarize one comparable run only.")
+    kinds = {row.get("attempt_kind") for row in result_by_fixture.values()}
+    if len(kinds) > 1 or (kinds and next(iter(kinds)) not in MODEL_FOR_KIND):
+        raise EvaluationError("A summary must contain exactly one recognized attempt kind.")
+
+    totals = {
+        field: {"correct": 0, "incorrect": 0, "denominator": 0,
+                "not_comparable": 0, "excluded_blank": 0, "excluded_exception": 0}
+        for field in FIELD_THRESHOLDS_PERCENT
+    }
+    extra_notes = []
+    critical_candidates = []
+    missing_records = 0
+    extra_records = 0
+    review_actual_by_case = {}
+
+    for fixture_id, result in result_by_fixture.items():
+        expected = golden_payload["fixtures"][fixture_id]["records"]
+        actual = result["extracted_records"]
+        pairs, extras = _pair_records(expected, actual)
+        pair_by_expected = dict(pairs)
+        metrics, row_details = score_records(expected, actual)
+        missing_records += metrics["missing_records"]
+        extra_records += metrics["extra_records"]
+
+        lunch_rows = [index for index, row in enumerate(expected) if row.get("meal_type") == "昼食"]
+        if fixture_id == "MM-AI-08" and len(lunch_rows) != 1:
+            raise EvaluationError("The MM-AI-08 lunch-row exception no longer identifies exactly one row.")
+
+        for row_index, gold in enumerate(expected):
+            actual_index = pair_by_expected.get(row_index)
+            prediction = actual[actual_index] if actual_index is not None else None
+            needs_review = bool(prediction and prediction.get("needs_review"))
+            for field, counts in totals.items():
+                expected_value = gold.get(field)
+                predicted_value = prediction.get(field) if prediction else None
+
+                if fixture_id == "MM-AI-08" and row_index == lunch_rows[0] and field == "notes":
+                    counts["excluded_exception"] += 1
+                    continue
+                if field == "notes" and expected_value is not None and _norm(expected_value) == "":
+                    counts["excluded_blank"] += 1
+                    if _nonempty(predicted_value):
+                        extra_notes.append({
+                            "fixture_id": fixture_id,
+                            "row_number": row_index + 1,
+                            "meal_type": gold.get("meal_type"),
+                            "actual": predicted_value,
+                            "reason": "原本・goldenの備考が空欄ですが、AI出力に備考があります。",
+                        })
+                    continue
+                if expected_value is None:
+                    counts["not_comparable"] += 1
+                    is_wrong = _nonempty(predicted_value)
+                else:
+                    counts["denominator"] += 1
+                    is_wrong = _norm(expected_value) != _norm(predicted_value)
+                    if is_wrong:
+                        counts["incorrect"] += 1
+                    else:
+                        counts["correct"] += 1
+
+                if field in ("target_date", "meal_type", "menu_content") and is_wrong and _nonempty(predicted_value) and not needs_review:
+                    candidate_id = _critical_candidate_id(fixture_id, row_index, field)
+                    critical_candidates.append({
+                        "candidate_id": candidate_id,
+                        "fixture_id": fixture_id,
+                        "row_number": row_index + 1,
+                        "field": field,
+                        "expected": expected_value,
+                        "actual": predicted_value,
+                        "needs_review": False,
+                        "review_disposition": decisions.get(candidate_id, "pending"),
+                    })
+
+        for extra_index in extras:
+            row = actual[extra_index]
+            if not bool(row.get("needs_review")) and any(_nonempty(row.get(field)) for field in ("target_date", "meal_type", "menu_content")):
+                candidate_id = f"{fixture_id}:extra-{extra_index + 1:02d}:record"
+                critical_candidates.append({
+                    "candidate_id": candidate_id,
+                    "fixture_id": fixture_id,
+                    "row_number": None,
+                    "field": "unmatched_record",
+                    "expected": None,
+                    "actual": {key: row.get(key) for key in ("target_date", "meal_type", "menu_content")},
+                    "needs_review": False,
+                    "review_disposition": decisions.get(candidate_id, "pending"),
+                })
+
+    known_candidate_ids = {candidate["candidate_id"] for candidate in critical_candidates}
+    unknown_decisions = sorted(set(decisions) - known_candidate_ids)
+    if unknown_decisions:
+        raise EvaluationError(f"Review decisions reference unknown candidates: {', '.join(unknown_decisions)}")
+
+    for group, cases in REVIEW_CASES.items():
+        case_results = []
+        for fixture_id, row_index, field in cases:
+            gold_rows = golden_payload["fixtures"][fixture_id]["records"]
+            if row_index >= len(gold_rows) or not gold_rows[row_index].get("needs_review"):
+                raise EvaluationError(f"The approved review case no longer matches golden data: {fixture_id}")
+            if group == "unreadable_or_missing_required" and gold_rows[row_index].get(field) is not None:
+                raise EvaluationError(f"The approved unreadable/missing field no longer matches golden data: {fixture_id}")
+            if group == "out_of_month" and gold_rows[row_index].get("target_date") != "2026-11-30":
+                raise EvaluationError("The MM-AI-11 out-of-month review case no longer matches golden data.")
+            result = result_by_fixture.get(fixture_id)
+            if result is None:
+                case_results.append({"fixture_id": fixture_id, "field": field, "detected": None})
+                continue
+            detail = next((item for item in row_details_by_fixture(result, golden_payload, fixture_id)
+                           if item["expected_index"] == row_index), None)
+            actual_index = detail["actual_index"] if detail else None
+            prediction = result["extracted_records"][actual_index] if actual_index is not None else None
+            case_results.append({
+                "fixture_id": fixture_id,
+                "field": field,
+                "detected": bool(prediction and prediction.get("needs_review")),
+            })
+        evaluated = [item for item in case_results if item["detected"] is not None]
+        detected_count = sum(item["detected"] is True for item in evaluated)
+        missed_count = sum(item["detected"] is False for item in evaluated)
+        complete = len(evaluated) == len(cases)
+        review_actual_by_case[group] = {
+            "expected_count": len(cases),
+            "evaluated_count": len(evaluated),
+            "detected_count": detected_count,
+            "missed_count": missed_count,
+            "detection_rate_percent": _review_rate(len(cases), detected_count, complete),
+            "status": "判定不能" if not complete else ("合格" if missed_count == 0 else "不合格"),
+            "cases": case_results,
+        }
+
+    if missing_fixture_ids or api_failures:
+        complete_results = False
+    else:
+        complete_results = len(result_by_fixture) == 12
+
+    field_summary = {}
+    for field, counts in totals.items():
+        denominator = counts["denominator"]
+        accuracy = _percent(counts["correct"], denominator)
+        status = _field_status(counts["correct"], denominator, FIELD_THRESHOLDS_PERCENT[field], complete_results)
+        field_summary[field] = {
+            **counts,
+            "accuracy_percent": accuracy,
+            "threshold_percent": FIELD_THRESHOLDS_PERCENT[field],
+            "status": status,
+        }
+
+    confirmed = [row for row in critical_candidates if row["review_disposition"] == "confirmed"]
+    dismissed = [row for row in critical_candidates if row["review_disposition"] == "not_critical"]
+    pending = [row for row in critical_candidates if row["review_disposition"] == "pending"]
+    critical_summary = {
+        "candidate_count": len(critical_candidates),
+        "confirmed_critical_count": len(confirmed),
+        "dismissed_after_review_count": len(dismissed),
+        "pending_review_count": len(pending),
+        "status": ("判定不能" if not complete_results else
+                   "不合格" if confirmed else "要確認" if pending else "合格"),
+        "candidates": critical_candidates,
+    }
+
+    statuses = [item["status"] for item in field_summary.values()]
+    statuses += [item["status"] for item in review_actual_by_case.values()]
+    if not complete_results or "判定不能" in statuses:
+        overall_status = "判定不能"
+    elif "不合格" in statuses or confirmed:
+        overall_status = "不合格"
+    elif pending or extra_notes:
+        overall_status = "要確認"
+    else:
+        overall_status = "合格"
+
+    selected_metadata = next(iter(result_by_fixture.values()), {})
+    attempt_kind = selected_metadata.get("attempt_kind")
+    evaluation_class = "formal_initial" if attempt_kind == "initial" else "recovery_reference"
+    reported_status = overall_status if evaluation_class == "formal_initial" else "参考評価（正式合否対象外）"
+    reference_observation = {
+        "合格": "thresholds_met",
+        "不合格": "thresholds_not_met",
+        "要確認": "human_review_pending",
+        "判定不能": "incomplete",
+    }.get(overall_status) if evaluation_class == "recovery_reference" else None
+    return {
+        "status": reported_status,
+        "reference_threshold_observation": reference_observation,
+        "evaluation_class": evaluation_class,
+        "fixture_count_expected": 12,
+        "fixture_count_evaluated": len(result_by_fixture),
+        "missing_fixture_ids": missing_fixture_ids,
+        "api_failure_fixture_ids": sorted(api_failures),
+        "model": selected_metadata.get("model"),
+        "attempt_kind": attempt_kind,
+        "attempt_number_for_kind": selected_metadata.get("attempt_number_for_kind"),
+        "fields": field_summary,
+        "review_detection": review_actual_by_case,
+        "critical_hallucinations": critical_summary,
+        "extra_notes_from_blank_source": extra_notes,
+        "record_counts": {
+            "missing_records": missing_records,
+            "extra_records": extra_records,
+        },
+        "review_decision_values": {"confirmed": "人が重大な根拠なし生成と確認", "not_critical": "人が重大誤生成には該当しないと確認"},
+        "network_used_by_summary": False,
+        "database_used_by_summary": False,
+    }
+
+
+def aggregate_recovery_reference_evaluation(results, *, retry_attempt_number, review_decisions=None):
+    """Aggregate MM-AI-01 retry + MM-AI-02..12 initial as nonformal reference only."""
+    if retry_attempt_number not in (1, 2):
+        raise EvaluationError("The recovery reference retry number must be explicitly selected as 1 or 2.")
+    manifest, _gold = _load_fixture_data()
+    fixture_ids = [item["id"] for item in manifest.get("fixtures", [])]
+    if len(fixture_ids) != 12 or len(set(fixture_ids)) != 12:
+        raise EvaluationError("The fixed 12-fixture manifest is inconsistent.")
+    expected_ids = set(fixture_ids)
+    by_fixture = {}
+    for result in results:
+        fixture_id = result.get("fixture_id")
+        if fixture_id not in expected_ids:
+            raise EvaluationError(f"Unexpected fixture result: {fixture_id}")
+        if fixture_id in by_fixture:
+            raise EvaluationError(f"Duplicate fixture result: {fixture_id}")
+        expected_kind = "retry" if fixture_id == "MM-AI-01" else "initial"
+        expected_attempt_number = retry_attempt_number if fixture_id == "MM-AI-01" else 1
+        if result.get("status") != "completed" or not isinstance(result.get("extracted_records"), list):
+            raise EvaluationError(f"A failed or incomplete result cannot be included: {fixture_id}")
+        if result.get("model") != MODEL_FOR_KIND["initial"]:
+            raise EvaluationError(f"Recovery reference model mismatch: {fixture_id}")
+        if result.get("attempt_kind") != expected_kind or result.get("attempt_number_for_kind") != expected_attempt_number:
+            raise EvaluationError(f"Recovery reference attempt assignment mismatch: {fixture_id}")
+        by_fixture[fixture_id] = result
+
+    missing = expected_ids - set(by_fixture)
+    if missing or len(by_fixture) != 12:
+        raise EvaluationError(f"Recovery reference requires exactly one result for all 12 fixtures; missing: {', '.join(sorted(missing))}")
+
+    # Reuse DEC-196 scoring only after validating the approved mixed-source mapping.
+    normalized_results = []
+    attempt_sources = []
+    for fixture_id in fixture_ids:
+        source = by_fixture[fixture_id]
+        normalized = dict(source)
+        normalized["attempt_kind"] = "initial"
+        normalized["attempt_number_for_kind"] = 1
+        normalized_results.append(normalized)
+        attempt_sources.append({
+            "fixture_id": fixture_id,
+            "model": source["model"],
+            "attempt_kind": source["attempt_kind"],
+            "attempt_number_for_kind": source["attempt_number_for_kind"],
+        })
+    summary = aggregate_evaluation(normalized_results, review_decisions=review_decisions)
+    status_labels = {"合格": "thresholds_met", "不合格": "thresholds_not_met",
+                     "要確認": "human_review_pending", "判定不能": "incomplete"}
+    observation = status_labels.get(summary["status"], "incomplete")
+    for field in summary["fields"].values():
+        field["status"] = status_labels.get(field["status"], "incomplete")
+    for group in summary["review_detection"].values():
+        group["status"] = status_labels.get(group["status"], "incomplete")
+    summary["critical_hallucinations"]["status"] = status_labels.get(
+        summary["critical_hallucinations"]["status"], "incomplete"
+    )
+    summary.update({
+        "status": "障害回復後の参考評価（正式合否対象外）",
+        "evaluation_class": "recovery_reference",
+        "reference_threshold_observation": observation,
+        "attempt_kind": "mixed_recovery_reference",
+        "attempt_number_for_kind": None,
+        "retry_attempt_number": retry_attempt_number,
+        "attempt_sources": attempt_sources,
+        "network_used_by_summary": False,
+        "database_used_by_summary": False,
+    })
+    return summary
+
+
+def row_details_by_fixture(result, golden_payload, fixture_id):
+    expected = golden_payload["fixtures"][fixture_id]["records"]
+    return score_records(expected, result["extracted_records"])[1]
+
+
+def load_saved_results(*, attempt_kind, attempt_number, now=None):
+    if attempt_kind not in MODEL_FOR_KIND:
+        raise EvaluationError("Unknown attempt kind for summary.")
+    if attempt_number < 1 or attempt_number > 2 or (attempt_kind != "retry" and attempt_number != 1):
+        raise EvaluationError("The requested attempt number is not valid for this attempt kind.")
+    month_dir = RESULTS_DIR / _month_key(now)
+    manifest, _gold = _load_fixture_data()
+    model = MODEL_FOR_KIND[attempt_kind]
+    results = []
+    for fixture in manifest["fixtures"]:
+        path = month_dir / f"{fixture['id']}-{model}-{attempt_kind}-{attempt_number:02d}.json"
+        if not path.is_file():
+            continue
+        try:
+            result = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EvaluationError(f"Saved result is unreadable: {fixture['id']}") from exc
+        if result.get("fixture_id") != fixture["id"] or result.get("model") != model:
+            raise EvaluationError(f"Saved result identity does not match its filename: {fixture['id']}")
+        result.setdefault("attempt_kind", attempt_kind)
+        result.setdefault("attempt_number_for_kind", attempt_number)
+        results.append(result)
+    return results
+
+
+def load_recovery_reference_results(*, retry_attempt_number, now=None):
+    """Load only MM-AI-01's selected retry and MM-AI-02..12 initial-01 results."""
+    if retry_attempt_number not in (1, 2):
+        raise EvaluationError("The recovery reference retry number must be explicitly selected as 1 or 2.")
+    month_dir = RESULTS_DIR / _month_key(now)
+    manifest, _gold = _load_fixture_data()
+    model = MODEL_FOR_KIND["initial"]
+    results = []
+    for fixture in manifest["fixtures"]:
+        fixture_id = fixture["id"]
+        attempt_kind = "retry" if fixture_id == "MM-AI-01" else "initial"
+        attempt_number = retry_attempt_number if fixture_id == "MM-AI-01" else 1
+        result_path = month_dir / f"{fixture_id}-{model}-{attempt_kind}-{attempt_number:02d}.json"
+        if not result_path.is_file():
+            raise EvaluationError(f"Required recovery reference result is missing: {fixture_id} ({attempt_kind}-{attempt_number:02d}).")
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EvaluationError(f"Saved recovery reference result is unreadable: {fixture_id}") from exc
+        if (result.get("fixture_id") != fixture_id or result.get("model") != model
+                or result.get("attempt_kind") != attempt_kind
+                or result.get("attempt_number_for_kind") != attempt_number
+                or result.get("status") != "completed"
+                or not isinstance(result.get("extracted_records"), list)):
+            raise EvaluationError(f"Saved recovery reference result identity/status mismatch: {fixture_id}")
+        results.append(result)
+    return results
+
+
+def parse_review_decisions(values):
+    decisions = {}
+    for value in values:
+        if "=" not in value:
+            raise EvaluationError("Use --review-candidate CANDIDATE_ID=confirmed|not_critical.")
+        candidate_id, disposition = value.rsplit("=", 1)
+        if not candidate_id or disposition not in ("confirmed", "not_critical"):
+            raise EvaluationError("Use --review-candidate CANDIDATE_ID=confirmed|not_critical.")
+        if candidate_id in decisions:
+            raise EvaluationError(f"Duplicate review decision: {candidate_id}")
+        decisions[candidate_id] = disposition
+    return decisions
+
+
 def _ledger_path(now=None):
     return RESULTS_DIR / f"usage-{_month_key(now)}.json"
 
@@ -362,6 +816,7 @@ def _default_ledger(now=None):
         "request_count": 0,
         "estimated_usd": "0",
         "estimated_since_dashboard_check_usd": "0",
+        "provisional_reserved_usd_total": "0",
         "dashboard_baseline_usd": "0",
         "last_usage_checked_at": None,
         "unknown_spend": False,
@@ -378,11 +833,27 @@ def _read_ledger(path, now=None):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise EvaluationError("Usage ledger is unreadable; stopping without an API call.") from exc
+    if data.get("month_utc") != month and data.get("unknown_spend"):
+        raise EvaluationError("An earlier month still has unverified spend. Reconcile that ledger before any API call.")
     if data.get("month_utc") != month:
         return _default_ledger(now)
     if data.get("unknown_spend"):
         raise EvaluationError("A previous request has unverified spend. Reconcile it in the Usage dashboard before continuing.")
     return data
+
+
+def _assert_no_unresolved_ledgers(current_path):
+    for path in RESULTS_DIR.glob("usage-????-??.json"):
+        if path == current_path:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EvaluationError("A prior Usage ledger is unreadable; stopping without an API call.") from exc
+        if not isinstance(data, dict):
+            raise EvaluationError("A prior Usage ledger is invalid; stopping without an API call.")
+        if data.get("unknown_spend"):
+            raise EvaluationError("A prior month has unverified spend. Reconcile it before any API call.")
 
 
 def _write_json_atomic(path, data):
@@ -449,13 +920,245 @@ def _dashboard_spend(ledger, platform_mtd, checked_at):
     return conservative
 
 
-def _extract_api_error_category(body):
+def _parse_utc(value, label):
+    if not isinstance(value, str) or not value:
+        raise EvaluationError(f"{label} must be an ISO-8601 UTC timestamp.")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise EvaluationError(f"{label} must be an ISO-8601 UTC timestamp.") from exc
+    if parsed.tzinfo is None or parsed.utcoffset().total_seconds() != 0:
+        raise EvaluationError(f"{label} must include a UTC offset.")
+    return parsed.astimezone(timezone.utc)
+
+
+def _load_recovery_ledger(path):
+    try:
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise EvaluationError("Usage ledger is unreadable; recovery stopped.") from exc
+    expected_month = path.stem.removeprefix("usage-")
+    if not isinstance(ledger, dict) or ledger.get("month_utc") != expected_month:
+        raise EvaluationError("Usage ledger identity is inconsistent; recovery stopped.")
+    if not ledger.get("unknown_spend"):
+        raise EvaluationError("No unresolved unknown-spend ledger exists.")
+    return ledger
+
+
+def _find_unknown_request(ledger, fixture_id, attempt_kind):
+    matches = [row for row in ledger.get("request_records", [])
+               if row.get("fixture_id") == fixture_id and row.get("attempt_kind") == attempt_kind
+               and row.get("status") == "unknown_spend"]
+    if len(matches) != 1:
+        raise EvaluationError("Recovery must identify exactly one preserved failed request.")
+    request = matches[0]
+    fingerprint = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(",", ":"),
+                                                  ensure_ascii=True).encode("ascii")).hexdigest()
+    return request, fingerprint
+
+
+def append_usage_checkpoint(*, fixture_id, attempt_kind, failure_at_utc, platform_mtd,
+                            checked_at_utc, now=None):
+    """Append a manual Usage observation to the local ledger; performs no network access."""
+    failed_at = _parse_utc(failure_at_utc, "--failure-at-utc")
+    checked_at = _parse_utc(checked_at_utc, "--checked-at-utc")
+    if checked_at > _utc_now() + timedelta(seconds=60):
+        raise EvaluationError("A Usage check time cannot be in the future.")
+    if checked_at < failed_at + timedelta(hours=24):
+        raise EvaluationError("A Usage reconciliation check must be at least 24 hours after the failed request.")
+    try:
+        amount = _money(platform_mtd)
+    except Exception as exc:
+        raise EvaluationError("--platform-mtd-usd must be a nonnegative decimal USD amount.") from exc
+    if amount < 0:
+        raise EvaluationError("--platform-mtd-usd must be a nonnegative decimal USD amount.")
+    path = _ledger_path(failed_at)
+    with _ledger_lock(path):
+        ledger = _load_recovery_ledger(path)
+        request, fingerprint = _find_unknown_request(ledger, fixture_id, attempt_kind)
+        events = ledger.setdefault("reconciliation_events", [])
+        existing = [event for event in events if event.get("request_fingerprint") == fingerprint
+                    and event.get("event_type") == "usage_check"]
+        if existing and checked_at <= max(_parse_utc(event["checked_at_utc"], "stored check time") for event in existing):
+            raise EvaluationError("The next Usage check must occur at a later time than the prior check.")
+        if request.get("failed_at_utc"):
+            stored_failure = _parse_utc(request["failed_at_utc"], "stored failure time")
+            if stored_failure != failed_at:
+                raise EvaluationError("The supplied failure time does not match the preserved request record.")
+        event = {
+            "event_type": "usage_check",
+            "request_fingerprint": fingerprint,
+            "fixture_id": fixture_id,
+            "attempt_kind": attempt_kind,
+            "attempt_id": request.get("attempt_id") or f"legacy-{fingerprint[:16]}",
+            "model": request.get("model"),
+            "failure_at_utc": failed_at.isoformat(),
+            "checked_at_utc": checked_at.isoformat(),
+            "platform_mtd_usd": str(amount),
+            "provisional_reserved_usd": request.get("reserved_estimate_usd"),
+            "request_id": request.get("request_id"),
+            "status": "observed_only",
+        }
+        events.append(event)
+        _write_json_atomic(path, ledger)
+    return event
+
+
+def record_unattributed_spend_hold(*, fixture_id, attempt_kind, failure_at_utc, now=None):
+    """Append the unresolved-cost limitation while preserving the stop and provisional reserve."""
+    failed_at = _parse_utc(failure_at_utc, "--failure-at-utc")
+    path = _ledger_path(failed_at)
+    with _ledger_lock(path):
+        ledger = _load_recovery_ledger(path)
+        request, fingerprint = _find_unknown_request(ledger, fixture_id, attempt_kind)
+        checks = sorted((event for event in ledger.get("reconciliation_events", [])
+                         if event.get("request_fingerprint") == fingerprint
+                         and event.get("event_type") == "usage_check"),
+                        key=lambda event: _parse_utc(event["checked_at_utc"], "stored check time"))
+        if len(checks) < 2:
+            raise EvaluationError("Two separate Usage checks are required before recording an attribution limit.")
+        ledger.setdefault("reconciliation_events", []).append({
+            "event_type": "unattributed_cost_hold",
+            "request_fingerprint": fingerprint,
+            "fixture_id": fixture_id,
+            "attempt_kind": attempt_kind,
+            "attempt_id": request.get("attempt_id") or f"legacy-{fingerprint[:16]}",
+            "model": request.get("model"),
+            "failure_at_utc": failed_at.isoformat(),
+            "first_check_at_utc": checks[0]["checked_at_utc"],
+            "latest_check_at_utc": checks[-1]["checked_at_utc"],
+            "observed_monthly_amounts_usd": [check.get("platform_mtd_usd") for check in checks],
+            "provisional_reserved_usd": request.get("provisional_reserved_usd", request.get("reserved_estimate_usd")),
+            "status": "held_cost_not_individually_attributable",
+            "api_requests": 0,
+        })
+        _write_json_atomic(path, ledger)
+    return ledger["reconciliation_events"][-1]
+
+
+def release_unknown_spend(*, fixture_id, attempt_kind, failure_at_utc, recovery_approved_at_utc,
+                          confirmed_request_cost_usd, attribution_reference, now=None):
+    """Release the local stop only with two delayed checks, attributable cost, and explicit approval."""
+    failed_at = _parse_utc(failure_at_utc, "--failure-at-utc")
+    approved_at = _parse_utc(recovery_approved_at_utc, "--recovery-approved-at-utc")
+    if approved_at > _utc_now() + timedelta(seconds=60):
+        raise EvaluationError("Recovery approval time cannot be in the future.")
+    try:
+        confirmed_cost = _money(confirmed_request_cost_usd)
+    except Exception as exc:
+        raise EvaluationError("--confirmed-request-cost-usd must be a nonnegative decimal USD amount.") from exc
+    if confirmed_cost < 0:
+        raise EvaluationError("--confirmed-request-cost-usd must be a nonnegative decimal USD amount.")
+    if not isinstance(attribution_reference, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", attribution_reference):
+        raise EvaluationError("A safe, nonsecret attribution reference is required to release unknown spend.")
+
+    path = _ledger_path(failed_at)
+    with _ledger_lock(path):
+        ledger = _load_recovery_ledger(path)
+        request, fingerprint = _find_unknown_request(ledger, fixture_id, attempt_kind)
+        if request.get("failed_at_utc") and _parse_utc(request["failed_at_utc"], "stored failure time") != failed_at:
+            raise EvaluationError("The supplied failure time does not match the preserved request record.")
+        events = ledger.setdefault("reconciliation_events", [])
+        checks = sorted((event for event in events if event.get("request_fingerprint") == fingerprint
+                         and event.get("event_type") == "usage_check"),
+                        key=lambda event: _parse_utc(event["checked_at_utc"], "stored check time"))
+        if len(checks) < 2:
+            raise EvaluationError("Two separate Usage checks are required before recovery.")
+        first_at = _parse_utc(checks[0]["checked_at_utc"], "stored check time")
+        last_at = _parse_utc(checks[-1]["checked_at_utc"], "stored check time")
+        if first_at < failed_at + timedelta(hours=24) or last_at <= first_at:
+            raise EvaluationError("The required 24-hour delay and a later independent check are not satisfied.")
+        if approved_at < last_at:
+            raise EvaluationError("Explicit recovery approval must be recorded after the latest Usage check.")
+        if (datetime.now(timezone.utc) - last_at).total_seconds() > 600:
+            raise EvaluationError("The latest Usage check is older than 10 minutes; record a new offline check first.")
+        if checks[-1].get("platform_mtd_usd") != checks[-2].get("platform_mtd_usd"):
+            raise EvaluationError("Usage changed between checks; individual request cost cannot be safely attributed.")
+        if any(event.get("event_type") == "recovery_approved" and event.get("request_fingerprint") == fingerprint
+               for event in events):
+            raise EvaluationError("This failed request already has a recovery record.")
+
+        reserved = _money(request.get("reserved_estimate_usd", "0"))
+        resolution = {
+            "event_type": "recovery_approved",
+            "request_fingerprint": fingerprint,
+            "fixture_id": fixture_id,
+            "attempt_kind": attempt_kind,
+            "attempt_id": request.get("attempt_id") or f"legacy-{fingerprint[:16]}",
+            "model": request.get("model"),
+            "failure_at_utc": failed_at.isoformat(),
+            "first_check_at_utc": first_at.isoformat(),
+            "latest_check_at_utc": last_at.isoformat(),
+            "platform_mtd_usd": checks[-1]["platform_mtd_usd"],
+            "confirmed_request_cost_usd": str(confirmed_cost),
+            "attribution_reference": attribution_reference,
+            "recovery_approved_at_utc": approved_at.isoformat(),
+            "provisional_reserved_usd": str(reserved),
+            "status": "resolved_attributed_cost",
+            "api_requests": 0,
+        }
+        events.append(resolution)
+        ledger["unknown_spend"] = False
+        ledger["provisional_reserved_usd_total"] = "0"
+        ledger["dashboard_baseline_usd"] = str(max(_money(checks[-1]["platform_mtd_usd"]),
+                                                       _money(ledger.get("dashboard_baseline_usd", "0"))))
+        # Keep the explicitly attributed charge in the local spend guard until a later dashboard check.
+        ledger["estimated_since_dashboard_check_usd"] = str(confirmed_cost)
+        ledger["estimated_usd"] = str(_money(Decimal(ledger.get("estimated_usd", "0")) + confirmed_cost))
+        ledger["last_usage_checked_at"] = last_at.isoformat()
+        _write_json_atomic(path, ledger)
+    return resolution
+
+
+_SAFE_DIAGNOSTIC_PATTERNS = {
+    "error_type": re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z"),
+    "error_code": re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z"),
+    "error_param": re.compile(r"[A-Za-z0-9_.:\-\[\]]{1,128}\Z"),
+    "request_id": re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z"),
+}
+
+
+def _safe_diagnostic_value(name, value):
+    if not isinstance(value, str) or not _SAFE_DIAGNOSTIC_PATTERNS[name].fullmatch(value):
+        return None
+    return value
+
+
+def _classify_api_error(status, error):
+    if not isinstance(error, dict):
+        return "判定不能"
+    if status in (401, 403):
+        return "認証・権限エラー"
+    if status == 429:
+        return "利用制限エラー"
+    if 400 <= status < 500:
+        return "APIクライアントエラー"
+    if status >= 500:
+        return "APIサーバーエラー"
+    if error.get("type") or error.get("code"):
+        return "APIエラー"
+    return "判定不能"
+
+
+def _extract_api_error_details(body, status, request_id=None):
+    details = {
+        "category": "判定不能",
+        "error_type": None,
+        "error_code": None,
+        "error_param": None,
+        "request_id": _safe_diagnostic_value("request_id", request_id),
+    }
     try:
         value = json.loads(body.decode("utf-8"))
-        error = value.get("error") or {}
-        return str(error.get("code") or error.get("type") or "api_error")[:80]
-    except Exception:
-        return "api_error"
+        error = value.get("error") if isinstance(value, dict) else None
+        if isinstance(error, dict):
+            details["error_type"] = _safe_diagnostic_value("error_type", error.get("type"))
+            details["error_code"] = _safe_diagnostic_value("error_code", error.get("code"))
+            details["error_param"] = _safe_diagnostic_value("error_param", error.get("param"))
+            details["category"] = _classify_api_error(status, error)
+    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, TypeError):
+        pass
+    return details
 
 
 def send_request(body, *, api_key, project_id, opener: Callable = urllib.request.urlopen):
@@ -479,14 +1182,20 @@ def send_request(body, *, api_key, project_id, opener: Callable = urllib.request
             response_bytes = response.read()
             headers = response.headers
         parsed = json.loads(response_bytes.decode("utf-8"))
-        return parsed, headers.get("x-request-id"), int((time.monotonic() - started) * 1000)
+        return parsed, _safe_diagnostic_value("request_id", headers.get("x-request-id")), int((time.monotonic() - started) * 1000)
     except urllib.error.HTTPError as exc:
-        category = _extract_api_error_category(exc.read(8192))
-        raise ResponseFailure(exc.code, category, exc.headers.get("x-request-id")) from None
+        headers = getattr(exc, "headers", None) or {}
+        try:
+            error_body = exc.read(8192)
+        finally:
+            exc.close()
+        details = _extract_api_error_details(error_body, exc.code, headers.get("x-request-id"))
+        raise ResponseFailure(exc.code, **details) from None
     except urllib.error.URLError as exc:
         # Do not retry. The request might have reached OpenAI before the connection failed.
         reason = type(exc.reason).__name__ if exc.reason is not None else "network_error"
-        raise ResponseFailure("unknown", reason) from None
+        safe_reason = reason if re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", reason) else "判定不能"
+        raise ResponseFailure("unknown", safe_reason) from None
     except TimeoutError:
         raise ResponseFailure("unknown", "timeout") from None
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -516,6 +1225,7 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
         raise EvaluationError("Privacy/request-shape guard failed; no API call made.")
     ledger_path = _ledger_path(now)
     with _ledger_lock(ledger_path):
+        _assert_no_unresolved_ledgers(ledger_path)
         ledger = _read_ledger(ledger_path, now)
         _check_attempt_rules(ledger, fixture_id, attempt_kind)
         effective_spend = _dashboard_spend(ledger, platform_mtd, checked_at)
@@ -531,15 +1241,22 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
 
         attempt_number = ledger["fixture_attempts"][fixture_id][attempt_kind]
         request_record = {
+            "attempt_id": uuid.uuid4().hex,
             "fixture_id": fixture_id,
             "attempt_kind": attempt_kind,
             "model": model,
             "reserved_estimate_usd": str(reserve),
+            "provisional_reserved_usd": str(reserve),
             "checked_at_utc": checked_at.isoformat(),
             "status": "in_progress",
         }
         ledger["request_count"] += 1
         ledger["request_records"].append(request_record)
+        ledger["unknown_spend"] = True
+        ledger["provisional_reserved_usd_total"] = str(sum(
+            (Decimal(item.get("provisional_reserved_usd", "0")) for item in ledger["request_records"]
+             if item.get("status") in ("in_progress", "unknown_spend")), Decimal("0")
+        ))
         _write_json_atomic(ledger_path, ledger)
         try:
             response, request_id, elapsed_ms = send_request(body, api_key=api_key, project_id=project_id, opener=opener)
@@ -551,7 +1268,14 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
             metrics, row_details = score_records(gold["records"], records)
         except Exception as exc:
             ledger["unknown_spend"] = True
-            request_record.update({"status": "unknown_spend", "error_type": type(exc).__name__})
+            request_record.update({
+                "status": "unknown_spend",
+                "failed_at_utc": _utc_now().isoformat(),
+                "error_type": type(exc).__name__,
+                "category": "判定不能",
+            })
+            if isinstance(exc, ResponseFailure):
+                request_record.update(exc.safe_diagnostics())
             _write_json_atomic(ledger_path, ledger)
             if isinstance(exc, EvaluationError):
                 raise
@@ -561,6 +1285,8 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
         ledger["estimated_since_dashboard_check_usd"] = str(
             Decimal(ledger.get("estimated_since_dashboard_check_usd", "0")) + actual_estimate
         )
+        ledger["unknown_spend"] = False
+        ledger["provisional_reserved_usd_total"] = "0"
         request_record.update({
             "status": "completed",
             "response_id": response.get("id"),
@@ -575,6 +1301,8 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
         request_record["local_warning_reached"] = total_after >= LOCAL_WARNING_USD
         _write_json_atomic(ledger_path, ledger)
         result = {
+            "status": "completed",
+            "evaluation_class": "formal_initial" if attempt_kind == "initial" else "recovery_reference",
             "fixture_id": fixture_id,
             "fixture_filename": fixture["filename"],
             "model": model,
@@ -615,16 +1343,20 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
 def preflight_summary():
     manifest, _gold = _load_fixture_data()
     total_bytes = sum(item["size_bytes"] for item in manifest["fixtures"])
-    luna_reserve = sum(estimate_worst_case_usd("gpt-5.6-luna", item["size_bytes"])[0] for item in manifest["fixtures"])
-    mini_reserve = sum(estimate_worst_case_usd("gpt-5.4-mini", item["size_bytes"])[0] for item in manifest["fixtures"])
+    initial_model = MODEL_FOR_KIND["initial"]
+    comparison_model = MODEL_FOR_KIND["mini"]
+    initial_reserve = sum(estimate_worst_case_usd(initial_model, item["size_bytes"])[0] for item in manifest["fixtures"])
+    comparison_reserve = sum(estimate_worst_case_usd(comparison_model, item["size_bytes"])[0] for item in manifest["fixtures"])
     return {
         "fixture_count": len(manifest["fixtures"]),
         "category_counts": manifest["category_counts"],
         "total_bytes": total_bytes,
         "max_file_bytes": max(item["size_bytes"] for item in manifest["fixtures"]),
         "pdf_max_pages": max(item["page_count"] or 0 for item in manifest["fixtures"]),
-        "luna_first_pass_worst_case_reserve_usd": str(_money(luna_reserve)),
-        "mini_all_fixtures_worst_case_reserve_usd": str(_money(mini_reserve)),
+        "initial_model": initial_model,
+        "initial_model_first_pass_worst_case_reserve_usd": str(_money(initial_reserve)),
+        "comparison_model": comparison_model,
+        "comparison_model_all_fixtures_worst_case_reserve_usd": str(_money(comparison_reserve)),
         "network_used": False,
         "api_requests": 0,
     }
@@ -633,15 +1365,108 @@ def preflight_summary():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", help="Send exactly one paid Responses API request. Default mode is offline.")
+    parser.add_argument("--summarize", action="store_true", help="Aggregate saved fixture results offline; never sends an API request.")
+    parser.add_argument("--recovery-reference", action="store_true",
+                        help="Summarize MM-AI-01 retry plus MM-AI-02..12 initial results as nonformal reference only.")
+    parser.add_argument("--reference-retry-number", type=int, choices=(1, 2),
+                        help="Explicit MM-AI-01 retry number for --recovery-reference.")
+    parser.add_argument("--reconcile-check", action="store_true", help="Append one manually observed Usage checkpoint; offline only.")
+    parser.add_argument("--record-unattributed-hold", action="store_true", help="Record that the failed request cost cannot be attributed; keeps the API stop.")
+    parser.add_argument("--release-unknown-spend", action="store_true", help="Record an approved offline reconciliation; never sends an API request.")
     parser.add_argument("--fixture-id", help="One fixed fixture ID; required for an explicit single-request run.")
     parser.add_argument("--attempt-kind", choices=tuple(MODEL_FOR_KIND), default="initial")
+    parser.add_argument("--summary-attempt-number", type=int, choices=(1, 2), default=1,
+                        help="Which saved retry round to summarize (initial and mini only allow 1).")
+    parser.add_argument("--review-candidate", action="append", default=[],
+                        help="Human disposition: CANDIDATE_ID=confirmed or CANDIDATE_ID=not_critical; repeat as needed.")
     parser.add_argument("--reason", help="Required explanation for a retry or Mini comparison.")
     parser.add_argument("--platform-mtd-usd", help="Current project month-to-date spend read from the Usage dashboard.")
     parser.add_argument("--usage-checked-at", help="UTC ISO-8601 timestamp for that dashboard check.")
+    parser.add_argument("--failure-at-utc", help="UTC timestamp of the failed request being reconciled.")
+    parser.add_argument("--checked-at-utc", help="UTC timestamp of this manually observed Usage check.")
+    parser.add_argument("--recovery-approved-at-utc", help="UTC timestamp of explicit user recovery approval.")
+    parser.add_argument("--confirmed-request-cost-usd", help="Exact request cost attributable from platform evidence.")
+    parser.add_argument("--attribution-reference", help="Nonsecret reference to the evidence for the exact request cost.")
     parser.add_argument("--budget-hard-limit-verified", action="store_true", help="Assert the dedicated project has $5/month and Enforce a hard limit enabled.")
     parser.add_argument("--model-access-verified", action="store_true", help="Assert the dedicated project currently permits the requested model.")
     args = parser.parse_args(argv)
     try:
+        if args.summarize and args.execute:
+            raise EvaluationError("--summarize and --execute cannot be combined.")
+        if args.reference_retry_number is not None and not args.recovery_reference:
+            raise EvaluationError("--reference-retry-number is only valid with --recovery-reference.")
+        if args.recovery_reference and not args.summarize:
+            raise EvaluationError("--recovery-reference requires offline --summarize mode.")
+        recovery_modes = (args.reconcile_check, args.record_unattributed_hold, args.release_unknown_spend)
+        if any(recovery_modes):
+            if sum(bool(mode) for mode in recovery_modes) != 1:
+                raise EvaluationError("Choose exactly one offline recovery operation.")
+            if args.execute or args.summarize or args.review_candidate or args.reason or args.usage_checked_at:
+                raise EvaluationError("Offline recovery options cannot be combined with API, summary, or retry options.")
+            if not args.fixture_id or not args.failure_at_utc:
+                raise EvaluationError("Offline recovery requires --fixture-id and --failure-at-utc.")
+            if args.reconcile_check:
+                if args.checked_at_utc is None or args.platform_mtd_usd is None:
+                    raise EvaluationError("A Usage checkpoint requires --checked-at-utc and --platform-mtd-usd.")
+                event = append_usage_checkpoint(
+                    fixture_id=args.fixture_id, attempt_kind=args.attempt_kind,
+                    failure_at_utc=args.failure_at_utc, platform_mtd=args.platform_mtd_usd,
+                    checked_at_utc=args.checked_at_utc,
+                )
+            elif args.record_unattributed_hold:
+                event = record_unattributed_spend_hold(
+                    fixture_id=args.fixture_id, attempt_kind=args.attempt_kind,
+                    failure_at_utc=args.failure_at_utc,
+                )
+            else:
+                if (args.recovery_approved_at_utc is None or args.confirmed_request_cost_usd is None
+                        or args.attribution_reference is None):
+                    raise EvaluationError("Recovery requires explicit approval time, attributable request cost, and evidence reference.")
+                event = release_unknown_spend(
+                    fixture_id=args.fixture_id, attempt_kind=args.attempt_kind,
+                    failure_at_utc=args.failure_at_utc,
+                    recovery_approved_at_utc=args.recovery_approved_at_utc,
+                    confirmed_request_cost_usd=args.confirmed_request_cost_usd,
+                    attribution_reference=args.attribution_reference,
+                )
+            print(json.dumps({"network_used": False, "api_requests": 0, "event": event}, ensure_ascii=False, indent=2))
+            return 0
+        if args.summarize:
+            if args.fixture_id or args.reason or args.platform_mtd_usd is not None:
+                raise EvaluationError("Summary mode accepts saved results only; remove API execution arguments.")
+            decisions = parse_review_decisions(args.review_candidate)
+            if args.recovery_reference:
+                if args.reference_retry_number is None:
+                    raise EvaluationError("Select MM-AI-01's retry explicitly with --reference-retry-number 1|2.")
+                if args.attempt_kind != "initial" or args.summary_attempt_number != 1:
+                    raise EvaluationError("Recovery reference fixes MM-AI-02..12 to initial-01; use only --reference-retry-number for MM-AI-01.")
+                results = load_recovery_reference_results(retry_attempt_number=args.reference_retry_number)
+                summary = aggregate_recovery_reference_evaluation(
+                    results, retry_attempt_number=args.reference_retry_number, review_decisions=decisions
+                )
+                created_at = _utc_now()
+                summary_filename = (f"summary-recovery-reference-{MODEL_FOR_KIND['initial']}"
+                                    f"-retry-{args.reference_retry_number:02d}-{created_at:%Y%m%dT%H%M%SZ}.json")
+            else:
+                results = load_saved_results(
+                    attempt_kind=args.attempt_kind,
+                    attempt_number=args.summary_attempt_number,
+                )
+                summary = aggregate_evaluation(results, review_decisions=decisions)
+                created_at = _utc_now()
+                summary_filename = (f"summary-{summary.get('model') or MODEL_FOR_KIND[args.attempt_kind]}"
+                                   f"-{args.attempt_kind}-{args.summary_attempt_number:02d}.json")
+            summary["summary_created_at_utc"] = created_at.isoformat()
+            summary_dir = RESULTS_DIR / _month_key()
+            summary_path = summary_dir / summary_filename
+            if args.recovery_reference and summary_path.exists():
+                raise EvaluationError("Refusing to overwrite an existing recovery reference summary.")
+            _write_json_atomic(summary_path, summary)
+            summary["summary_saved_to"] = str(summary_path.relative_to(ROOT))
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+        if args.review_candidate:
+            raise EvaluationError("--review-candidate is only valid with --summarize.")
         if not args.execute:
             print(json.dumps(preflight_summary(), ensure_ascii=False, indent=2))
             return 0
@@ -681,6 +1506,9 @@ def main(argv=None):
             "result_saved_to": str((RESULTS_DIR / _month_key() / f"{result['fixture_id']}-{result['model']}-{args.attempt_kind}-{result['attempt_number_for_kind']:02d}.json").relative_to(ROOT)),
         }, ensure_ascii=False, indent=2))
         return 0
+    except ResponseFailure as exc:
+        print(json.dumps(exc.safe_diagnostics(), ensure_ascii=False, indent=2), file=sys.stderr)
+        return 2
     except EvaluationError as exc:
         print(str(exc), file=sys.stderr)
         return 2
