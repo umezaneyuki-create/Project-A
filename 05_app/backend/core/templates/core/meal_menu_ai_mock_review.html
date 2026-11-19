@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>模擬献立候補の確認 | Project A</title>
+</head>
+<body>
+  <main>
+    <p><a href="{% url 'meal-menu-source-detail' source.pk %}">献立表原本へ戻る</a></p>
+    <h1>模擬献立候補の確認</h1>
+    <p role="alert"><strong>模擬結果</strong>：{{ mock_label }}</p>
+    <p>原本：{{ source.document_name }}（対象月 {{ source.target_month }}）</p>
+    <p><a href="{{ original_url }}" target="_blank" rel="noopener">原本を別画面で開く</a></p>
+    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+    <form method="post" action="{{ review_url }}">
+      {% csrf_token %}
+      <input type="hidden" name="review_token" value="{{ state.token }}">
+      {% for row in review.rows %}
+        <fieldset>
+          <legend>候補 {{ forloop.counter }} — {{ row.check.status }}</legend>
+          {% if row.check.reasons %}<ul>{% for reason in row.check.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>{% endif %}
+          <label for="target-date-{{ forloop.counter0 }}">対象日</label>
+          <input id="target-date-{{ forloop.counter0 }}" type="date" name="target_date_{{ forloop.counter0 }}" value="{{ row.check.candidate.target_date|date:'Y-m-d' }}" {% if not can_revise_candidates %}readonly{% endif %}>
+          <label for="meal-type-{{ forloop.counter0 }}">食事区分</label>
+          <select id="meal-type-{{ forloop.counter0 }}" name="meal_type_{{ forloop.counter0 }}" {% if not can_revise_candidates %}disabled{% endif %}>
+            <option value="">未選択</option>
+            {% for value,label in meal_types %}<option value="{{ value }}"{% if row.check.candidate.meal_type == value %} selected{% endif %}>{{ label }}</option>{% endfor %}
+          </select>
+          <label for="menu-content-{{ forloop.counter0 }}">料理名・内容</label>
+          <textarea id="menu-content-{{ forloop.counter0 }}" name="menu_content_{{ forloop.counter0 }}" {% if not can_revise_candidates %}readonly{% endif %}>{{ row.check.candidate.menu_content|default_if_none:"" }}</textarea>
+          <label for="notes-{{ forloop.counter0 }}">備考</label>
+          <textarea id="notes-{{ forloop.counter0 }}" name="notes_{{ forloop.counter0 }}" {% if not can_revise_candidates %}readonly{% endif %}>{{ row.check.candidate.notes|default_if_none:"" }}</textarea>
+          {% if row.check.candidate.review.required %}<label><input type="checkbox" name="acknowledge_review_{{ forloop.counter0 }}" value="yes">原本を照合し、この候補を確認しました</label>{% endif %}
+          <label for="disposition-{{ forloop.counter0 }}">取込方法</label>
+          <select id="disposition-{{ forloop.counter0 }}" name="disposition_{{ forloop.counter0 }}"><option value="include"{% if row.disposition == "include" %} selected{% endif %}>候補として登録</option><option value="exclude"{% if row.disposition == "exclude" %} selected{% endif %}>取込対象外</option></select>
+          {% if row.existing_menu_id %}<p>同じ対象日・食事区分の既存メニューがあります。現在の内容：{{ row.existing_menu_content }}</p><label for="duplicate-action-{{ forloop.counter0 }}">重複時の選択</label><select id="duplicate-action-{{ forloop.counter0 }}" name="duplicate_action_{{ forloop.counter0 }}"><option value="">選択してください</option><option value="keep"{% if row.duplicate_action == "keep" %} selected{% endif %}>既存メニューを保持</option><option value="overwrite"{% if row.duplicate_action == "overwrite" %} selected{% endif %}>取込内容で上書き</option></select>{% endif %}
+        </fieldset>
+      {% endfor %}
+      {% if can_revise_candidates %}<button type="submit" name="action" value="revise">修正内容を反映</button>{% endif %}
+      <button type="submit" name="action" value="confirm">確認完了</button>
+    </form>
+    {% if state.confirmed %}
+      <section aria-labelledby="final-confirm-title">
+        <h2 id="final-confirm-title">確認済み候補</h2>
+        <p>ここではまだ保存されていません。確定登録を押すと、既存のNo.7原本を使ってNo.8を登録します。</p>
+        {% if can_create %}<form method="post" action="{% url 'meal-menu-ai-mock-finalize' source.pk state.review_id %}">{% csrf_token %}<input type="hidden" name="review_token" value="{{ state.token }}"><button type="submit">確定登録</button></form>{% else %}<p>登録権限がないため確定できません。</p>{% endif %}
+        <form method="post" action="{{ review_url }}">{% csrf_token %}<input type="hidden" name="review_token" value="{{ state.token }}"><button type="submit" name="action" value="edit">候補へ戻る</button></form>
+      </section>
+    {% endif %}
+  </main>
+</body>
+</html>

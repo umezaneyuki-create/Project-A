@@ -12,6 +12,7 @@
     <aside aria-labelledby="meal-menu-ai-status" role="note">
       <h2 id="meal-menu-ai-status">AI読取</h2>
       <p>今後対応予定です。現在は未実装のため、AI読取は実行できません。</p>
+      {% if ai_mock_ui_enabled and can_view_sources %}<p><a href="{% url 'meal-menu-source-list' %}">開発用：既存原本から模擬候補を確認</a>（実AI解析ではありません）</p>{% endif %}
     </aside>
     {% if can_view_sources or can_create_sources %}
       <p><a href="{% url 'meal-menu-source-list' %}">献立表原本一覧・登録</a></p>

@@ -4,7 +4,7 @@
 
 ## 現在の状態
 
-架空献立表12件と正解データを作成し、オフラインの単体テストを用意しました。2026-11-18にユーザーが承認した`MM-AI-01`初回リクエスト1回はHTTP 400で失敗し、ローカル台帳は`request_count=1`、`unknown_spend=true`です。失敗した初回記録は保持し、APIの生応答本文が保存されていないため、当時の詳細原因と最終費用は未確定です。原因調査後の実測・再試行は未承認で、読取精度・実処理時間・実使用量は評価できていません。APIキーをチャットへ貼り付けず、評価専用プロジェクトとキーを利用者側で安全に管理してください。
+架空献立表12件と正解データを作成し、オフラインの単体テストを用意しました。2026-11-18にユーザーが承認した`MM-AI-01`初回リクエスト1回はHTTP 400で失敗し、ローカル台帳は`request_count=1`、`unknown_spend=true`です。失敗した初回記録は保持し、APIの生応答本文が保存されていないため、当時の詳細原因と最終費用は未確定です。ユーザーは同日、追加の有料送信を最大3回まで一括承認しました。評価専用Projectの$5.00上限と`Limit enforced`はユーザーがLimits画面で確認済みと報告しています。今回の限定例外runnerとオフライン検証は完了しましたが、実行環境にAPIキーとProject IDがないため、追加API送信はまだ行っていません。読取精度・実処理時間・実使用量は未評価です。APIキーをチャットへ貼り付けず、評価専用プロジェクトとキーを利用者側で安全に管理してください。
 
 ## 構成
 
@@ -47,7 +47,7 @@ Set-Location 'C:\Project A\05_app\backend'
 
 このモードはローカル保存済み結果のみを読み、API送信・台帳の解除や変更を行いません。出力は`障害回復後の参考評価（正式合否対象外）`とし、DEC-196の指標計算は再利用しますが、正式な「合格」や`PASS`は出力しません。資料ごとの試行種別・試行番号を結果に含めます。出力先は実行時刻を含む専用ファイル名で、既存の正式集計・保存済み集計を上書きしません。
 
-現在のMM-AI-01初回失敗については、`unknown_spend=true`の照合・解除と、retry API実測の明示承認が別途必要です。この集計機能の追加は停止解除・再測定の承認を意味しません。retry結果がまだ存在しない状態では、混合参考評価は作成できません。
+MM-AI-01初回失敗については、通常運用では`unknown_spend=true`の照合・解除までAPI送信を停止します。ユーザーは2026-11-18に、この停止を恒久変更せず、追加3回だけの一時例外を別途承認しました。例外送信が成功しても、初回失敗の`unknown_spend=true`と暫定確保額は維持され、通常の送信停止は解除されません。retry結果がまだ存在しない状態では、混合参考評価は作成できません。
 
 集計には同一モデル・同一試行回の結果が必要です。12件に満たない場合、APIエラーがある場合、または項目の分母が0の場合は合格にせず「判定不能」とします。重大誤生成候補は1件ずつ表示し、人が`confirmed`（重大と確認）または`not_critical`（重大ではないと確認）を指定するまで全体を合格にしません。指定例は`--review-candidate 'MM-AI-01:row-01:target_date=not_critical'`です。指定は人による評価判断であり、モデル出力を変更しません。`initial`だけをDEC-196の正式初回評価として扱います。`retry`と`mini`は別の参考評価区分として保存・集計し、基準値がすべて合格でも全体状態は`参考評価（正式合否対象外）`です。
 
@@ -78,6 +78,39 @@ GPT-6 Lunaの標準料金は、短文脈（入力272,000トークン以下）で
 
 実測へ進む前に、Personal組織の評価専用APIプロジェクト`Project-A-AI-Eval`で月額$5と`Enforce a hard limit`を設定し、選択モデルへのアクセスを確認し、直近10分以内のUsage dashboard値を読み取ってください。購入済みAPIクレジット$5と自動リチャージOFFは、プロジェクトのハード上限設定とは別です。APIプラットフォームのハード上限も遅延なく絶対額で停止する保証ではないため、$3警告・$4停止を含めても実費を完全保証しません。予算状態に疑義があれば実行しないでください。モデルアクセス表示も実API通信成功を保証しません。
 
+### MM-AI-01障害後の一時的な限定例外
+
+2026-11-18、ユーザーは既存の1回を含む累計4回を上限として追加API送信を最大3回まで一括承認しました。これは今回だけの例外で、24時間待機は適用しません。runnerの`--limited-unknown-spend-exception`は`unknown_spend`を解除せず、通常は次の順序だけを許可します。
+
+1. `MM-AI-01` の明示`retry`（既存試行枠のretry 1）
+2. 1回目が成功した場合のみ`MM-AI-02`の`initial`
+3. 2回目も成功した場合のみ`MM-AI-03`の`initial`
+
+各API実行は従来どおり1資料・1リクエストです。失敗・応答不明が発生した場合は追加送信を停止し、同じ要求を繰り返しません。成功しても初回HTTP 400の失敗記録、`unknown_spend=true`、その暫定確保額を維持します。上限48回、1資料あたりの既存試行枠、モデル固定、$3警告、$4ローカル停止、$5プロジェクト上限、60秒タイムアウト、自動再試行・モデル切替なしは変わりません。通常実行は未知支出が照合・回復されるまで引き続き拒否されます。
+
+今回の初回例外送信は次の形式で明示します（この文書のプレースホルダー値は実行用ではありません）。Usage額と確認時刻は送信直前の実際の画面値を使い、環境変数のキー・IDをコマンドやログに書き出さないでください。
+
+```powershell
+python eval_runner.py --execute --fixture-id MM-AI-01 --attempt-kind retry --reason 'user-authorized limited exception after HTTP 400' --platform-mtd-usd '<直近のUsage表示額>' --usage-checked-at '<直近の確認UTC時刻>' --budget-hard-limit-verified --model-access-verified --limited-unknown-spend-exception
+```
+
+### MM-AI-01 retry失敗後のMM-AI-02一回限定経路
+
+ユーザーは別途、MM-AI-01 initialとretryがともに台帳に残り、retryがHTTP 400で失敗、`request_count=2`、`limited_exception_request_count=1`、`unknown_spend=true`、MM-AI-02 initialが未実行という状態に限り、MM-AI-02 initialを1回だけ許可しました。専用フラグ`--mm-ai-02-one-shot-after-failed-retry`と通常の`--limited-unknown-spend-exception`を両方指定します。通常の順序判定は変更せず、この厳密な履歴に対してだけ例外検証を使います。使用後は専用フラグを再利用できず、MM-AI-03を自動実行しません。成功・失敗・結果不明のいずれでもrunnerは1件で終了します。未知支出と失敗履歴は保持され、$3警告・$4停止・$5上限、Usage時刻、予算、モデルアクセス、全体48回上限も通常どおり検査します。
+
+以下は利用者がPowerShellから**一度だけ手動実行するための書式**です。ここでは実行しません。実行前にPlatform Usage額、確認時刻、プロジェクト上限の強制設定、モデルアクセス、台帳の上記条件を最新状態で再確認してください。金額は画面で確認した値を入力し、確認時刻はその入力直後にUTCで生成します。
+
+```powershell
+Set-Location 'C:\Project A\05_app\backend\evaluations\meal_menu_ai'
+$usageMtd = Read-Host 'Project-A-AI-Eval の最新 Usage MTD (USD)'
+$usageCheckedAt = (Get-Date).ToUniversalTime().ToString('o')
+& '..\..\.venv\Scripts\python.exe' '.\eval_runner.py' --execute --fixture-id MM-AI-02 --attempt-kind initial --platform-mtd-usd $usageMtd --usage-checked-at $usageCheckedAt --budget-hard-limit-verified --model-access-verified --limited-unknown-spend-exception --mm-ai-02-one-shot-after-failed-retry
+```
+
+コマンド実行後は出力と台帳を確認して停止します。実行した場合は追加枠が1回分減り、残り1回となります。成功しても失敗しても、この実行からMM-AI-03その他の資料へ続けて送信しません。
+
+このフラグはAPI実行だけに使え、ローカル台帳に例外送信数と順序を記録します。3回目を超える送信、不正な順序、追加の未知支出記録がある場合は送信前に拒否します。
+
 モデルの最終採用は評価結果をレビューしたユーザーが決めます。モデルIDや料金が変更されていないか、実測直前に公式モデル情報を再確認してください。
 
 キーは環境変数`OPENAI_API_KEY`、対象は評価専用プロジェクトの`OPENAI_PROJECT_ID`で渡します。キーをソース、設定ファイル、ログ、Git、報告へ記録しないでください。runnerは公式HTTPS Responses endpointへ固定資料を直接送信し、Files APIを使わず、`store=false`を指定し、全実行で最大1リクエストだけ送ります。リトライ・Mini比較はそれぞれ明示した別実行です。
@@ -95,7 +128,11 @@ $usageCheckedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 
 ## HTTPエラー診断と未知支出の回復
 
-HTTPエラー時、台帳に残せる診断情報はHTTPステータス、安全な固定分類、形式・長さ検査に通った`error.type`、`error.code`、`error.param`、request IDだけです。`error.message`原文・HTTP応答本文・認証情報は出力・保存しません。不明または不正な診断値は`判定不能`または非表示になります。過去のMM-AI-01応答本文は復元できません。
+HTTPエラー時はHTTPステータスに加え、Content-Type分類（`json` / `html` / `text` / `other` / `missing`）、読み取った応答バイト数、読み取り上限到達の有無、本文の空／非空、UTF-8デコード結果、JSON解析結果、`error`オブジェクト／その他のJSON／JSONとして扱えない本文の分類を出力・台帳記録します。応答は最大`MAX_ERROR_BODY_BYTES`バイトと上限判定用の1バイトだけを読み取ります。サイズは全体サイズの確定値ではなく観測したバイト数で、上限を超えた場合は`response_body_size_capped=true`となり、途中までのJSON解析は行いません。
+
+`判定不能`はエラー原因を確定できないことを示し、HTTPステータスや本文形式の診断分類とは別です。安全形式検査を通過した`error.type`、`error.code`、`error.param`、request IDのみを値として扱います。request IDはヘッダー有無と安全形式検査結果も記録します。Content-Typeの値そのもの、その他のヘッダー値、エラーメッセージ、応答本文、認証情報、リクエスト本文は出力・保存しません。診断情報は応答元がOpenAIか中継機器かを断定せず、過去のMM-AI-01応答本文や原因を復元するものでもありません。
+
+HTTPエラー、通信結果不明、または応答解析失敗の後は自動再送信しません。`unknown_spend=true`と暫定確保額を維持し、Usage照合と承認された回復条件を満たすまで送信を停止します。今回の診断機能の追加では過去の失敗記録を書き換えません。
 
 回復照合は失敗記録を上書きせず、`reconciliation_events`に追記します。失敗日時から24時間以上経過した最初のUsage確認と、さらに後の別時点での確認が必要です。照合間のUsage表示額が変わった場合、または個別リクエスト費用を根拠付きで帰属できない場合は停止を維持します。停止解除には、直近10分以内の2回目確認、正確な個別費用と非秘密の根拠参照、確認後のユーザー明示承認日時が必要です。照合・回復は完全オフラインで、解除は再測定の承認を意味しません。
 
@@ -111,6 +148,28 @@ python eval_runner.py --release-unknown-spend --fixture-id MM-AI-01 --attempt-ki
 個別費用を帰属できない場合は、2回のUsage確認後に`--record-unattributed-hold`で照合上の限界を追記できます。この操作は`unknown_spend=true`と暫定確保額を維持し、送信停止を解除しません。
 
 ## データ保護・結果の解釈
+
+### DEC-196正式評価ラウンド DEC196-R2
+
+`DEC196-R2`は、旧結果を再利用せず固定12資料すべてを新しい`initial-01`として評価する独立ラウンドです。各資料の成功・失敗・応答不明を含め、ラウンド内の同じ資料を二度送信できません。結果は`.results/rounds/DEC196-R2/`以下へ保存し、`round.json`にモデル、試行区分、プロンプト／スキーマ版、manifestとgolden answerのSHA-256、作成日時を記録します。条件が合わない既存メタデータや結果ファイルは上書きしません。
+
+例として1資料を明示して実行する形は次のとおりです。これは説明用で、送信の承認や今回の実行指示ではありません。実送信には別途ユーザー承認、unknown spendの解消、最新Usage確認、プロジェクト上限・モデルアクセス確認が必要です。
+
+```powershell
+python eval_runner.py --execute --round-id DEC196-R2 --fixture-id MM-AI-01 --attempt-kind initial --platform-mtd-usd '<直近のUsage表示額>' --usage-checked-at '<実際の確認UTC時刻>' --budget-hard-limit-verified --model-access-verified
+```
+
+ラウンド内は各資料のinitial 1回までで、過去ラウンドの同一モデル・資料のinitial/retryと合わせた総試行上限3回を維持します。全体48リクエスト上限、$3警告、$4ローカル停止、$5プロジェクト上限、Usage確認時刻、試行履歴、費用台帳、限定例外カウンターは全ラウンドで共通です。ラウンドIDによって上限や履歴はリセットされません。`unknown_spend=true`の場合は通常ゲートが送信を拒否し、R2では限定例外フラグも使用できません。
+
+ラウンドをオフライン集計するコマンドは次のとおりです。
+
+```powershell
+python eval_runner.py --summarize --round-id DEC196-R2 --attempt-kind initial --summary-attempt-number 1
+```
+
+正式集計はR2の保存結果だけを読み、過去結果・別ラウンド・DEC-198障害回復後参考評価とは混ぜません。12資料がそろう前、失敗・欠落・重複・モデル不一致がある場合は`判定不能`となり、合格扱いの集計ファイルは保存しません。重大誤生成候補に人の判定が残っている場合も正式合否を保存しません。12資料の結果が完了し、人の判定が確定した後も、採点基準はDEC-196の既存条件を使います。Structured OutputスキーマやB-1の`meal_type=None`候補契約はこのラウンドで変更しません。
+
+旧ラウンドIDなしの結果読込とDEC-198参考評価は従来の保存場所・選択条件で維持されます。R2の保存先は`.results/rounds/DEC196-R2/results/`、最終集計先は`.results/rounds/DEC196-R2/summary-gpt-6-luna-initial-01.json`です。途中の未完了・人の判定待ちの集計は表示だけで、最終集計ファイルへ保存しません。
 
 Responses APIへ送るのは合成した架空資料だけです。要求には`store=false`を設定しますが、これは不正利用監視等の保持を一切なくす設定とは異なります。APIプラットフォーム側のデータコントロールを確認し、保持条件を把握した上で評価してください。APIキー、原本バイト列、API応答全文は通常ログや結果JSONへ保存しません。結果には抽出候補、比較指標、response/request ID、処理時間、トークン数、料金推定を記録します。
 

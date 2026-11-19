@@ -5590,6 +5590,14 @@ class WaterRecordViewTests(TestCase):
         self.assertFalse(WaterRecord.objects.exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity="No.20").exists())
 
+        response = self._add()
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("result=closed_day", response.url)
+        page = self.client.get(response.url)
+        self.assertContains(page, "施設休業日のため、記録できません。")
+        self.assertFalse(WaterRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.20").exists())
+
     def test_no20_has_exactly_twelve_approved_attributes_and_fk_delete_protection(self):
         from django.db.models import BigAutoField
 
@@ -5960,7 +5968,8 @@ class HealthMeasurementTests(TestCase):
         FacilityCalendar.objects.create(target_date=self.target_date, day_type=FacilityCalendar.DayType.CLOSED)
         response = self._post(fields={"systolic_blood_pressure": "120", "diastolic_blood_pressure": "80"})
         self.assertEqual(response.status_code, 302)
-        self.assertIn("result=error", response.url)
+        self.assertIn("result=closed_day", response.url)
+        self.assertContains(self.client.get(response.url), "施設休業日のため、記録できません。")
         self.assertFalse(HealthRecord.objects.exists())
         self.assertFalse(HealthMeasurementRecord.objects.exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.16", "No.17")).exists())
@@ -7538,6 +7547,20 @@ class MealRecordTests(TestCase):
         self.assertFalse(MealRecord.objects.exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity="No.19").exists())
 
+        self.client.force_login(self.staff)
+        page = self.client.get("/staff/meal-records/", {"date": today.isoformat()})
+        match = re.search(rb'name="operation_token" value="([^"]+)"', page.content)
+        self.assertIsNotNone(match)
+        response = self.client.post("/staff/meal-records/", {
+            "target_date": today.isoformat(), "meal_action": "create",
+            "operation_token": match.group(1).decode("ascii"),
+            "main_portion": "完食", "side_portion": "完食", "special_note": "",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "施設休業日のため、記録できません。")
+        self.assertFalse(MealRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.19").exists())
+
     def test_snack_forces_side_to_not_served(self):
         snack = MealMenu.objects.create(
             target_date=self.target_date, meal_type=MealMenu.MealType.SNACK, menu_content="架空のおやつ",
@@ -7799,6 +7822,49 @@ class InsightRecordTests(TestCase):
         FacilityCalendar.objects.create(target_date=self.target_date, day_type=FacilityCalendar.DayType.CLOSED)
         with self.assertRaises(InsightOperationError):
             self._create(category="その他")
+        self.assertFalse(OtherRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.23").exists())
+
+    def test_insight_view_keeps_non_closure_errors_generic_and_hides_exception_text(self):
+        from core.services.insight_records import issue_insight_create_token, InsightOperationError
+
+        self.client.force_login(self.staff)
+        token = issue_insight_create_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk,
+            categories=("健康", "食事", "その他"),
+        )
+        with patch("core.views.create_insight", side_effect=InsightOperationError("内部の秘密エラー内容")):
+            response = self.client.post("/staff/insights/", {
+                "target_date": self.target_date.isoformat(),
+                "facility_user_id": str(self.facility_user.pk),
+                "insight_action": "create", "operation_token": token,
+                "record_category": "その他", "meal_menu": "", "content": "架空の記録",
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(
+            "操作を完了できませんでした。権限・対象・設定・最新状態を確認してください。".encode("utf-8"),
+            response.content,
+        )
+        self.assertNotContains(response, "内部の秘密エラー内容")
+        self.assertNotContains(response, "施設休業日のため、記録できません。")
+
+        self.client.force_login(self.staff)
+        token = issue_insight_create_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk,
+            categories=("健康", "食事", "その他"),
+        )
+        with patch(
+            "core.views.create_insight",
+            side_effect=InsightOperationError("施設が当日休業のため、記録を登録できません。"),
+        ):
+            response = self.client.post("/staff/insights/", {
+                "target_date": self.target_date.isoformat(),
+                "facility_user_id": str(self.facility_user.pk),
+                "insight_action": "create", "operation_token": token,
+                "record_category": "その他", "meal_menu": "", "content": "架空の記録",
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "施設休業日のため、記録できません。")
         self.assertFalse(OtherRecord.objects.exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity="No.23").exists())
 

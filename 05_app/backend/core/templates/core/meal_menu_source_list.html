@@ -28,7 +28,9 @@
       </form>
       {% if sources %}
         <ul>{% for source in sources %}
-          <li><a href="{% url 'meal-menu-source-detail' source.pk %}">{{ source.target_month }}：{{ source.document_name }}</a>（{{ source.provider_name|default:"提供元未登録" }}）</li>
+          <li><a href="{% url 'meal-menu-source-detail' source.pk %}">{{ source.target_month }}：{{ source.document_name }}</a>（{{ source.provider_name|default:"提供元未登録" }}）
+            {% if ai_mock_ui_enabled and source.registration_method != "CSVデータ取込" %}<a href="{% url 'meal-menu-ai-mock-start' source.pk %}">開発用・模擬候補確認</a>{% endif %}
+          </li>
         {% endfor %}</ul>
       {% else %}<p>献立表原本はありません。</p>{% endif %}
     {% endif %}

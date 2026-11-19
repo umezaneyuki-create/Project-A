@@ -1,0 +1,30 @@
+<section class="meal-menu-ai-candidate-review" aria-label="AI献立候補確認テスト表示">
+  <h2>AI献立候補の確認（テスト用表示）</h2>
+  <p>この表示はテスト専用です。ここから候補の確定登録はできません。</p>
+  <ol>
+    {% for row in review.rows %}
+      <li data-status="{{ row.check.status }}">
+        <strong>{{ row.check.status }}</strong>
+        <dl>
+          <dt>対象日</dt><dd>{{ row.check.candidate.target_date|default:"未読取" }}</dd>
+          <dt>食事区分</dt><dd>{{ row.check.candidate.meal_type|default:"未読取" }}</dd>
+          <dt>料理名・内容</dt><dd>{{ row.check.candidate.menu_content|default:"未読取" }}</dd>
+          <dt>備考</dt><dd>{{ row.check.candidate.notes|default:"なし" }}</dd>
+          {% if row.existing_menu_content %}
+            <dt>既存メニュー</dt><dd>{{ row.existing_menu_content }}</dd>
+          {% endif %}
+        </dl>
+        {% if row.check.reasons %}
+          <ul>
+            {% for reason in row.check.reasons %}<li>{{ reason }}</li>{% endfor %}
+          </ul>
+        {% endif %}
+        {% if row.duplicate_action == "keep" %}<p>既存メニューを保持</p>{% endif %}
+        {% if row.duplicate_action == "overwrite" %}<p>明示的な上書き選択</p>{% endif %}
+      </li>
+    {% empty %}
+      <li>候補はありません。</li>
+    {% endfor %}
+  </ol>
+  {% if review.confirmed %}<p>確認完了</p>{% else %}<p>未確認</p>{% endif %}
+</section>

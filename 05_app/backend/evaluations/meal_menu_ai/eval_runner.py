@@ -37,11 +37,15 @@ MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_PDF_PAGES = 10
 MAX_REQUESTS = 48
 LUNA_MAX_ATTEMPTS_PER_FIXTURE = 3  # initial + at most two explicit retries
+FORMAL_ROUND_ID = "DEC196-R2"
+R2_RISK_DECISION_ID = "DEC-199"
 MINI_MAX_ATTEMPTS_PER_FIXTURE = 1
+LIMITED_EXCEPTION_MAX_REQUESTS = 3
 LOCAL_WARNING_USD = Decimal("3.00")
 LOCAL_STOP_USD = Decimal("4.00")
 API_HARD_LIMIT_USD = Decimal("5.00")
 MAX_OUTPUT_TOKENS = 1500
+MAX_ERROR_BODY_BYTES = 8192
 PROMPT_VERSION = "meal-menu-ai-v1"
 SCHEMA_VERSION = "meal-menu-ai-output-v1"
 SCHEMA_NAME = "meal_menu_candidates"
@@ -108,7 +112,8 @@ class EvaluationError(Exception):
 
 
 class ResponseFailure(EvaluationError):
-    def __init__(self, status, category="判定不能", request_id=None, error_type=None, error_code=None, error_param=None):
+    def __init__(self, status, category="判定不能", request_id=None, error_type=None, error_code=None,
+                 error_param=None, diagnostics=None):
         self.status = status if ((isinstance(status, int) and 100 <= status <= 599)
                                  or (isinstance(status, str) and status in {
             "unknown", "invalid", "refused", "incomplete"
@@ -118,7 +123,11 @@ class ResponseFailure(EvaluationError):
         self.error_type = _safe_diagnostic_value("error_type", error_type)
         self.error_code = _safe_diagnostic_value("error_code", error_code)
         self.error_param = _safe_diagnostic_value("error_param", error_param)
-        super().__init__(f"Responses API failed: status={self.status}, category={self.category}")
+        self.diagnostics = _safe_http_diagnostics(diagnostics)
+        super().__init__(
+            f"Responses API failed: status={self.status}, category={self.category}, "
+            f"diagnostics={json.dumps(self.diagnostics, ensure_ascii=True, sort_keys=True)}"
+        )
 
     def safe_diagnostics(self):
         return {
@@ -128,6 +137,7 @@ class ResponseFailure(EvaluationError):
             "error_param": self.error_param,
             "request_id": self.request_id,
             "category": self.category,
+            **self.diagnostics,
         }
 
 
@@ -164,6 +174,13 @@ def _parse_timestamp(value):
 def _month_key(now=None):
     now = now or _utc_now()
     return now.strftime("%Y-%m")
+
+
+def _display_path(path):
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
 
 
 def _money(value):
@@ -421,8 +438,19 @@ def _critical_candidate_id(fixture_id, row_number, field):
     return f"{fixture_id}:row-{row_number + 1:02d}:{field}"
 
 
-def aggregate_evaluation(results, *, review_decisions=None):
+def aggregate_evaluation(results, *, review_decisions=None, expected_round_id=None):
     """Aggregate one model/attempt across the fixed 12 fixtures without network access."""
+    results = list(results)
+    if expected_round_id is not None:
+        _validate_round_id(expected_round_id)
+    observed_round_ids = {row.get("round_id") for row in results}
+    if len(observed_round_ids) > 1:
+        raise EvaluationError("Results mix legacy and round-specific records or multiple rounds.")
+    observed_round_id = next(iter(observed_round_ids), None)
+    if expected_round_id is not None and results and observed_round_id != expected_round_id:
+        raise EvaluationError("Saved results do not belong to the requested formal round.")
+    if expected_round_id is None and observed_round_id is not None:
+        raise EvaluationError("Round-specific results require an explicit --round-id.")
     manifest, golden_payload = _load_fixture_data()
     fixtures = manifest.get("fixtures", [])
     fixture_ids = [item.get("id") for item in fixtures]
@@ -629,6 +657,12 @@ def aggregate_evaluation(results, *, review_decisions=None):
         overall_status = "合格"
 
     selected_metadata = next(iter(result_by_fixture.values()), {})
+    if expected_round_id is not None and not selected_metadata:
+        selected_metadata = {
+            "model": MODEL_FOR_KIND["initial"],
+            "attempt_kind": "initial",
+            "attempt_number_for_kind": 1,
+        }
     attempt_kind = selected_metadata.get("attempt_kind")
     evaluation_class = "formal_initial" if attempt_kind == "initial" else "recovery_reference"
     reported_status = overall_status if evaluation_class == "formal_initial" else "参考評価（正式合否対象外）"
@@ -638,7 +672,7 @@ def aggregate_evaluation(results, *, review_decisions=None):
         "要確認": "human_review_pending",
         "判定不能": "incomplete",
     }.get(overall_status) if evaluation_class == "recovery_reference" else None
-    return {
+    summary = {
         "status": reported_status,
         "reference_threshold_observation": reference_observation,
         "evaluation_class": evaluation_class,
@@ -661,6 +695,9 @@ def aggregate_evaluation(results, *, review_decisions=None):
         "network_used_by_summary": False,
         "database_used_by_summary": False,
     }
+    if expected_round_id is not None or observed_round_id is not None:
+        summary["round_id"] = expected_round_id or observed_round_id
+    return summary
 
 
 def aggregate_recovery_reference_evaluation(results, *, retry_attempt_number, review_decisions=None):
@@ -738,17 +775,95 @@ def row_details_by_fixture(result, golden_payload, fixture_id):
     return score_records(expected, result["extracted_records"])[1]
 
 
-def load_saved_results(*, attempt_kind, attempt_number, now=None):
+def _validate_round_id(round_id):
+    if round_id != FORMAL_ROUND_ID or not re.fullmatch(r"DEC196-R[1-9][0-9]*", str(round_id)):
+        raise EvaluationError("Only the approved formal evaluation round DEC196-R2 is supported.")
+    return round_id
+
+
+def _round_directory(round_id):
+    _validate_round_id(round_id)
+    return RESULTS_DIR / "rounds" / round_id
+
+
+def _round_metadata(round_id, model):
+    _validate_round_id(round_id)
+    return {
+        "round_id": round_id,
+        "model": model,
+        "attempt_kind": "initial",
+        "prompt_version": PROMPT_VERSION,
+        "prompt_sha256": PROMPT_SHA256,
+        "schema_version": SCHEMA_VERSION,
+        "manifest_sha256": hashlib.sha256(MANIFEST_PATH.read_bytes()).hexdigest(),
+        "golden_sha256": hashlib.sha256(GOLDEN_PATH.read_bytes()).hexdigest(),
+    }
+
+
+def _ensure_round_metadata(round_id, model, *, now=None):
+    round_dir = _round_directory(round_id)
+    metadata_path = round_dir / "round.json"
+    expected = _round_metadata(round_id, model)
+    if round_dir.exists():
+        if not metadata_path.is_file():
+            raise EvaluationError("Existing formal round directory has no round.json; refusing to initialize or overwrite it.")
+        try:
+            current = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EvaluationError("Formal round metadata is unreadable; stopping.") from exc
+        if any(current.get(key) != value for key, value in expected.items()):
+            raise EvaluationError("Formal round conditions differ from immutable round.json metadata.")
+        _parse_utc(current.get("created_at_utc"), "round.json created_at_utc")
+        return round_dir
+    round_dir.mkdir(parents=True, exist_ok=False)
+    metadata = {**expected, "created_at_utc": (now or _utc_now()).astimezone(timezone.utc).isoformat()}
+    _write_json_atomic(metadata_path, metadata)
+    return round_dir
+
+
+def _round_result_path(round_id, fixture_id, model):
+    return _round_directory(round_id) / "results" / f"{fixture_id}-{model}-initial-01.json"
+
+
+def load_saved_results(*, attempt_kind, attempt_number, now=None, round_id=None):
     if attempt_kind not in MODEL_FOR_KIND:
         raise EvaluationError("Unknown attempt kind for summary.")
     if attempt_number < 1 or attempt_number > 2 or (attempt_kind != "retry" and attempt_number != 1):
         raise EvaluationError("The requested attempt number is not valid for this attempt kind.")
-    month_dir = RESULTS_DIR / _month_key(now)
     manifest, _gold = _load_fixture_data()
     model = MODEL_FOR_KIND[attempt_kind]
+    if round_id is not None:
+        _validate_round_id(round_id)
+        if attempt_kind != "initial" or attempt_number != 1:
+            raise EvaluationError("DEC196-R2 contains initial-01 results only.")
+        round_dir = _round_directory(round_id)
+        metadata_path = round_dir / "round.json"
+        if not metadata_path.is_file():
+            raise EvaluationError("The requested formal round has not been initialized.")
+        expected_meta = _round_metadata(round_id, model)
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EvaluationError("Formal round metadata is unreadable; stopping.") from exc
+        if any(metadata.get(key) != value for key, value in expected_meta.items()):
+            raise EvaluationError("Formal round metadata does not match the current evaluation inputs.")
+        _parse_utc(metadata.get("created_at_utc"), "round.json created_at_utc")
+        results_dir = round_dir / "results"
+        month_dir = results_dir
+        if results_dir.exists():
+            expected_names = {
+                f"{fixture['id']}-{model}-initial-01.json" for fixture in manifest["fixtures"]
+            }
+            unexpected = sorted(path.name for path in results_dir.glob("*.json")
+                                if path.name not in expected_names)
+            if unexpected:
+                raise EvaluationError("The formal round contains an unexpected result file; refusing to mix data.")
+    else:
+        month_dir = RESULTS_DIR / _month_key(now)
     results = []
     for fixture in manifest["fixtures"]:
-        path = month_dir / f"{fixture['id']}-{model}-{attempt_kind}-{attempt_number:02d}.json"
+        path = (_round_result_path(round_id, fixture["id"], model) if round_id is not None else
+                month_dir / f"{fixture['id']}-{model}-{attempt_kind}-{attempt_number:02d}.json")
         if not path.is_file():
             continue
         try:
@@ -757,6 +872,11 @@ def load_saved_results(*, attempt_kind, attempt_number, now=None):
             raise EvaluationError(f"Saved result is unreadable: {fixture['id']}") from exc
         if result.get("fixture_id") != fixture["id"] or result.get("model") != model:
             raise EvaluationError(f"Saved result identity does not match its filename: {fixture['id']}")
+        if round_id is not None and (result.get("round_id") != round_id
+                                     or result.get("attempt_kind") != "initial"
+                                     or result.get("attempt_number_for_kind") != 1
+                                     or result.get("status") != "completed"):
+            raise EvaluationError(f"Saved result does not belong to the requested round identity: {fixture['id']}")
         result.setdefault("attempt_kind", attempt_kind)
         result.setdefault("attempt_number_for_kind", attempt_number)
         results.append(result)
@@ -825,7 +945,7 @@ def _default_ledger(now=None):
     }
 
 
-def _read_ledger(path, now=None):
+def _read_ledger(path, now=None, *, allow_limited_exception=False, allow_r2_development_risk=False):
     month = _month_key(now)
     if not path.exists():
         return _default_ledger(now)
@@ -837,9 +957,139 @@ def _read_ledger(path, now=None):
         raise EvaluationError("An earlier month still has unverified spend. Reconcile that ledger before any API call.")
     if data.get("month_utc") != month:
         return _default_ledger(now)
-    if data.get("unknown_spend"):
+    if data.get("unknown_spend") and not (allow_limited_exception or allow_r2_development_risk):
         raise EvaluationError("A previous request has unverified spend. Reconcile it in the Usage dashboard before continuing.")
     return data
+
+
+def _unresolved_reserve_total(ledger):
+    return sum(
+        (Decimal(item.get("provisional_reserved_usd", item.get("reserved_estimate_usd", "0")))
+         for item in ledger.get("request_records", [])
+         if item.get("status") in ("in_progress", "unknown_spend")),
+        Decimal("0"),
+    )
+
+
+def _assert_limited_exception_eligible(ledger, *, fixture_id, attempt_kind):
+    """Allow only this user's one-time, three-request exception without clearing unknown spend."""
+    if not ledger.get("unknown_spend"):
+        raise EvaluationError("The limited exception is only valid while the original unknown spend remains unresolved.")
+    records = ledger.get("request_records", [])
+    exceptions = [item for item in records if item.get("limited_exception") is True]
+    used = ledger.get("limited_exception_request_count", len(exceptions))
+    if not isinstance(used, int) or used != len(exceptions):
+        raise EvaluationError("The limited-exception request count is inconsistent; stopping without an API call.")
+    if used >= LIMITED_EXCEPTION_MAX_REQUESTS:
+        raise EvaluationError("The user-authorized three-request exception limit has been reached.")
+    if ledger.get("request_count") != 1 + used or len(records) != 1 + used:
+        raise EvaluationError("The ledger does not match the one-failure plus limited-exception request history.")
+    if any(item.get("status") != "completed" for item in exceptions):
+        raise EvaluationError("A limited-exception request has an unresolved outcome; stop and reconcile before continuing.")
+
+    unresolved = [item for item in records if item.get("status") in ("in_progress", "unknown_spend")]
+    if len(unresolved) != 1:
+        raise EvaluationError("The limited exception only covers the single original unresolved request; stopping.")
+    original = unresolved[0]
+    if (original.get("fixture_id") != "MM-AI-01"
+            or original.get("attempt_kind") != "initial"
+            or original.get("model") != MODEL_FOR_KIND["initial"]
+            or original.get("status") != "unknown_spend"):
+        raise EvaluationError("The unresolved request does not match the approved MM-AI-01 initial failure.")
+
+    expected = (
+        ("MM-AI-01", "retry"),
+        ("MM-AI-02", "initial"),
+        ("MM-AI-03", "initial"),
+    )[used]
+    if (fixture_id, attempt_kind) != expected:
+        raise EvaluationError(
+            f"Limited exception request {used + 1} must be {expected[0]} {expected[1]}; no API request was sent."
+        )
+
+
+def _assert_mm_ai_02_one_shot_eligible(ledger, *, fixture_id, attempt_kind):
+    """One-time narrow transition after the specifically approved MM-AI-01 retry HTTP 400."""
+    if (fixture_id, attempt_kind) != ("MM-AI-02", "initial"):
+        raise EvaluationError("This one-shot exception only permits MM-AI-02 initial; no API request was sent.")
+    if ledger.get("unknown_spend") is not True:
+        raise EvaluationError("The MM-AI-02 one-shot exception requires unresolved unknown spend.")
+    records = ledger.get("request_records")
+    if not isinstance(records, list) or len(records) != 2 or ledger.get("request_count") != 2:
+        raise EvaluationError("The MM-AI-02 one-shot exception requires exactly the two recorded MM-AI-01 requests.")
+    if ledger.get("limited_exception_request_count") != 1:
+        raise EvaluationError("The MM-AI-02 one-shot exception requires exactly one prior limited-exception request.")
+    initial, retry = records
+    if (initial.get("fixture_id") != "MM-AI-01" or initial.get("attempt_kind") != "initial"
+            or initial.get("model") != MODEL_FOR_KIND["initial"] or initial.get("status") != "unknown_spend"
+            or initial.get("limited_exception") is True):
+        raise EvaluationError("The original MM-AI-01 initial failure history does not match; no API request was sent.")
+    if (retry.get("fixture_id") != "MM-AI-01" or retry.get("attempt_kind") != "retry"
+            or retry.get("model") != MODEL_FOR_KIND["retry"] or retry.get("status") != "unknown_spend"
+            or retry.get("http_status") != 400 or retry.get("limited_exception") is not True
+            or retry.get("limited_exception_sequence") != 1):
+        raise EvaluationError("The MM-AI-01 retry must be the recorded failed HTTP 400; no API request was sent.")
+    if ledger.get("fixture_attempts", {}).get("MM-AI-01") != {"initial": 1, "retry": 1, "mini": 0}:
+        raise EvaluationError("The MM-AI-01 attempt counters do not match the approved one-shot state.")
+    attempts_02 = ledger.get("fixture_attempts", {}).get("MM-AI-02", {})
+    if attempts_02.get("initial", 0) != 0:
+        raise EvaluationError("MM-AI-02 initial is already recorded; this one-shot exception cannot be reused.")
+    try:
+        actual_reserve = _unresolved_reserve_total(ledger)
+        recorded_reserve = Decimal(ledger.get("provisional_reserved_usd_total", "0"))
+    except Exception as exc:
+        raise EvaluationError("The unresolved-spend reserve is invalid; stopping without an API call.") from exc
+    if actual_reserve <= 0 or actual_reserve != recorded_reserve:
+        raise EvaluationError("The unresolved-spend reserve does not reconcile; stopping without an API call.")
+
+
+def _assert_r2_development_risk_eligible(ledger, *, fixture_id):
+    """Allow only DEC-199's sequential R2 run while preserving the two known unknown-spend records."""
+    if ledger.get("unknown_spend") is not True:
+        raise EvaluationError("DEC-199 R2 execution requires the preserved unknown-spend state.")
+    records = ledger.get("request_records")
+    if not isinstance(records, list) or ledger.get("request_count") != len(records) or len(records) < 3:
+        raise EvaluationError("The existing request history is inconsistent; stopping before API submission.")
+    if ledger.get("limited_exception_request_count") != 2:
+        raise EvaluationError("DEC-199 requires the preserved two-request limited-exception history.")
+    unknown = [row for row in records if row.get("status") == "unknown_spend"]
+    expected_unknown = {("MM-AI-01", "initial"), ("MM-AI-01", "retry")}
+    if ({(row.get("fixture_id"), row.get("attempt_kind")) for row in unknown} != expected_unknown
+            or len(unknown) != 2):
+        raise EvaluationError("Only the two preserved MM-AI-01 unknown-spend records are accepted by DEC-199.")
+    if not any(row.get("fixture_id") == "MM-AI-02" and row.get("attempt_kind") == "initial"
+               and row.get("status") == "completed" and row.get("model") == MODEL_FOR_KIND["initial"]
+               for row in records):
+        raise EvaluationError("The recorded MM-AI-02 success is missing or inconsistent.")
+    if ledger.get("fixture_attempts", {}).get("MM-AI-01") != {"initial": 1, "retry": 1, "mini": 0}:
+        raise EvaluationError("The preserved MM-AI-01 cumulative attempt counters do not match DEC-199.")
+    reserve = _unresolved_reserve_total(ledger)
+    try:
+        recorded_reserve = Decimal(ledger.get("provisional_reserved_usd_total", "0"))
+    except Exception as exc:
+        raise EvaluationError("The unresolved-spend reserve is invalid; stopping before API submission.") from exc
+    if reserve != recorded_reserve or reserve != Decimal("0.045452"):
+        raise EvaluationError("The preserved unknown-spend reserve does not match the two original failures.")
+    round_records = [row for row in records if row.get("round_id") == FORMAL_ROUND_ID]
+    if any(row.get("status") != "completed" for row in round_records):
+        raise EvaluationError("A prior R2 request has a failed or unresolved outcome; stop this round.")
+    manifest, _gold = _load_fixture_data()
+    fixture_order = [row["id"] for row in manifest["fixtures"]]
+    if [row.get("fixture_id") for row in round_records] != fixture_order[:len(round_records)]:
+        raise EvaluationError("R2 request history is not a successful manifest-order prefix; stopping.")
+    for row in round_records:
+        saved = _round_result_path(FORMAL_ROUND_ID, row["fixture_id"], MODEL_FOR_KIND["initial"])
+        if not saved.is_file():
+            raise EvaluationError("A completed R2 ledger attempt has no matching saved result; stopping.")
+        try:
+            result = json.loads(saved.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EvaluationError("A completed R2 result is unreadable; stopping.") from exc
+        if (result.get("status") != "completed" or result.get("round_id") != FORMAL_ROUND_ID
+                or result.get("fixture_id") != row["fixture_id"] or result.get("model") != row.get("model")):
+            raise EvaluationError("A completed R2 ledger attempt does not match its saved result; stopping.")
+    if len(round_records) >= len(fixture_order) or fixture_id != fixture_order[len(round_records)]:
+        raise EvaluationError("DEC-199 allows only the next not-yet-completed fixture in manifest order.")
 
 
 def _assert_no_unresolved_ledgers(current_path):
@@ -898,9 +1148,28 @@ def _ledger_lock(path):
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-def _record_attempt(ledger, fixture_id, attempt_kind):
+def _record_attempt(ledger, fixture_id, attempt_kind, *, round_id=None, prior_luna_attempts=0,
+                    prior_round_attempt=False):
     attempts = ledger.setdefault("fixture_attempts", {}).setdefault(fixture_id, {"initial": 0, "retry": 0, "mini": 0})
-    if attempt_kind == "initial" and attempts["initial"] >= 1:
+    records = ledger.get("request_records", [])
+    if attempt_kind in ("initial", "retry"):
+        luna_record_count = sum(1 for row in records
+                                if row.get("fixture_id") == fixture_id
+                                and row.get("model") == MODEL_FOR_KIND["initial"]
+                                and row.get("attempt_kind") in ("initial", "retry"))
+        luna_counter_count = attempts.get("initial", 0) + attempts.get("retry", 0)
+        if prior_luna_attempts + max(luna_record_count, luna_counter_count) >= LUNA_MAX_ATTEMPTS_PER_FIXTURE:
+            raise EvaluationError("The all-round Luna attempt limit of three per fixture has been reached.")
+    if round_id is not None:
+        _validate_round_id(round_id)
+        if attempt_kind != "initial":
+            raise EvaluationError("DEC196-R2 accepts initial attempts only.")
+        if any(row.get("round_id") == round_id and row.get("fixture_id") == fixture_id
+               and row.get("attempt_kind") == "initial" for row in records):
+            raise EvaluationError("This fixture already has an initial attempt recorded in the requested round.")
+        if prior_round_attempt:
+            raise EvaluationError("This fixture already has an initial attempt recorded in the requested round.")
+    elif attempt_kind == "initial" and attempts["initial"] >= 1:
         raise EvaluationError("Luna initial evaluation already exists for this fixture.")
     if attempt_kind == "retry" and (attempts["initial"] < 1 or attempts["retry"] >= LUNA_MAX_ATTEMPTS_PER_FIXTURE - 1):
         raise EvaluationError("Luna retry requires an initial run and is limited to two per fixture.")
@@ -1124,6 +1393,32 @@ def _safe_diagnostic_value(name, value):
     return value
 
 
+_SAFE_HTTP_DIAGNOSTIC_ENUMS = {
+    "response_content_type": {"json", "html", "text", "other", "missing"},
+    "response_body_state": {"empty", "non_empty"},
+    "response_utf8_decode": {"success", "failed"},
+    "response_json_parse": {"success", "failed", "not_attempted"},
+    "response_error_structure": {"error_object", "other_json", "not_json"},
+}
+
+
+def _safe_http_diagnostics(values):
+    """Return only fixed-shape, bounded diagnostics; never retain raw headers or body."""
+    values = values if isinstance(values, dict) else {}
+    safe = {}
+    for name, allowed in _SAFE_HTTP_DIAGNOSTIC_ENUMS.items():
+        value = values.get(name)
+        safe[name] = value if isinstance(value, str) and value in allowed else "not_attempted" if name == "response_json_parse" else (
+            "not_json" if name == "response_error_structure" else "missing" if name == "response_content_type" else None
+        )
+    count = values.get("response_body_bytes_observed")
+    safe["response_body_bytes_observed"] = count if type(count) is int and 0 <= count <= MAX_ERROR_BODY_BYTES + 1 else 0
+    safe["response_body_size_capped"] = values.get("response_body_size_capped") is True
+    safe["request_id_present"] = values.get("request_id_present") is True
+    safe["request_id_valid"] = values.get("request_id_valid") is True
+    return safe
+
+
 def _classify_api_error(status, error):
     if not isinstance(error, dict):
         return "判定不能"
@@ -1140,24 +1435,66 @@ def _classify_api_error(status, error):
     return "判定不能"
 
 
-def _extract_api_error_details(body, status, request_id=None):
+def _classify_response_content_type(value):
+    if not isinstance(value, str) or not value.strip():
+        return "missing"
+    media_type = value.split(";", 1)[0].strip().lower()
+    if media_type == "application/json" or (media_type.startswith("application/") and media_type.endswith("+json")):
+        return "json"
+    if media_type == "text/html":
+        return "html"
+    if media_type.startswith("text/"):
+        return "text"
+    return "other"
+
+
+def _extract_api_error_details(body, status, request_id=None, content_type=None, body_size_capped=False):
+    try:
+        body_bytes = bytes(body)
+    except (TypeError, ValueError):
+        body_bytes = b""
+    request_id_value = _safe_diagnostic_value("request_id", request_id)
     details = {
         "category": "判定不能",
         "error_type": None,
         "error_code": None,
         "error_param": None,
-        "request_id": _safe_diagnostic_value("request_id", request_id),
+        "request_id": request_id_value,
+        "diagnostics": {
+            "response_content_type": _classify_response_content_type(content_type),
+            "response_body_bytes_observed": min(len(body_bytes), MAX_ERROR_BODY_BYTES + 1),
+            "response_body_size_capped": body_size_capped is True,
+            "response_body_state": "empty" if not body_bytes else "non_empty",
+            "response_utf8_decode": "success",
+            "response_json_parse": "failed",
+            "response_error_structure": "not_json",
+            "request_id_present": request_id is not None,
+            "request_id_valid": request_id_value is not None,
+        },
     }
+    if body_size_capped is True:
+        details["diagnostics"]["response_json_parse"] = "not_attempted"
+        return details
     try:
-        value = json.loads(body.decode("utf-8"))
+        text = body_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        details["diagnostics"]["response_utf8_decode"] = "failed"
+        details["diagnostics"]["response_json_parse"] = "not_attempted"
+        return details
+    try:
+        value = json.loads(text)
+        details["diagnostics"]["response_json_parse"] = "success"
         error = value.get("error") if isinstance(value, dict) else None
         if isinstance(error, dict):
+            details["diagnostics"]["response_error_structure"] = "error_object"
             details["error_type"] = _safe_diagnostic_value("error_type", error.get("type"))
             details["error_code"] = _safe_diagnostic_value("error_code", error.get("code"))
             details["error_param"] = _safe_diagnostic_value("error_param", error.get("param"))
             details["category"] = _classify_api_error(status, error)
-    except (UnicodeDecodeError, json.JSONDecodeError, AttributeError, TypeError):
-        pass
+        else:
+            details["diagnostics"]["response_error_structure"] = "other_json"
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        details["diagnostics"]["response_json_parse"] = "failed"
     return details
 
 
@@ -1186,10 +1523,16 @@ def send_request(body, *, api_key, project_id, opener: Callable = urllib.request
     except urllib.error.HTTPError as exc:
         headers = getattr(exc, "headers", None) or {}
         try:
-            error_body = exc.read(8192)
+            error_body = exc.read(MAX_ERROR_BODY_BYTES + 1)
         finally:
             exc.close()
-        details = _extract_api_error_details(error_body, exc.code, headers.get("x-request-id"))
+        details = _extract_api_error_details(
+            error_body,
+            exc.code,
+            headers.get("x-request-id"),
+            headers.get("Content-Type"),
+            len(error_body) > MAX_ERROR_BODY_BYTES,
+        )
         raise ResponseFailure(exc.code, **details) from None
     except urllib.error.URLError as exc:
         # Do not retry. The request might have reached OpenAI before the connection failed.
@@ -1202,14 +1545,76 @@ def send_request(body, *, api_key, project_id, opener: Callable = urllib.request
         raise ResponseFailure("invalid", "invalid_response_json") from None
 
 
-def _check_attempt_rules(ledger, fixture_id, attempt_kind):
+def _check_attempt_rules(ledger, fixture_id, attempt_kind, *, round_id=None, prior_luna_attempts=0,
+                         prior_round_attempt=False):
     if ledger["request_count"] >= MAX_REQUESTS:
         raise EvaluationError("The evaluation-wide 48-request ceiling has been reached.")
-    _record_attempt(ledger, fixture_id, attempt_kind)
+    _record_attempt(ledger, fixture_id, attempt_kind, round_id=round_id,
+                    prior_luna_attempts=prior_luna_attempts,
+                    prior_round_attempt=prior_round_attempt)
+
+
+def _historical_luna_attempt_count(fixture_id, current_ledger_path):
+    """Count past-month Luna attempts so a new month or round cannot reset fixture limits."""
+    total = 0
+    for path in RESULTS_DIR.glob("usage-????-??.json"):
+        if path == current_ledger_path:
+            continue
+        try:
+            ledger = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EvaluationError("A prior Usage ledger is unreadable; stopping without an API call.") from exc
+        if not isinstance(ledger, dict):
+            raise EvaluationError("A prior Usage ledger is invalid; stopping without an API call.")
+        attempts = ledger.get("fixture_attempts", {}).get(fixture_id, {})
+        try:
+            counters = attempts.get("initial", 0) + attempts.get("retry", 0)
+        except (AttributeError, TypeError) as exc:
+            raise EvaluationError("A prior Usage ledger has invalid attempt counters; stopping without an API call.") from exc
+        records = ledger.get("request_records", [])
+        if not isinstance(records, list):
+            raise EvaluationError("A prior Usage ledger has invalid request history; stopping without an API call.")
+        if any(not isinstance(row, dict) for row in records):
+            raise EvaluationError("A prior Usage ledger has invalid request history; stopping without an API call.")
+        recorded = sum(1 for row in records
+                       if row.get("fixture_id") == fixture_id
+                       and row.get("model") == MODEL_FOR_KIND["initial"]
+                       and row.get("attempt_kind") in ("initial", "retry"))
+        total += max(counters, recorded)
+    return total
+
+
+def _has_historical_round_attempt(round_id, fixture_id, current_ledger_path):
+    for path in RESULTS_DIR.glob("usage-????-??.json"):
+        if path == current_ledger_path:
+            continue
+        try:
+            ledger = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise EvaluationError("A prior Usage ledger is unreadable; stopping without an API call.") from exc
+        records = ledger.get("request_records", []) if isinstance(ledger, dict) else None
+        if not isinstance(records, list) or any(not isinstance(row, dict) for row in records):
+            raise EvaluationError("A prior Usage ledger has invalid request history; stopping without an API call.")
+        if any(row.get("round_id") == round_id and row.get("fixture_id") == fixture_id
+               and row.get("attempt_kind") == "initial" for row in records):
+            return True
+    return False
 
 
 def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_hard_limit_verified,
-            model_access_verified, api_key=None, project_id=None, opener=urllib.request.urlopen, now=None):
+            model_access_verified, api_key=None, project_id=None, opener=urllib.request.urlopen, now=None,
+            limited_exception=False, mm_ai_02_one_shot_after_failed_retry=False, round_id=None,
+            r2_development_risk_exception=False):
+    if round_id is not None:
+        _validate_round_id(round_id)
+        if attempt_kind != "initial" or limited_exception or mm_ai_02_one_shot_after_failed_retry:
+            raise EvaluationError("DEC196-R2 permits only a standard initial request; exception modes are forbidden.")
+    if mm_ai_02_one_shot_after_failed_retry and not limited_exception:
+        raise EvaluationError("The MM-AI-02 one-shot exception also requires --limited-unknown-spend-exception.")
+    if mm_ai_02_one_shot_after_failed_retry and (fixture_id, attempt_kind) != ("MM-AI-02", "initial"):
+        raise EvaluationError("The MM-AI-02 one-shot exception only permits MM-AI-02 initial.")
+    if r2_development_risk_exception and round_id != FORMAL_ROUND_ID:
+        raise EvaluationError("DEC-199 risk acceptance is limited to DEC196-R2.")
     if not budget_hard_limit_verified:
         raise EvaluationError("Confirm the evaluation project's $5 monthly hard limit in the platform before running.")
     if not model_access_verified:
@@ -1226,12 +1631,29 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
     ledger_path = _ledger_path(now)
     with _ledger_lock(ledger_path):
         _assert_no_unresolved_ledgers(ledger_path)
-        ledger = _read_ledger(ledger_path, now)
-        _check_attempt_rules(ledger, fixture_id, attempt_kind)
+        ledger = _read_ledger(ledger_path, now, allow_limited_exception=limited_exception,
+                              allow_r2_development_risk=r2_development_risk_exception)
+        if round_id == FORMAL_ROUND_ID and ledger.get("unknown_spend") and not r2_development_risk_exception:
+            raise EvaluationError("DEC196-R2 remains blocked by unknown spend without the explicit DEC-199 exception.")
+        prior_luna_attempts = _historical_luna_attempt_count(fixture_id, ledger_path)
+        prior_round_attempt = (round_id is not None and
+                               _has_historical_round_attempt(round_id, fixture_id, ledger_path))
+        if limited_exception:
+            if mm_ai_02_one_shot_after_failed_retry:
+                _assert_mm_ai_02_one_shot_eligible(ledger, fixture_id=fixture_id, attempt_kind=attempt_kind)
+            else:
+                _assert_limited_exception_eligible(ledger, fixture_id=fixture_id, attempt_kind=attempt_kind)
+        if r2_development_risk_exception:
+            _assert_r2_development_risk_eligible(ledger, fixture_id=fixture_id)
+        _check_attempt_rules(ledger, fixture_id, attempt_kind, round_id=round_id,
+                             prior_luna_attempts=prior_luna_attempts,
+                             prior_round_attempt=prior_round_attempt)
         effective_spend = _dashboard_spend(ledger, platform_mtd, checked_at)
         if effective_spend >= API_HARD_LIMIT_USD:
             raise EvaluationError("The verified project spend is already at or above its $5 hard limit.")
-        projected = effective_spend + reserve
+        existing_reserve = (_unresolved_reserve_total(ledger)
+                            if limited_exception or r2_development_risk_exception else Decimal("0"))
+        projected = effective_spend + existing_reserve + reserve
         if projected >= LOCAL_STOP_USD:
             raise EvaluationError("The next request's conservative estimate would reach the local $4 stop.")
         if projected >= LOCAL_WARNING_USD:
@@ -1239,7 +1661,23 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
         else:
             warning = None
 
-        attempt_number = ledger["fixture_attempts"][fixture_id][attempt_kind]
+        attempt_number = 1 if round_id is not None else ledger["fixture_attempts"][fixture_id][attempt_kind]
+        round_result_path = None
+        if round_id is not None:
+            round_dir = _ensure_round_metadata(round_id, model, now=now)
+            round_result_path = round_dir / "results" / f"{fixture_id}-{model}-initial-01.json"
+            results_dir = round_result_path.parent
+            if results_dir.exists():
+                expected_result_names = {
+                    f"{fixture['id']}-{model}-initial-01.json"
+                    for fixture in _load_fixture_data()[0]["fixtures"]
+                }
+                unexpected = [path.name for path in results_dir.glob("*.json")
+                              if path.name not in expected_result_names]
+                if unexpected:
+                    raise EvaluationError("The formal round contains an unexpected result file; refusing to mix data.")
+            if round_result_path.exists():
+                raise EvaluationError("A result already exists at this round/fixture path; refusing to overwrite it.")
         request_record = {
             "attempt_id": uuid.uuid4().hex,
             "fixture_id": fixture_id,
@@ -1250,13 +1688,21 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
             "checked_at_utc": checked_at.isoformat(),
             "status": "in_progress",
         }
+        if round_id is not None:
+            request_record["round_id"] = round_id
+        if r2_development_risk_exception:
+            request_record["development_risk_exception_decision"] = R2_RISK_DECISION_ID
+            request_record["prior_unknown_cost_assumption"] = "zero_for_development_decision_only_not_invoice_fact"
+        if limited_exception:
+            request_record["limited_exception"] = True
+            request_record["limited_exception_sequence"] = ledger.get("limited_exception_request_count", 0) + 1
+            ledger["limited_exception_request_count"] = request_record["limited_exception_sequence"]
+            if mm_ai_02_one_shot_after_failed_retry:
+                request_record["limited_exception_scope"] = "mm_ai_02_initial_after_mm_ai_01_retry_http_400"
         ledger["request_count"] += 1
         ledger["request_records"].append(request_record)
         ledger["unknown_spend"] = True
-        ledger["provisional_reserved_usd_total"] = str(sum(
-            (Decimal(item.get("provisional_reserved_usd", "0")) for item in ledger["request_records"]
-             if item.get("status") in ("in_progress", "unknown_spend")), Decimal("0")
-        ))
+        ledger["provisional_reserved_usd_total"] = str(_unresolved_reserve_total(ledger))
         _write_json_atomic(ledger_path, ledger)
         try:
             response, request_id, elapsed_ms = send_request(body, api_key=api_key, project_id=project_id, opener=opener)
@@ -1285,8 +1731,8 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
         ledger["estimated_since_dashboard_check_usd"] = str(
             Decimal(ledger.get("estimated_since_dashboard_check_usd", "0")) + actual_estimate
         )
-        ledger["unknown_spend"] = False
-        ledger["provisional_reserved_usd_total"] = "0"
+        if not limited_exception and not r2_development_risk_exception:
+            ledger["unknown_spend"] = False
         request_record.update({
             "status": "completed",
             "response_id": response.get("id"),
@@ -1297,12 +1743,15 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
             "cached_input_tokens": ((usage.get("input_tokens_details") or {}).get("cached_tokens")),
             "estimated_cost_usd": str(actual_estimate),
         })
+        ledger["provisional_reserved_usd_total"] = str(_unresolved_reserve_total(ledger))
         total_after = Decimal(ledger["dashboard_baseline_usd"]) + Decimal(ledger["estimated_since_dashboard_check_usd"])
         request_record["local_warning_reached"] = total_after >= LOCAL_WARNING_USD
         _write_json_atomic(ledger_path, ledger)
         result = {
             "status": "completed",
             "evaluation_class": "formal_initial" if attempt_kind == "initial" else "recovery_reference",
+            "limited_exception": bool(limited_exception),
+            "limited_exception_sequence": request_record.get("limited_exception_sequence"),
             "fixture_id": fixture_id,
             "fixture_filename": fixture["filename"],
             "model": model,
@@ -1333,9 +1782,16 @@ def run_one(*, fixture_id, attempt_kind, platform_mtd, usage_checked_at, budget_
             "metrics": metrics,
             "row_details": row_details,
         }
-        RESULT_DIR = RESULTS_DIR / _month_key(now)
-        RESULT_DIR.mkdir(parents=True, exist_ok=True)
-        result_file = RESULT_DIR / f"{fixture_id}-{model}-{attempt_kind}-{attempt_number:02d}.json"
+        if round_id is not None:
+            result["round_id"] = round_id
+            result_file = round_result_path
+            result_file.parent.mkdir(parents=True, exist_ok=True)
+        else:
+            RESULT_DIR = RESULTS_DIR / _month_key(now)
+            RESULT_DIR.mkdir(parents=True, exist_ok=True)
+            result_file = RESULT_DIR / f"{fixture_id}-{model}-{attempt_kind}-{attempt_number:02d}.json"
+        if result_file.exists():
+            raise EvaluationError("Refusing to overwrite an existing saved evaluation result.")
         _write_json_atomic(result_file, result)
     return result, warning
 
@@ -1365,7 +1821,12 @@ def preflight_summary():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", help="Send exactly one paid Responses API request. Default mode is offline.")
+    parser.add_argument("--execute-round", action="store_true",
+                        help="Run DEC196-R2 sequentially; stops on the first failed, unknown, stale-Usage, or budget-blocked request.")
+    parser.add_argument("--accept-r2-unresolved-spend-risk", action="store_true",
+                        help="Apply DEC-199's one-time development-risk decision to DEC196-R2 only; preserves unknown spend and reserves.")
     parser.add_argument("--summarize", action="store_true", help="Aggregate saved fixture results offline; never sends an API request.")
+    parser.add_argument("--round-id", help="Explicit independent formal round ID (currently DEC196-R2).")
     parser.add_argument("--recovery-reference", action="store_true",
                         help="Summarize MM-AI-01 retry plus MM-AI-02..12 initial results as nonformal reference only.")
     parser.add_argument("--reference-retry-number", type=int, choices=(1, 2),
@@ -1389,10 +1850,98 @@ def main(argv=None):
     parser.add_argument("--attribution-reference", help="Nonsecret reference to the evidence for the exact request cost.")
     parser.add_argument("--budget-hard-limit-verified", action="store_true", help="Assert the dedicated project has $5/month and Enforce a hard limit enabled.")
     parser.add_argument("--model-access-verified", action="store_true", help="Assert the dedicated project currently permits the requested model.")
+    parser.add_argument("--limited-unknown-spend-exception", action="store_true",
+                        help="Use the user's one-time, max-three-request exception; keeps unknown_spend set and enforces its fixed sequence.")
+    parser.add_argument("--mm-ai-02-one-shot-after-failed-retry", action="store_true",
+                        help="One-time MM-AI-02 initial only after the recorded MM-AI-01 retry HTTP 400; requires the limited-exception flag.")
     args = parser.parse_args(argv)
     try:
         if args.summarize and args.execute:
             raise EvaluationError("--summarize and --execute cannot be combined.")
+        if args.execute and args.execute_round:
+            raise EvaluationError("Choose one single-request or formal-round execution mode.")
+        if args.accept_r2_unresolved_spend_risk and not args.execute_round:
+            raise EvaluationError("--accept-r2-unresolved-spend-risk is valid only with --execute-round.")
+        if args.execute_round:
+            if (args.round_id != FORMAL_ROUND_ID or not args.accept_r2_unresolved_spend_risk
+                    or args.fixture_id or args.attempt_kind != "initial" or args.summarize
+                    or args.recovery_reference or args.limited_unknown_spend_exception
+                    or args.mm_ai_02_one_shot_after_failed_retry or args.reason):
+                raise EvaluationError("DEC-199 batch execution requires only DEC196-R2 initial mode and its explicit risk flag.")
+            if not args.budget_hard_limit_verified or not args.model_access_verified:
+                raise EvaluationError("Confirm the existing $5 enforced limit and gpt-6-luna access before running DEC196-R2.")
+            if args.platform_mtd_usd is None or args.usage_checked_at is None:
+                raise EvaluationError("DEC196-R2 requires a current Usage amount and its UTC observation time.")
+            try:
+                platform_mtd = Decimal(args.platform_mtd_usd)
+            except Exception as exc:
+                raise EvaluationError("--platform-mtd-usd must be a nonnegative decimal USD amount.") from exc
+            if platform_mtd < 0:
+                raise EvaluationError("--platform-mtd-usd cannot be negative.")
+            api_key = os.environ.get("OPENAI_API_KEY")
+            project_id = os.environ.get("OPENAI_PROJECT_ID")
+            if not api_key or not project_id:
+                raise EvaluationError("OPENAI_API_KEY and OPENAI_PROJECT_ID must be set in the environment.")
+            fixture_manifest, _gold = _load_fixture_data()
+            fixture_order = [row["id"] for row in fixture_manifest["fixtures"]]
+            current_now = _utc_now()
+            ledger_path = _ledger_path(current_now)
+            _assert_no_unresolved_ledgers(ledger_path)
+            current_ledger = _read_ledger(ledger_path, current_now, allow_r2_development_risk=True)
+            if current_ledger.get("unknown_spend"):
+                already_completed = sum(1 for row in current_ledger.get("request_records", [])
+                                        if row.get("round_id") == FORMAL_ROUND_ID)
+                if already_completed < len(fixture_order):
+                    _assert_r2_development_risk_eligible(
+                        current_ledger, fixture_id=fixture_order[already_completed]
+                    )
+                else:
+                    raise EvaluationError("DEC196-R2 already has 12 request records; no further send is permitted.")
+            else:
+                already_completed = sum(1 for row in current_ledger.get("request_records", [])
+                                        if row.get("round_id") == FORMAL_ROUND_ID)
+                if already_completed:
+                    raise EvaluationError("R2 continuation requires the DEC-199 unresolved-risk state to remain intact.")
+            completed = []
+            for fixture in fixture_manifest["fixtures"][already_completed:]:
+                result, warning = run_one(
+                    fixture_id=fixture["id"], attempt_kind="initial", platform_mtd=platform_mtd,
+                    usage_checked_at=args.usage_checked_at,
+                    budget_hard_limit_verified=args.budget_hard_limit_verified,
+                    model_access_verified=args.model_access_verified, api_key=api_key, project_id=project_id,
+                    round_id=FORMAL_ROUND_ID, r2_development_risk_exception=True,
+                )
+                completed.append(result)
+                if warning:
+                    print(warning, file=sys.stderr)
+                print(json.dumps({
+                    "round_id": FORMAL_ROUND_ID, "fixture_id": result["fixture_id"],
+                    "model": result["model"], "status": "completed",
+                    "metrics": result["metrics"], "estimated_api_cost_usd": result["estimated_api_cost_usd"],
+                    "billing_invoice_amount_known": False,
+                }, ensure_ascii=False), flush=True)
+            saved_results = load_saved_results(attempt_kind="initial", attempt_number=1,
+                                               round_id=FORMAL_ROUND_ID)
+            summary = aggregate_evaluation(saved_results, expected_round_id=FORMAL_ROUND_ID)
+            summary["summary_persisted"] = False
+            print(json.dumps({"round_id": FORMAL_ROUND_ID, "completed_this_run": len(completed),
+                              "formal_summary": summary, "billing_invoice_amount_known": False},
+                             ensure_ascii=False, indent=2))
+            return 0
+        if args.round_id is not None:
+            _validate_round_id(args.round_id)
+            if not (args.execute or args.summarize):
+                raise EvaluationError("--round-id is valid only with --execute or --summarize.")
+            if args.recovery_reference:
+                raise EvaluationError("--round-id cannot be combined with DEC-198 recovery-reference mode.")
+        if args.limited_unknown_spend_exception and not args.execute:
+            raise EvaluationError("--limited-unknown-spend-exception is valid only with --execute.")
+        if args.mm_ai_02_one_shot_after_failed_retry and not args.execute:
+            raise EvaluationError("--mm-ai-02-one-shot-after-failed-retry is valid only with --execute.")
+        if args.mm_ai_02_one_shot_after_failed_retry and not args.limited_unknown_spend_exception:
+            raise EvaluationError("--mm-ai-02-one-shot-after-failed-retry also requires --limited-unknown-spend-exception.")
+        if args.mm_ai_02_one_shot_after_failed_retry and (args.fixture_id, args.attempt_kind) != ("MM-AI-02", "initial"):
+            raise EvaluationError("--mm-ai-02-one-shot-after-failed-retry only permits MM-AI-02 initial.")
         if args.reference_retry_number is not None and not args.recovery_reference:
             raise EvaluationError("--reference-retry-number is only valid with --recovery-reference.")
         if args.recovery_reference and not args.summarize:
@@ -1451,18 +2000,36 @@ def main(argv=None):
                 results = load_saved_results(
                     attempt_kind=args.attempt_kind,
                     attempt_number=args.summary_attempt_number,
+                    round_id=args.round_id,
                 )
-                summary = aggregate_evaluation(results, review_decisions=decisions)
+                summary = aggregate_evaluation(
+                    results, review_decisions=decisions, expected_round_id=args.round_id
+                )
                 created_at = _utc_now()
                 summary_filename = (f"summary-{summary.get('model') or MODEL_FOR_KIND[args.attempt_kind]}"
                                    f"-{args.attempt_kind}-{args.summary_attempt_number:02d}.json")
             summary["summary_created_at_utc"] = created_at.isoformat()
-            summary_dir = RESULTS_DIR / _month_key()
+            summary_dir = (_round_directory(args.round_id) if args.round_id is not None else
+                           RESULTS_DIR / _month_key())
             summary_path = summary_dir / summary_filename
-            if args.recovery_reference and summary_path.exists():
-                raise EvaluationError("Refusing to overwrite an existing recovery reference summary.")
-            _write_json_atomic(summary_path, summary)
-            summary["summary_saved_to"] = str(summary_path.relative_to(ROOT))
+            if args.round_id is not None:
+                final_review = summary["critical_hallucinations"]["pending_review_count"] == 0
+                complete = (summary["fixture_count_evaluated"] == 12
+                            and not summary["missing_fixture_ids"]
+                            and not summary["api_failure_fixture_ids"])
+                if complete and final_review and summary["status"] in ("合格", "不合格"):
+                    if summary_path.exists():
+                        raise EvaluationError("Refusing to overwrite an existing formal round summary.")
+                    _write_json_atomic(summary_path, summary)
+                    summary["summary_saved_to"] = _display_path(summary_path)
+                else:
+                    summary["summary_saved_to"] = None
+                    summary["summary_persisted"] = False
+            else:
+                if args.recovery_reference and summary_path.exists():
+                    raise EvaluationError("Refusing to overwrite an existing recovery reference summary.")
+                _write_json_atomic(summary_path, summary)
+                summary["summary_saved_to"] = _display_path(summary_path)
             print(json.dumps(summary, ensure_ascii=False, indent=2))
             return 0
         if args.review_candidate:
@@ -1472,6 +2039,8 @@ def main(argv=None):
             return 0
         if not args.fixture_id:
             raise EvaluationError("--fixture-id is required; each paid call is one explicit request.")
+        if args.round_id is not None and (args.attempt_kind != "initial" or args.summary_attempt_number != 1):
+            raise EvaluationError("DEC196-R2 permits only the initial attempt kind.")
         if args.attempt_kind != "initial" and not args.reason:
             raise EvaluationError("--reason is required for a retry or Mini comparison.")
         if args.platform_mtd_usd is None:
@@ -1493,17 +2062,26 @@ def main(argv=None):
             model_access_verified=args.model_access_verified,
             api_key=api_key,
             project_id=project_id,
+            limited_exception=args.limited_unknown_spend_exception,
+            mm_ai_02_one_shot_after_failed_retry=args.mm_ai_02_one_shot_after_failed_retry,
+            round_id=args.round_id,
         )
         if warning:
             print(warning, file=sys.stderr)
         print(json.dumps({
             "fixture_id": result["fixture_id"],
+            "round_id": result.get("round_id"),
             "model": result["model"],
             "status": "completed",
             "metrics": result["metrics"],
             "estimated_api_cost_usd": result["estimated_api_cost_usd"],
+            "limited_exception": bool(args.limited_unknown_spend_exception),
             "billing_invoice_amount_known": False,
-            "result_saved_to": str((RESULTS_DIR / _month_key() / f"{result['fixture_id']}-{result['model']}-{args.attempt_kind}-{result['attempt_number_for_kind']:02d}.json").relative_to(ROOT)),
+            "result_saved_to": _display_path(
+                _round_result_path(args.round_id, result["fixture_id"], result["model"])
+                if args.round_id is not None else
+                RESULTS_DIR / _month_key() / f"{result['fixture_id']}-{result['model']}-{args.attempt_kind}-{result['attempt_number_for_kind']:02d}.json"
+            ),
         }, ensure_ascii=False, indent=2))
         return 0
     except ResponseFailure as exc:

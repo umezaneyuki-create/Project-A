@@ -19,6 +19,7 @@
       <dt>更新日時</dt><dd>{{ source.updated_at }}</dd>
     </dl>
     <p><a href="{% url 'meal-menu-source-file' source.pk %}" target="_blank" rel="noopener">原本をアプリ内で閲覧</a></p>
+    {% if ai_mock_ui_enabled and ai_mock_source_supported %}<p><a href="{% url 'meal-menu-ai-mock-start' source.pk %}">開発用・模擬候補確認</a>（実AI解析ではありません）</p>{% endif %}
   </main>
 </body>
 </html>

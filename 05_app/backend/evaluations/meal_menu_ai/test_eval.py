@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import contextlib
+import io
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -97,6 +100,7 @@ class RequestAndParsingTests(unittest.TestCase):
             "param": "input[1].content[1]", "message": "private-body-and-secret-marker",
         }}).encode("utf-8")
         headers = Message()
+        headers["Content-Type"] = "application/json; charset=utf-8"
         headers["x-request-id"] = "req_mock_123"
         error = urllib.error.HTTPError(runner.API_ENDPOINT, 400, "Bad Request", headers, BytesIO(body))
         with self.assertRaises(runner.ResponseFailure) as raised:
@@ -108,8 +112,98 @@ class RequestAndParsingTests(unittest.TestCase):
         self.assertEqual("unsupported_file", failure.error_code)
         self.assertEqual("input[1].content[1]", failure.error_param)
         self.assertEqual("req_mock_123", failure.request_id)
+        diagnostics = failure.safe_diagnostics()
+        self.assertEqual(400, diagnostics["http_status"])
+        self.assertEqual("json", diagnostics["response_content_type"])
+        self.assertEqual("error_object", diagnostics["response_error_structure"])
+        self.assertTrue(diagnostics["request_id_present"])
+        self.assertTrue(diagnostics["request_id_valid"])
         self.assertNotIn("private-body", str(failure))
         self.assertNotIn("secret-marker", str(failure))
+
+    def test_http_error_classifies_html_empty_text_invalid_json_and_invalid_utf8(self):
+        cases = (
+            (b"<html>private response</html>", "text/html; charset=utf-8", "html", "success", "failed", "not_json"),
+            (b"", None, "missing", "success", "failed", "not_json"),
+            (b"plain private text", "text/plain", "text", "success", "failed", "not_json"),
+            (b"{broken", "application/json", "json", "success", "failed", "not_json"),
+            (b"\xff\xfe", "application/json", "json", "failed", "not_attempted", "not_json"),
+        )
+        for body, content_type, ct_result, utf8_result, json_result, structure_result in cases:
+            with self.subTest(content_type=ct_result, body_state=bool(body)):
+                headers = Message()
+                if content_type is not None:
+                    headers["Content-Type"] = content_type
+                error = urllib.error.HTTPError(runner.API_ENDPOINT, 400, "Bad Request", headers, BytesIO(body))
+                with self.assertRaises(runner.ResponseFailure) as raised:
+                    runner.send_request({}, api_key="dummy-key", project_id="dummy-project",
+                                        opener=lambda *_a, **_k: (_ for _ in ()).throw(error))
+                diagnostics = raised.exception.safe_diagnostics()
+                self.assertEqual(400, diagnostics["http_status"])
+                self.assertEqual(ct_result, diagnostics["response_content_type"])
+                self.assertEqual("empty" if not body else "non_empty", diagnostics["response_body_state"])
+                self.assertEqual(utf8_result, diagnostics["response_utf8_decode"])
+                self.assertEqual(json_result, diagnostics["response_json_parse"])
+                self.assertEqual(structure_result, diagnostics["response_error_structure"])
+                self.assertFalse(diagnostics["request_id_present"])
+                self.assertFalse(diagnostics["request_id_valid"])
+                self.assertEqual("判定不能", diagnostics["category"])
+
+    def test_http_error_classifies_other_json_and_invalid_request_id(self):
+        body = json.dumps({"message": "private marker"}).encode("utf-8")
+        headers = Message()
+        headers["Content-Type"] = "application/problem+json"
+        headers["x-request-id"] = "request id contains spaces"
+        error = urllib.error.HTTPError(runner.API_ENDPOINT, 400, "Bad Request", headers, BytesIO(body))
+        with self.assertRaises(runner.ResponseFailure) as raised:
+            runner.send_request({}, api_key="dummy-key", project_id="dummy-project",
+                                opener=lambda *_a, **_k: (_ for _ in ()).throw(error))
+        diagnostic = raised.exception.safe_diagnostics()
+        self.assertEqual("json", diagnostic["response_content_type"])
+        self.assertEqual("success", diagnostic["response_json_parse"])
+        self.assertEqual("other_json", diagnostic["response_error_structure"])
+        self.assertTrue(diagnostic["request_id_present"])
+        self.assertFalse(diagnostic["request_id_valid"])
+        self.assertIsNone(diagnostic["request_id"])
+        self.assertEqual("判定不能", diagnostic["category"])
+
+    def test_http_error_caps_body_observation_without_saving_body(self):
+        secret = b"body-secret-marker"
+        body = b'{"error":{"type":"invalid_request_error","code":"bad_request"}}' + b" " * 8500 + secret
+        headers = Message()
+        headers["Content-Type"] = "application/json"
+        error = urllib.error.HTTPError(runner.API_ENDPOINT, 400, "Bad Request", headers, BytesIO(body))
+        with self.assertRaises(runner.ResponseFailure) as raised:
+            runner.send_request({}, api_key="dummy-key", project_id="dummy-project",
+                                opener=lambda *_a, **_k: (_ for _ in ()).throw(error))
+        diagnostic = raised.exception.safe_diagnostics()
+        self.assertEqual(runner.MAX_ERROR_BODY_BYTES + 1, diagnostic["response_body_bytes_observed"])
+        self.assertTrue(diagnostic["response_body_size_capped"])
+        self.assertEqual("not_attempted", diagnostic["response_json_parse"])
+        self.assertEqual("not_json", diagnostic["response_error_structure"])
+        self.assertNotIn(secret.decode(), str(raised.exception))
+
+    def test_http_error_console_rendering_contains_only_safe_diagnostics(self):
+        secret = "console-secret-marker"
+        failure = runner.ResponseFailure(
+            400, category="判定不能", error_code="bad_request",
+            diagnostics={"response_content_type": "html", "response_body_bytes_observed": 24,
+                         "response_body_size_capped": False, "response_body_state": "non_empty",
+                         "response_utf8_decode": "success", "response_json_parse": "failed",
+                         "response_error_structure": "not_json", "request_id_present": False,
+                         "request_id_valid": False, "raw_body": secret, "content_type": secret},
+        )
+        output = io.StringIO()
+        with patch.object(runner, "run_one", side_effect=failure), contextlib.redirect_stderr(output):
+            self.assertEqual(2, runner.main([
+                "--execute", "--fixture-id", "MM-AI-01", "--attempt-kind", "initial",
+                "--platform-mtd-usd", "0", "--usage-checked-at", datetime.now(timezone.utc).isoformat(),
+                "--budget-hard-limit-verified", "--model-access-verified",
+            ]))
+        rendered = output.getvalue()
+        self.assertIn('"response_content_type": "html"', rendered)
+        self.assertNotIn(secret, rendered)
+        self.assertNotIn("raw_body", rendered)
 
     def test_http_error_rejects_invalid_diagnostic_values_and_malformed_json(self):
         body = json.dumps({"error": {
@@ -425,9 +519,330 @@ class RecoveryReferenceTests(unittest.TestCase):
         with patch.object(runner, "send_request", opener), patch("sys.stderr"):
             self.assertEqual(2, runner.main(["--summarize", "--recovery-reference"]))
             self.assertEqual(2, runner.main(["--execute", "--recovery-reference", "--reference-retry-number", "1"]))
+
+
+class FormalRoundTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        _manifest, golden = runner._load_fixture_data()
+        cls.golden = golden["fixtures"]
+
+    def results_from_golden(self, *, round_id="DEC196-R2"):
+        rows = []
+        for fixture_id, payload in self.golden.items():
+            row = {
+                "fixture_id": fixture_id,
+                "model": runner.MODEL_FOR_KIND["initial"],
+                "attempt_kind": "initial",
+                "attempt_number_for_kind": 1,
+                "status": "completed",
+                "extracted_records": json.loads(json.dumps(payload["records"], ensure_ascii=False)),
+            }
+            if round_id is not None:
+                row["round_id"] = round_id
+            rows.append(row)
+        return rows
+
+    def test_round_execution_saves_separately_and_duplicate_is_rejected(self):
+        now = datetime.now(timezone.utc)
+        old_result = {"legacy": "preserve"}
+        gold = self.golden["MM-AI-02"]["records"]
+        opener = unittest.mock.Mock(return_value=FakeResponse(response_for(gold)))
+        with tempfile.TemporaryDirectory() as temporary:
+            results_root = Path(temporary)
+            legacy = results_root / f"{now:%Y-%m}" / "MM-AI-02-gpt-6-luna-initial-01.json"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text(json.dumps(old_result), encoding="utf-8")
+            ledger = runner._default_ledger(now)
+            ledger.update({"request_count": 3, "limited_exception_request_count": 2,
+                           "estimated_usd": "0.100000", "estimated_since_dashboard_check_usd": "0.100000"})
+            runner._write_json_atomic(results_root / f"usage-{now:%Y-%m}.json", ledger)
+            with patch.object(runner, "RESULTS_DIR", results_root):
+                result, _warning = runner.run_one(
+                    fixture_id="MM-AI-02", attempt_kind="initial", round_id="DEC196-R2",
+                    platform_mtd=Decimal("0"), usage_checked_at=now.isoformat(),
+                    budget_hard_limit_verified=True, model_access_verified=True,
+                    api_key="dummy", project_id="project-dummy", opener=opener, now=now,
+                )
+                self.assertEqual("DEC196-R2", result["round_id"])
+                saved = results_root / "rounds" / "DEC196-R2" / "results" / "MM-AI-02-gpt-6-luna-initial-01.json"
+                self.assertTrue(saved.is_file())
+                self.assertEqual(old_result, json.loads(legacy.read_text(encoding="utf-8")))
+                round_meta = json.loads((saved.parents[1] / "round.json").read_text(encoding="utf-8"))
+                self.assertEqual("DEC196-R2", round_meta["round_id"])
+                self.assertTrue(round_meta["manifest_sha256"])
+                saved_ledger = json.loads((results_root / f"usage-{now:%Y-%m}.json").read_text(encoding="utf-8"))
+                self.assertEqual(4, saved_ledger["request_count"])
+                self.assertEqual(2, saved_ledger["limited_exception_request_count"])
+                self.assertGreater(Decimal(saved_ledger["estimated_usd"]), Decimal("0.100000"))
+                with self.assertRaisesRegex(runner.EvaluationError, "already has an initial"):
+                    runner.run_one(
+                        fixture_id="MM-AI-02", attempt_kind="initial", round_id="DEC196-R2",
+                        platform_mtd=Decimal("0"), usage_checked_at=now.isoformat(),
+                        budget_hard_limit_verified=True, model_access_verified=True,
+                        api_key="dummy", project_id="project-dummy", opener=opener, now=now,
+                    )
+        self.assertEqual(1, opener.call_count)
+
+    def test_round_summary_saves_only_final_complete_round_and_never_overwrites(self):
+        now = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as temporary:
+            results_root = Path(temporary)
+            with patch.object(runner, "RESULTS_DIR", results_root):
+                round_dir = runner._ensure_round_metadata("DEC196-R2", "gpt-6-luna", now=now)
+                results_dir = round_dir / "results"
+                results_dir.mkdir()
+                for row in self.results_from_golden():
+                    path = results_dir / f"{row['fixture_id']}-gpt-6-luna-initial-01.json"
+                    path.write_text(json.dumps(row, ensure_ascii=False), encoding="utf-8")
+                legacy_summary = results_root / f"{now:%Y-%m}" / "summary-gpt-6-luna-initial-01.json"
+                legacy_summary.parent.mkdir()
+                legacy_summary.write_text("legacy", encoding="utf-8")
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(0, runner.main(["--summarize", "--round-id", "DEC196-R2"]))
+                final_summary = round_dir / "summary-gpt-6-luna-initial-01.json"
+                saved = json.loads(final_summary.read_text(encoding="utf-8"))
+                self.assertEqual("DEC196-R2", saved["round_id"])
+                self.assertEqual("legacy", legacy_summary.read_text(encoding="utf-8"))
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(2, runner.main(["--summarize", "--round-id", "DEC196-R2"]))
+
+    def test_round_summary_does_not_persist_pending_human_critical_review(self):
+        now = datetime.now(timezone.utc)
+        rows = self.results_from_golden()
+        rows[0]["extracted_records"][0]["target_date"] = "2026-12-31"
+        with tempfile.TemporaryDirectory() as temporary:
+            results_root = Path(temporary)
+            with patch.object(runner, "RESULTS_DIR", results_root):
+                round_dir = runner._ensure_round_metadata("DEC196-R2", "gpt-6-luna", now=now)
+                results_dir = round_dir / "results"
+                results_dir.mkdir()
+                for row in rows:
+                    (results_dir / f"{row['fixture_id']}-gpt-6-luna-initial-01.json").write_text(
+                        json.dumps(row, ensure_ascii=False), encoding="utf-8"
+                    )
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(0, runner.main(["--summarize", "--round-id", "DEC196-R2"]))
+                displayed = json.loads(output.getvalue())
+                self.assertEqual("要確認", displayed["status"])
+                self.assertIsNone(displayed["summary_saved_to"])
+                self.assertFalse((round_dir / "summary-gpt-6-luna-initial-01.json").exists())
+
+    def test_round_metadata_and_path_are_strict_and_immutable(self):
+        now = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(runner, "RESULTS_DIR", Path(temporary)):
+                with self.assertRaises(runner.EvaluationError):
+                    runner._round_directory("../escape")
+                round_dir = runner._ensure_round_metadata("DEC196-R2", "gpt-6-luna", now=now)
+                metadata_path = round_dir / "round.json"
+                original = json.loads(metadata_path.read_text(encoding="utf-8"))
+                changed = dict(original, model="other-model")
+                metadata_path.write_text(json.dumps(changed), encoding="utf-8")
+                with self.assertRaisesRegex(runner.EvaluationError, "conditions differ"):
+                    runner._ensure_round_metadata("DEC196-R2", "gpt-6-luna", now=now)
+
+    def test_round_aggregate_uses_existing_dec196_scoring_and_ids(self):
+        rows = self.results_from_golden()
+        summary = runner.aggregate_evaluation(rows, expected_round_id="DEC196-R2")
+        self.assertEqual("DEC196-R2", summary["round_id"])
+        self.assertEqual("formal_initial", summary["evaluation_class"])
+        self.assertEqual("合格", summary["status"])
+        self.assertEqual(12, summary["fixture_count_evaluated"])
+        self.assertEqual(95, summary["fields"]["target_date"]["threshold_percent"])
+
+    def test_incomplete_failed_duplicate_mixed_round_and_model_results_cannot_pass(self):
+        rows = self.results_from_golden()
+        self.assertEqual("判定不能", runner.aggregate_evaluation(rows[:-1], expected_round_id="DEC196-R2")["status"])
+        failed = json.loads(json.dumps(rows))
+        failed[0]["status"] = "unknown_spend"
+        self.assertEqual("判定不能", runner.aggregate_evaluation(failed, expected_round_id="DEC196-R2")["status"])
+        with self.assertRaisesRegex(runner.EvaluationError, "Duplicate"):
+            runner.aggregate_evaluation(rows + [rows[0]], expected_round_id="DEC196-R2")
+        mixed = json.loads(json.dumps(rows))
+        mixed[0]["round_id"] = "DEC196-R1"
+        with self.assertRaisesRegex(runner.EvaluationError, "mix"):
+            runner.aggregate_evaluation(mixed, expected_round_id="DEC196-R2")
+        wrong_model = json.loads(json.dumps(rows))
+        wrong_model[0]["model"] = "other-model"
+        with self.assertRaisesRegex(runner.EvaluationError, "mix models"):
+            runner.aggregate_evaluation(wrong_model, expected_round_id="DEC196-R2")
+
+    def test_round_loader_rejects_foreign_round_and_preserves_legacy_loader(self):
+        now = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as temporary:
+            results_root = Path(temporary)
+            with patch.object(runner, "RESULTS_DIR", results_root):
+                round_dir = runner._ensure_round_metadata("DEC196-R2", "gpt-6-luna", now=now)
+                result_dir = round_dir / "results"
+                result_dir.mkdir()
+                row = self.results_from_golden()[0]
+                row["round_id"] = "DEC196-R1"
+                (result_dir / "MM-AI-01-gpt-6-luna-initial-01.json").write_text(json.dumps(row), encoding="utf-8")
+                with self.assertRaisesRegex(runner.EvaluationError, "does not belong"):
+                    runner.load_saved_results(attempt_kind="initial", attempt_number=1, round_id="DEC196-R2", now=now)
+                self.assertEqual([], runner.load_saved_results(attempt_kind="initial", attempt_number=1, now=now))
+
+    def test_round_cannot_be_combined_with_recovery_reference_and_reference_logic_unchanged(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(2, runner.main(["--summarize", "--recovery-reference", "--reference-retry-number", "1",
+                                            "--round-id", "DEC196-R2"]))
+        reference = runner.aggregate_recovery_reference_evaluation(
+            [dict(row, attempt_kind=("retry" if row["fixture_id"] == "MM-AI-01" else "initial"),
+                  attempt_number_for_kind=(1 if row["fixture_id"] == "MM-AI-01" else 1))
+             for row in self.results_from_golden(round_id=None)],
+            retry_attempt_number=1,
+        )
+        self.assertEqual("recovery_reference", reference["evaluation_class"])
+        self.assertNotIn("合格", reference["status"])
+
+    def test_unknown_spend_blocks_round_before_opener_and_round_creation(self):
+        now = datetime.now(timezone.utc)
+        opener = unittest.mock.Mock(side_effect=AssertionError("network must not be called"))
+        with tempfile.TemporaryDirectory() as temporary:
+            results_root = Path(temporary)
+            ledger = runner._default_ledger(now)
+            ledger.update({"request_count": 3, "unknown_spend": True})
+            runner._write_json_atomic(results_root / f"usage-{now:%Y-%m}.json", ledger)
+            with patch.object(runner, "RESULTS_DIR", results_root):
+                with self.assertRaisesRegex(runner.EvaluationError, "unverified spend"):
+                    runner.run_one(
+                        fixture_id="MM-AI-04", attempt_kind="initial", round_id="DEC196-R2",
+                        platform_mtd=Decimal("0"), usage_checked_at=now.isoformat(),
+                        budget_hard_limit_verified=True, model_access_verified=True,
+                        api_key="dummy", project_id="dummy", opener=opener, now=now,
+                    )
+            self.assertFalse((results_root / "rounds" / "DEC196-R2").exists())
         opener.assert_not_called()
 
+    def test_dec199_r2_risk_exception_preserves_unknown_spend_and_reserve(self):
+        now = datetime.now(timezone.utc)
+        initial = {"fixture_id": "MM-AI-01", "attempt_kind": "initial", "model": "gpt-6-luna",
+                   "reserved_estimate_usd": "0.022726", "status": "unknown_spend"}
+        retry = {"fixture_id": "MM-AI-01", "attempt_kind": "retry", "model": "gpt-6-luna",
+                 "reserved_estimate_usd": "0.022726", "provisional_reserved_usd": "0.022726",
+                 "status": "unknown_spend", "http_status": 400, "limited_exception": True,
+                 "limited_exception_sequence": 1}
+        prior_success = {"fixture_id": "MM-AI-02", "attempt_kind": "initial", "model": "gpt-6-luna",
+                         "reserved_estimate_usd": "0.019534", "status": "completed",
+                         "limited_exception": True, "limited_exception_sequence": 2}
+        ledger = runner._default_ledger(now)
+        ledger.update({"request_count": 3, "limited_exception_request_count": 2, "unknown_spend": True,
+                       "estimated_usd": "0.000319", "estimated_since_dashboard_check_usd": "0.000319",
+                       "provisional_reserved_usd_total": "0.045452",
+                       "fixture_attempts": {
+                           "MM-AI-01": {"initial": 1, "retry": 1, "mini": 0},
+                           "MM-AI-02": {"initial": 1, "retry": 0, "mini": 0},
+                       }, "request_records": [initial, retry, prior_success]})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runner._write_json_atomic(root / f"usage-{now:%Y-%m}.json", ledger)
+            opener = unittest.mock.Mock(return_value=FakeResponse(response_for(self.golden["MM-AI-01"]["records"])))
+            with patch.object(runner, "RESULTS_DIR", root):
+                result, _warning = runner.run_one(
+                    fixture_id="MM-AI-01", attempt_kind="initial", round_id="DEC196-R2",
+                    r2_development_risk_exception=True, platform_mtd=Decimal("0"),
+                    usage_checked_at=now.isoformat(), budget_hard_limit_verified=True,
+                    model_access_verified=True, api_key="dummy", project_id="dummy", opener=opener, now=now,
+                )
+                after = json.loads((root / f"usage-{now:%Y-%m}.json").read_text(encoding="utf-8"))
+            self.assertEqual("DEC196-R2", result["round_id"])
+            self.assertEqual(4, after["request_count"])
+            self.assertEqual(2, after["limited_exception_request_count"])
+            self.assertTrue(after["unknown_spend"])
+            self.assertEqual("0.045452", after["provisional_reserved_usd_total"])
+            self.assertEqual([initial, retry, prior_success], after["request_records"][:3])
+            self.assertEqual("DEC-199", after["request_records"][3]["development_risk_exception_decision"])
+            self.assertEqual(1, opener.call_count)
 
+    def test_dec199_batch_stops_on_first_failed_fixture(self):
+        now = datetime.now(timezone.utc)
+        manifest, _gold = runner._load_fixture_data()
+        calls = []
+        def run_mock(**kwargs):
+            calls.append(kwargs["fixture_id"])
+            if len(calls) == 2:
+                raise runner.EvaluationError("simulated stop")
+            return ({"fixture_id": kwargs["fixture_id"], "round_id": "DEC196-R2", "model": "gpt-6-luna",
+                     "metrics": {}, "estimated_api_cost_usd": "0", "status": "completed"}, None)
+        args = ["--execute-round", "--round-id", "DEC196-R2", "--accept-r2-unresolved-spend-risk",
+                "--platform-mtd-usd", "0", "--usage-checked-at", now.isoformat(),
+                "--budget-hard-limit-verified", "--model-access-verified"]
+        with patch.object(runner, "_ledger_path", return_value=Path("offline-ledger.json")), \
+                patch.object(runner, "_assert_no_unresolved_ledgers"), \
+                patch.object(runner, "_read_ledger", return_value={"unknown_spend": True, "request_records": []}), \
+                patch.object(runner, "_assert_r2_development_risk_eligible"), \
+                patch.object(runner, "run_one", side_effect=run_mock), patch.dict(os.environ, {
+                    "OPENAI_API_KEY": "dummy", "OPENAI_PROJECT_ID": "dummy",
+                }), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(2, runner.main(args))
+        self.assertEqual([manifest["fixtures"][0]["id"], manifest["fixtures"][1]["id"]], calls)
+
+    def test_dec199_risk_flag_cannot_be_used_for_single_request_or_other_round(self):
+        now = datetime.now(timezone.utc)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(2, runner.main(["--execute", "--fixture-id", "MM-AI-01", "--round-id", "DEC196-R2",
+                                             "--accept-r2-unresolved-spend-risk"]))
+
+    def test_fixture_three_attempt_cap_and_evaluation_wide_48_limit_remain_cumulative(self):
+        ledger = runner._default_ledger()
+        ledger["fixture_attempts"]["MM-AI-01"] = {"initial": 2, "retry": 0, "mini": 0}
+        ledger["request_records"] = [
+            {"fixture_id": "MM-AI-01", "model": "gpt-6-luna", "attempt_kind": "initial", "status": "completed"},
+            {"fixture_id": "MM-AI-01", "model": "gpt-6-luna", "attempt_kind": "retry", "status": "unknown_spend"},
+        ]
+        runner._record_attempt(ledger, "MM-AI-01", "initial", round_id="DEC196-R2")
+        self.assertEqual(3, ledger["fixture_attempts"]["MM-AI-01"]["initial"])
+        with self.assertRaisesRegex(runner.EvaluationError, "limit of three"):
+            runner._record_attempt(ledger, "MM-AI-01", "initial", round_id="DEC196-R2")
+        ledger["request_count"] = runner.MAX_REQUESTS
+        with self.assertRaisesRegex(runner.EvaluationError, "48-request"):
+            runner._check_attempt_rules(ledger, "MM-AI-03", "initial", round_id="DEC196-R2")
+        self.assertEqual(runner.MAX_REQUESTS, ledger["request_count"])
+
+    def test_prior_month_same_fixture_attempts_are_not_reset_for_new_round(self):
+        previous = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        current = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as temporary:
+            results_root = Path(temporary)
+            old_ledger = runner._default_ledger(previous)
+            old_ledger["fixture_attempts"]["MM-AI-01"] = {"initial": 1, "retry": 1, "mini": 0}
+            old_ledger["request_records"] = [
+                {"fixture_id": "MM-AI-01", "model": "gpt-6-luna", "attempt_kind": "initial"},
+                {"fixture_id": "MM-AI-01", "model": "gpt-6-luna", "attempt_kind": "retry"},
+                {"fixture_id": "MM-AI-02", "model": "gpt-6-luna", "attempt_kind": "initial",
+                 "round_id": "DEC196-R2", "status": "completed"},
+            ]
+            runner._write_json_atomic(results_root / "usage-2026-11.json", old_ledger)
+            current_path = results_root / "usage-2026-12.json"
+            with patch.object(runner, "RESULTS_DIR", results_root):
+                self.assertEqual(2, runner._historical_luna_attempt_count("MM-AI-01", current_path))
+                current_ledger = runner._default_ledger(current)
+                runner._record_attempt(current_ledger, "MM-AI-01", "initial",
+                                       round_id="DEC196-R2", prior_luna_attempts=2)
+                with self.assertRaisesRegex(runner.EvaluationError, "limit of three"):
+                    runner._record_attempt(current_ledger, "MM-AI-01", "initial",
+                                           round_id="DEC196-R2", prior_luna_attempts=2)
+                self.assertTrue(runner._has_historical_round_attempt("DEC196-R2", "MM-AI-02", current_path))
+                with self.assertRaisesRegex(runner.EvaluationError, "already has an initial"):
+                    runner._record_attempt(runner._default_ledger(current), "MM-AI-02", "initial",
+                                           round_id="DEC196-R2", prior_round_attempt=True)
+
+    def test_round_loader_requires_metadata_and_rejects_unexpected_result_files(self):
+        now = datetime.now(timezone.utc)
+        with tempfile.TemporaryDirectory() as temporary:
+            results_root = Path(temporary)
+            round_dir = results_root / "rounds" / "DEC196-R2"
+            with patch.object(runner, "RESULTS_DIR", results_root):
+                runner._ensure_round_metadata("DEC196-R2", "gpt-6-luna", now=now)
+            (round_dir / "results").mkdir(parents=True, exist_ok=True)
+            (round_dir / "results" / "foreign.json").write_text("{}", encoding="utf-8")
+            with patch.object(runner, "RESULTS_DIR", results_root):
+                with self.assertRaisesRegex(runner.EvaluationError, "unexpected result file"):
+                    runner.load_saved_results(attempt_kind="initial", attempt_number=1,
+                                              round_id="DEC196-R2", now=now)
 class CostAndGuardTests(unittest.TestCase):
     def test_initial_retry_comparison_models_and_preflight_are_fixed(self):
         self.assertEqual("gpt-6-luna", runner.MODEL_FOR_KIND["initial"])
@@ -585,6 +1000,225 @@ class CostAndGuardTests(unittest.TestCase):
         opener.assert_not_called()
 
 
+class MM_AI_02_OneShotExceptionTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.results_dir = Path(self.temporary.name)
+        self.now = datetime.now(timezone.utc)
+        self.ledger_path = self.results_dir / f"usage-{self.now:%Y-%m}.json"
+        self._write_approved_baseline()
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def _write_approved_baseline(self):
+        ledger = runner._default_ledger(self.now)
+        ledger.update({
+            "request_count": 2,
+            "limited_exception_request_count": 1,
+            "unknown_spend": True,
+            "fixture_attempts": {"MM-AI-01": {"initial": 1, "retry": 1, "mini": 0}},
+            "request_records": [
+                {
+                    "attempt_id": "initial_attempt_mock", "fixture_id": "MM-AI-01", "attempt_kind": "initial",
+                    "model": "gpt-6-luna", "reserved_estimate_usd": "0.022726", "status": "unknown_spend",
+                },
+                {
+                    "attempt_id": "retry_attempt_mock", "fixture_id": "MM-AI-01", "attempt_kind": "retry",
+                    "model": "gpt-6-luna", "reserved_estimate_usd": "0.022726",
+                    "provisional_reserved_usd": "0.022726", "status": "unknown_spend", "http_status": 400,
+                    "limited_exception": True, "limited_exception_sequence": 1,
+                    "response_content_type": "json", "response_json_parse": "success",
+                },
+            ],
+            "provisional_reserved_usd_total": "0.045452",
+        })
+        runner._write_json_atomic(self.ledger_path, ledger)
+
+    def _run(self, *, opener, fixture_id="MM-AI-02", attempt_kind="initial", limited_exception=True,
+             one_shot=True, platform_mtd="0.00", usage_checked_at=None, budget=True, model_access=True):
+        return runner.run_one(
+            fixture_id=fixture_id, attempt_kind=attempt_kind, platform_mtd=Decimal(platform_mtd),
+            usage_checked_at=(usage_checked_at or self.now.isoformat()), budget_hard_limit_verified=budget,
+            model_access_verified=model_access, api_key="dummy-api-key", project_id="dummy-project-id",
+            opener=opener, now=self.now, limited_exception=limited_exception,
+            mm_ai_02_one_shot_after_failed_retry=one_shot,
+        )
+
+    def test_exact_ledger_allows_one_mm_ai_02_initial_and_preserves_history(self):
+        before = json.loads(self.ledger_path.read_text(encoding="utf-8"))["request_records"]
+        golden = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))["fixtures"]["MM-AI-02"]["records"]
+        opener = unittest.mock.Mock(return_value=FakeResponse(response_for(golden)))
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            result, warning = self._run(opener=opener, platform_mtd="2.95")
+        after = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertEqual(1, opener.call_count)
+        self.assertEqual("formal_initial", result["evaluation_class"])
+        self.assertIsNotNone(warning, "the $3 warning remains active with prior provisional reserves")
+        self.assertEqual(3, after["request_count"])
+        self.assertEqual(2, after["limited_exception_request_count"])
+        self.assertTrue(after["unknown_spend"])
+        self.assertEqual("0.045452", after["provisional_reserved_usd_total"])
+        self.assertEqual(before, after["request_records"][:2])
+        self.assertEqual("completed", after["request_records"][2]["status"])
+        self.assertEqual("mm_ai_02_initial_after_mm_ai_01_retry_http_400",
+                         after["request_records"][2]["limited_exception_scope"])
+        result_file = self.results_dir / f"{self.now:%Y-%m}" / "MM-AI-02-gpt-6-luna-initial-01.json"
+        self.assertTrue(result_file.exists())
+
+        retry_opener = unittest.mock.Mock(side_effect=AssertionError("one-shot flag must not be reusable"))
+        before_repeat = self.ledger_path.read_bytes()
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            with self.assertRaisesRegex(runner.EvaluationError, "exactly the two recorded"):
+                self._run(opener=retry_opener)
+        retry_opener.assert_not_called()
+        self.assertEqual(before_repeat, self.ledger_path.read_bytes())
+
+    def test_http_400_failure_keeps_diagnostics_and_stops_without_followup(self):
+        secret = "mock-private-response-marker"
+        body = json.dumps({"error": {"type": "invalid_request_error", "code": "bad_request",
+                                      "message": secret}}).encode("utf-8")
+        headers = Message()
+        headers["Content-Type"] = "application/json"
+        headers["x-request-id"] = "req_mock_a2"
+        http_error = urllib.error.HTTPError(runner.API_ENDPOINT, 400, "Bad Request", headers, BytesIO(body))
+        opener = unittest.mock.Mock(side_effect=http_error)
+        before = json.loads(self.ledger_path.read_text(encoding="utf-8"))["request_records"]
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            with self.assertRaises(runner.ResponseFailure) as raised:
+                self._run(opener=opener)
+        after = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        serialized = self.ledger_path.read_text(encoding="utf-8")
+        self.assertEqual(1, opener.call_count)
+        self.assertEqual(before, after["request_records"][:2])
+        self.assertEqual(3, after["request_count"])
+        self.assertEqual(2, after["limited_exception_request_count"])
+        self.assertTrue(after["unknown_spend"])
+        self.assertEqual("error_object", after["request_records"][2]["response_error_structure"])
+        self.assertNotIn(secret, serialized)
+        self.assertNotIn(secret, str(raised.exception))
+        self.assertEqual([], list(self.results_dir.glob("**/MM-AI-02-*.json")))
+
+        followup = unittest.mock.Mock(side_effect=AssertionError("must stop after the failed one-shot"))
+        before_followup = self.ledger_path.read_bytes()
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            with self.assertRaises(runner.EvaluationError):
+                self._run(opener=followup)
+        followup.assert_not_called()
+        self.assertEqual(before_followup, self.ledger_path.read_bytes())
+
+    def test_result_unknown_stays_blocked_and_never_auto_retries(self):
+        opener = unittest.mock.Mock(side_effect=urllib.error.URLError("private network detail"))
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            with self.assertRaises(runner.EvaluationError):
+                self._run(opener=opener)
+        after = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertEqual(1, opener.call_count)
+        self.assertEqual(3, after["request_count"])
+        self.assertEqual(2, after["limited_exception_request_count"])
+        self.assertTrue(after["unknown_spend"])
+        self.assertEqual("unknown_spend", after["request_records"][2]["status"])
+        self.assertNotIn("private network detail", self.ledger_path.read_text(encoding="utf-8"))
+
+    def test_required_flags_target_kind_and_existing_limited_path(self):
+        scenarios = (
+            {"limited_exception": False, "one_shot": True},
+            {"limited_exception": True, "one_shot": False},
+            {"limited_exception": True, "one_shot": True, "fixture_id": "MM-AI-03"},
+            {"limited_exception": True, "one_shot": True, "attempt_kind": "retry"},
+        )
+        for kwargs in scenarios:
+            with self.subTest(kwargs=kwargs):
+                self._write_approved_baseline()
+                before = self.ledger_path.read_bytes()
+                opener = unittest.mock.Mock(side_effect=AssertionError("must not send"))
+                with patch.object(runner, "RESULTS_DIR", self.results_dir):
+                    with self.assertRaises(runner.EvaluationError):
+                        self._run(opener=opener, **kwargs)
+                opener.assert_not_called()
+                self.assertEqual(before, self.ledger_path.read_bytes())
+
+    def test_wrong_or_reused_ledger_states_are_rejected_without_mutation(self):
+        mutations = (
+            lambda data: data.update(request_count=1),
+            lambda data: data.update(limited_exception_request_count=0),
+            lambda data: data.update(unknown_spend=False),
+            lambda data: data["request_records"][1].update(http_status=500),
+            lambda data: data["request_records"][1].update(model="wrong-model"),
+            lambda data: data["request_records"][1].update(fixture_id="MM-AI-03"),
+            lambda data: data["fixture_attempts"]["MM-AI-01"].update(retry=0),
+            lambda data: data.setdefault("fixture_attempts", {}).setdefault(
+                "MM-AI-02", {"initial": 0, "retry": 0, "mini": 0}).update(initial=1),
+            lambda data: data.update(provisional_reserved_usd_total="0"),
+        )
+        for mutate in mutations:
+            with self.subTest(mutation=mutate.__code__.co_firstlineno):
+                self._write_approved_baseline()
+                ledger = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+                mutate(ledger)
+                runner._write_json_atomic(self.ledger_path, ledger)
+                before = self.ledger_path.read_bytes()
+                opener = unittest.mock.Mock(side_effect=AssertionError("must not send"))
+                with patch.object(runner, "RESULTS_DIR", self.results_dir):
+                    with self.assertRaises(runner.EvaluationError):
+                        self._run(opener=opener)
+                opener.assert_not_called()
+                self.assertEqual(before, self.ledger_path.read_bytes())
+
+    def test_existing_cost_and_fresh_usage_guards_still_block(self):
+        for amount in ("4.00", "5.00"):
+            with self.subTest(project_mtd=amount):
+                self._write_approved_baseline()
+                opener = unittest.mock.Mock(side_effect=AssertionError("budget guard must block"))
+                before = self.ledger_path.read_bytes()
+                with patch.object(runner, "RESULTS_DIR", self.results_dir):
+                    with self.assertRaises(runner.EvaluationError):
+                        self._run(opener=opener, platform_mtd=amount)
+                opener.assert_not_called()
+                self.assertEqual(before, self.ledger_path.read_bytes())
+
+        self._write_approved_baseline()
+        opener = unittest.mock.Mock(side_effect=AssertionError("stale Usage check must block"))
+        stale = (self.now - timedelta(minutes=11)).isoformat()
+        before = self.ledger_path.read_bytes()
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            with self.assertRaisesRegex(runner.EvaluationError, "no more than 10 minutes"):
+                self._run(opener=opener, usage_checked_at=stale)
+        opener.assert_not_called()
+        self.assertEqual(before, self.ledger_path.read_bytes())
+
+    def test_cli_requires_both_flags_and_passes_the_specific_one_shot_scope(self):
+        common = ["--execute", "--fixture-id", "MM-AI-02", "--attempt-kind", "initial",
+                  "--platform-mtd-usd", "0", "--usage-checked-at", self.now.isoformat(),
+                  "--budget-hard-limit-verified", "--model-access-verified"]
+        error_output = io.StringIO()
+        with contextlib.redirect_stderr(error_output):
+            self.assertEqual(2, runner.main(common + ["--mm-ai-02-one-shot-after-failed-retry"]))
+        self.assertIn("also requires --limited-unknown-spend-exception", error_output.getvalue())
+        error_output = io.StringIO()
+        with contextlib.redirect_stderr(error_output):
+            self.assertEqual(2, runner.main([
+                "--fixture-id", "MM-AI-02", "--attempt-kind", "initial",
+                "--limited-unknown-spend-exception", "--mm-ai-02-one-shot-after-failed-retry",
+            ]))
+        self.assertIn("valid only with --execute", error_output.getvalue())
+
+        mock_result = {"fixture_id": "MM-AI-02", "model": "gpt-6-luna", "metrics": {},
+                       "estimated_api_cost_usd": "0.01", "attempt_number_for_kind": 1}
+        run_mock = unittest.mock.Mock(return_value=(mock_result, None))
+        output = io.StringIO()
+        with patch.object(runner, "run_one", run_mock), patch.dict(os.environ, {
+            "OPENAI_API_KEY": "dummy-key", "OPENAI_PROJECT_ID": "dummy-project",
+        }), contextlib.redirect_stdout(output):
+            self.assertEqual(0, runner.main(common + [
+                "--limited-unknown-spend-exception", "--mm-ai-02-one-shot-after-failed-retry",
+            ]))
+        self.assertTrue(run_mock.call_args.kwargs["limited_exception"])
+        self.assertTrue(run_mock.call_args.kwargs["mm_ai_02_one_shot_after_failed_retry"])
+        self.assertEqual("MM-AI-02", run_mock.call_args.kwargs["fixture_id"])
+        self.assertNotIn("dummy-key", output.getvalue())
+
+
 class UnknownSpendRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -609,6 +1243,133 @@ class UnknownSpendRecoveryTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_limited_exception_first_retry_keeps_original_failure_and_reserved_amount(self):
+        original = json.loads(json.dumps(self.request))
+        gold = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))["fixtures"]["MM-AI-01"]["records"]
+        opener = unittest.mock.Mock(return_value=FakeResponse(response_for(gold)))
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            result, _warning = runner.run_one(
+                fixture_id="MM-AI-01", attempt_kind="retry", platform_mtd=Decimal("0"),
+                usage_checked_at=self.now.isoformat(), budget_hard_limit_verified=True,
+                model_access_verified=True, api_key="dummy-secret", project_id="proj_dummy",
+                opener=opener, now=self.now, limited_exception=True,
+            )
+        after = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertEqual("recovery_reference", result["evaluation_class"])
+        self.assertEqual(1, opener.call_count)
+        self.assertTrue(after["unknown_spend"])
+        self.assertEqual(2, after["request_count"])
+        self.assertEqual(1, after["limited_exception_request_count"])
+        self.assertEqual(original, after["request_records"][0])
+        self.assertEqual("completed", after["request_records"][1]["status"])
+        self.assertTrue(after["request_records"][1]["limited_exception"])
+        self.assertEqual("0.022726", after["provisional_reserved_usd_total"])
+
+    def test_limited_exception_sequence_advances_only_after_success_and_stops_after_three(self):
+        opener = unittest.mock.Mock()
+        golden = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))["fixtures"]
+        now = self.now
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            first, _ = runner.run_one(
+                fixture_id="MM-AI-01", attempt_kind="retry", platform_mtd=Decimal("0"),
+                usage_checked_at=now.isoformat(), budget_hard_limit_verified=True,
+                model_access_verified=True, api_key="dummy-secret", project_id="proj_dummy",
+                opener=unittest.mock.Mock(return_value=FakeResponse(response_for(golden["MM-AI-01"]["records"]))),
+                now=now, limited_exception=True,
+            )
+            second, _ = runner.run_one(
+                fixture_id="MM-AI-02", attempt_kind="initial", platform_mtd=Decimal("0"),
+                usage_checked_at=now.isoformat(), budget_hard_limit_verified=True,
+                model_access_verified=True, api_key="dummy-secret", project_id="proj_dummy",
+                opener=unittest.mock.Mock(return_value=FakeResponse(response_for(golden["MM-AI-02"]["records"]))),
+                now=now, limited_exception=True,
+            )
+        self.assertEqual("recovery_reference", first["evaluation_class"])
+        self.assertEqual("formal_initial", second["evaluation_class"])
+        after = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertTrue(after["unknown_spend"])
+        self.assertEqual(3, after["request_count"])
+        self.assertEqual(2, after["limited_exception_request_count"])
+        self.assertEqual("0.022726", after["provisional_reserved_usd_total"])
+
+        after["request_records"].append({
+            "fixture_id": "MM-AI-03", "attempt_kind": "initial", "model": runner.MODEL_FOR_KIND["initial"],
+            "status": "completed", "limited_exception": True,
+        })
+        after["limited_exception_request_count"] = 3
+        runner._write_json_atomic(self.ledger_path, after)
+        third_opener = unittest.mock.Mock(side_effect=AssertionError("must not send a fourth request"))
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            with self.assertRaisesRegex(runner.EvaluationError, "three-request exception limit"):
+                runner.run_one(
+                    fixture_id="MM-AI-03", attempt_kind="initial", platform_mtd=Decimal("0"),
+                    usage_checked_at=now.isoformat(), budget_hard_limit_verified=True,
+                    model_access_verified=True, api_key="dummy-secret", project_id="proj_dummy",
+                    opener=third_opener, now=now, limited_exception=True,
+                )
+        third_opener.assert_not_called()
+
+    def test_limited_exception_rejects_wrong_sequence_before_request_or_ledger_change(self):
+        before = self.ledger_path.read_bytes()
+        opener = unittest.mock.Mock(side_effect=AssertionError("must not send"))
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            with self.assertRaisesRegex(runner.EvaluationError, "request 1 must be MM-AI-01 retry"):
+                runner.run_one(
+                    fixture_id="MM-AI-02", attempt_kind="initial", platform_mtd=Decimal("0"),
+                    usage_checked_at=self.now.isoformat(), budget_hard_limit_verified=True,
+                    model_access_verified=True, api_key="dummy-secret", project_id="proj_dummy",
+                    opener=opener, now=self.now, limited_exception=True,
+                )
+        self.assertEqual(before, self.ledger_path.read_bytes())
+        opener.assert_not_called()
+
+    def test_missing_credentials_blocks_limited_exception_without_ledger_change(self):
+        before = self.ledger_path.read_bytes()
+        opener = unittest.mock.Mock(side_effect=AssertionError("must not send"))
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            with self.assertRaisesRegex(runner.EvaluationError, "OPENAI_API_KEY and OPENAI_PROJECT_ID"):
+                runner.run_one(
+                    fixture_id="MM-AI-01", attempt_kind="retry", platform_mtd=Decimal("0"),
+                    usage_checked_at=self.now.isoformat(), budget_hard_limit_verified=True,
+                    model_access_verified=True, api_key=None, project_id=None,
+                    opener=opener, now=self.now, limited_exception=True,
+                )
+        self.assertEqual(before, self.ledger_path.read_bytes())
+        opener.assert_not_called()
+
+    def test_failed_limited_exception_stays_unknown_and_blocks_followup(self):
+        error_body = json.dumps({"error": {"type": "invalid_request_error", "code": "unsupported_file"}}).encode()
+        headers = Message()
+        headers["x-request-id"] = "req_mock_failed"
+        http_error = urllib.error.HTTPError(
+            runner.API_ENDPOINT, 400, "Bad Request", headers, BytesIO(error_body)
+        )
+        opener = unittest.mock.Mock(side_effect=http_error)
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            with self.assertRaisesRegex(runner.EvaluationError, "Responses API failed: status=400"):
+                runner.run_one(
+                    fixture_id="MM-AI-01", attempt_kind="retry", platform_mtd=Decimal("0"),
+                    usage_checked_at=self.now.isoformat(), budget_hard_limit_verified=True,
+                    model_access_verified=True, api_key="dummy-secret", project_id="proj_dummy",
+                    opener=opener, now=self.now, limited_exception=True,
+                )
+        after = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        self.assertEqual(1, opener.call_count)
+        self.assertTrue(after["unknown_spend"])
+        self.assertEqual(2, after["request_count"])
+        self.assertEqual(1, after["limited_exception_request_count"])
+        self.assertEqual(2, len([row for row in after["request_records"] if row["status"] == "unknown_spend"]))
+        next_opener = unittest.mock.Mock(side_effect=AssertionError("must not resend"))
+        with patch.object(runner, "RESULTS_DIR", self.results_dir):
+            with self.assertRaisesRegex(runner.EvaluationError, "unresolved outcome"):
+                runner.run_one(
+                    fixture_id="MM-AI-02", attempt_kind="initial", platform_mtd=Decimal("0"),
+                    usage_checked_at=self.now.isoformat(), budget_hard_limit_verified=True,
+                    model_access_verified=True, api_key="dummy-secret", project_id="proj_dummy",
+                    opener=next_opener, now=self.now, limited_exception=True,
+                )
+        next_opener.assert_not_called()
 
     def _checks(self, *, second_mtd="0.00"):
         first = self.now - timedelta(minutes=6)
@@ -736,6 +1497,10 @@ class UnknownSpendRecoveryTests(unittest.TestCase):
         self.assertEqual("APIクライアントエラー", failed["category"])
         self.assertEqual("unsupported_file", failed["error_code"])
         self.assertEqual("req_mock_400", failed["request_id"])
+        self.assertEqual("error_object", failed["response_error_structure"])
+        self.assertEqual("success", failed["response_json_parse"])
+        self.assertTrue(failed["request_id_present"])
+        self.assertTrue(failed["request_id_valid"])
         self.assertNotIn("private-body-marker", serialized)
         self.assertNotIn("dummy-api-secret", serialized)
         self.assertNotIn("req_mock_400", str(raised.exception))

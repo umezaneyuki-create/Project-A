@@ -2,13 +2,16 @@
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 import calendar
 import json
+import os
 import uuid
 from urllib.parse import urlencode
 from django.core.paginator import Paginator
 from django.core import signing
+from django.conf import settings
 from django.db import transaction
 from django.http import FileResponse, Http404, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -3312,6 +3315,21 @@ def a1_user_records(request):
     return render(request, "core/a1_user_records.html", context)
 
 
+_FACILITY_CLOSED_OPERATION_ERRORS = frozenset({
+    "施設が当日休業のため、健康測定を記録できません。",
+    "施設が当日休業のため、健康記録を保存できません。",
+    "施設が当日休業のため、水分を記録できません。",
+    "施設が当日休業のため、食事記録を登録できません。",
+    "施設が当日休業のため、記録を登録できません。",
+})
+_FACILITY_CLOSED_USER_MESSAGE = "施設休業日のため、記録できません。"
+
+
+def _is_facility_closed_operation_error(error):
+    """Recognize only known service rejections; never expose arbitrary exception text."""
+    return str(error) in _FACILITY_CLOSED_OPERATION_ERRORS
+
+
 @require_http_methods(["GET", "POST"])
 def health_measurements(request, facility_user_id):
     can_view = _can(request, "HEALTH_RECORD", "view")
@@ -3345,6 +3363,7 @@ def health_measurements(request, facility_user_id):
         "confirmed": "確定値を採用し、確認履歴を記録しました。",
         "confirm_error": "確認・採用できませんでした。画面を再読み込みして対象と権限を確認してください。",
         "error": "健康測定を記録できませんでした。権限・対象日・入力内容を確認してください。",
+        "closed_day": _FACILITY_CLOSED_USER_MESSAGE,
         "operation_saved": "健康記録の操作を保存し、変更履歴を記録しました。",
         "operation_error": "操作を完了できませんでした。権限・対象・理由・最新状態を確認してください。",
         "note_saved": "健康記録の特記事項を保存しました。",
@@ -3367,8 +3386,8 @@ def health_measurements(request, facility_user_id):
                         token=request.POST.get("health_note_token", ""),
                     )
                     result_code = "note_saved" if result.changed else "note_unchanged"
-                except HealthRecordOperationError:
-                    result_code = "operation_error"
+                except HealthRecordOperationError as exc:
+                    result_code = "closed_day" if _is_facility_closed_operation_error(exc) else "operation_error"
             if can_view:
                 return redirect(f"/staff/facility-users/{facility_user.pk}/health/?date={target_date.isoformat()}&result={result_code}")
             return redirect("/staff/today/?result=health_saved")
@@ -3449,8 +3468,8 @@ def health_measurements(request, facility_user_id):
                     token,
                 )
                 result_code = "saved" if result.created else "duplicate"
-            except HealthRecordOperationError:
-                result_code = "error"
+            except HealthRecordOperationError as exc:
+                result_code = "closed_day" if _is_facility_closed_operation_error(exc) else "error"
             if can_view:
                 return redirect(f"/staff/facility-users/{facility_user.pk}/health/?date={target_date.isoformat()}&result={result_code}")
             return redirect("/staff/today/?result=health_saved")
@@ -3598,6 +3617,7 @@ def _water_record_page_context(request, facility_user, *, result_code=None, entr
         "entry_saved": "水分記録を登録しました。",
         "entry_duplicate": "この水分記録はすでに登録されています。",
         "entry_error": "水分記録を保存できませんでした。内容・利用期間・設定・権限を確認してください。",
+        "closed_day": _FACILITY_CLOSED_USER_MESSAGE,
     }
     return {
         "facility_user": facility_user,
@@ -3643,8 +3663,9 @@ def water_record_add(request, facility_user_id):
                 )
                 result_code = "entry_saved" if result.created else "entry_duplicate"
                 return redirect(f"/staff/water-records/{facility_user_id}/?result={result_code}")
-            except WaterRecordOperationError:
-                pass
+            except WaterRecordOperationError as exc:
+                if _is_facility_closed_operation_error(exc):
+                    result_code = "closed_day"
         return render(request, "core/water_record_list.html", _water_record_page_context(
             request, facility_user, result_code=result_code, entry_form=form,
         ))
@@ -3652,8 +3673,8 @@ def water_record_add(request, facility_user_id):
     try:
         result = register_water_cup(request, facility_user_id, request.POST.get("water_token", ""))
         result_code = "saved" if result.created else "duplicate"
-    except WaterRecordOperationError:
-        result_code = "error"
+    except WaterRecordOperationError as exc:
+        result_code = "closed_day" if _is_facility_closed_operation_error(exc) else "error"
     if _can(request, "WATER_RECORD", "view"):
         return redirect(f"/staff/water-records/{facility_user_id}/?result={result_code}")
     return redirect(f"/staff/today/?result={result_code}")
@@ -3666,8 +3687,8 @@ def water_record_cancel(request, facility_user_id, record_id):
     try:
         cancel_water_record(request, facility_user_id, record_id)
         result_code = "cancelled"
-    except WaterRecordOperationError:
-        result_code = "error"
+    except WaterRecordOperationError as exc:
+        result_code = "closed_day" if _is_facility_closed_operation_error(exc) else "error"
     if _can(request, "WATER_RECORD", "view"):
         return redirect(f"/staff/water-records/{facility_user_id}/?result={result_code}")
     return redirect(f"/staff/today/?result={result_code}")
@@ -4168,7 +4189,275 @@ def _meal_menu_page_context(request, *, target_date, can_view, can_create, can_e
         "message": message,
         "existing_menu_id": existing_menu_id,
         "meal_types": MealMenu.MealType.choices,
+        "ai_mock_ui_enabled": _meal_menu_ai_mock_ui_enabled() and can_create,
     }
+
+
+MEAL_MENU_AI_MOCK_SESSION_KEY = "meal_menu_ai_mock_reviews_v1"
+MEAL_MENU_AI_MOCK_SALT = "project-a.meal-menu-ai-mock-review"
+MEAL_MENU_AI_MOCK_MAX_AGE = 1800
+
+
+def _meal_menu_ai_mock_ui_enabled():
+    return bool(settings.DEBUG and os.environ.get("PROJECT_A_ENABLE_MEAL_MENU_AI_MOCK_UI") == "1")
+
+
+def _require_meal_menu_ai_mock_ui():
+    if not _meal_menu_ai_mock_ui_enabled():
+        raise Http404("開発用の模擬候補画面は無効です。")
+
+
+def _meal_menu_ai_mock_source_request(request, source_id):
+    if not _can(request, "MEAL_MENU", "view"):
+        raise PermissionDenied("献立表資料を参照する権限がありません。")
+    try:
+        source, handle = open_meal_menu_source(request, source_id=source_id)
+    except MealMenuSourceError as exc:
+        raise Http404("献立表原本を確認できません。") from exc
+    extension = Path(source.original_file_reference).suffix.lower()
+    formats = {".pdf": "pdf", ".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png"}
+    if source.registration_method == MealMenuSource.RegistrationMethod.CSV or extension not in formats:
+        handle.close()
+        raise Http404("模擬候補確認の対象外形式です。")
+    try:
+        original_bytes = handle.read()
+    finally:
+        handle.close()
+    if not original_bytes:
+        raise Http404("献立表原本が空です。")
+    filename = source.document_name
+    if Path(filename).suffix.lower() not in formats:
+        filename = f"{filename}{extension}"
+    from core.services.meal_menu_ai_interface import MealMenuReadRequest
+    return source, MealMenuReadRequest(
+        original_bytes=original_bytes,
+        filename=filename,
+        file_format=formats[extension],
+        target_month=source.target_month,
+    )
+
+
+def _meal_menu_ai_mock_response(target_month):
+    # This fixed demonstration output is deliberately incomplete and must be
+    # corrected against the original. It is never produced by an AI service.
+    payload = {"records": [{
+        "target_date": None,
+        "meal_type": None,
+        "menu_content": None,
+        "notes": None,
+        "needs_review": True,
+        "review_reason": "これは固定の模擬応答です。原本を目視して食事区分と料理内容を入力してください。",
+    }]}
+    return {
+        "status": "completed",
+        "output": [{"type": "message", "status": "completed", "content": [{
+            "type": "output_text", "text": json.dumps(payload, ensure_ascii=False),
+        }]}],
+    }
+
+
+def _meal_menu_ai_mock_serialize_review(review):
+    return [{
+        "target_date": row.check.candidate.target_date.isoformat()
+            if isinstance(row.check.candidate.target_date, date) else None,
+        "meal_type": row.check.candidate.meal_type,
+        "menu_content": row.check.candidate.menu_content,
+        "notes": row.check.candidate.notes,
+        "review_required": row.check.candidate.review.required,
+        "review_reason": row.check.candidate.review.reason,
+        "disposition": row.disposition,
+        "duplicate_action": row.duplicate_action,
+    } for row in review.rows]
+
+
+def _meal_menu_ai_mock_build_review(request, source, state):
+    from datetime import date as date_type
+    from core.services.meal_menu_ai_interface import MealMenuCandidate, MealMenuReviewInfo
+    from core.services.meal_menu_ai_review import prepare_candidate_review, set_candidate_choice
+
+    candidates = []
+    for row in state.get("rows", []):
+        raw_date = row.get("target_date")
+        try:
+            target_date = date_type.fromisoformat(raw_date) if raw_date else None
+        except (TypeError, ValueError):
+            target_date = None
+        candidates.append(MealMenuCandidate(
+            target_date=target_date,
+            meal_type=row.get("meal_type"),
+            menu_content=row.get("menu_content"),
+            notes=row.get("notes"),
+            review=MealMenuReviewInfo(
+                required=bool(row.get("review_required")),
+                reason=row.get("review_reason"),
+            ),
+        ))
+    review = prepare_candidate_review(request, tuple(candidates), target_month=source.target_month)
+    for index, row in enumerate(state.get("rows", [])):
+        review = set_candidate_choice(
+            review, index,
+            disposition=row.get("disposition", "include"),
+            duplicate_action=row.get("duplicate_action"),
+        )
+    return review
+
+
+def _meal_menu_ai_mock_render(request, source, state, *, error=None):
+    review = _meal_menu_ai_mock_build_review(request, source, state)
+    return render(request, "core/meal_menu_ai_mock_review.html", {
+        "source": source,
+        "state": state,
+        "review": review,
+        "mock_label": "固定の模擬応答です。実AIは原本を解析していません。原本を目視確認して修正してください。",
+        "review_url": reverse("meal-menu-ai-mock-review", args=(source.pk, state["review_id"])),
+        "original_url": reverse("meal-menu-source-file", args=(source.pk,)),
+        "meal_types": MealMenu.MealType.choices,
+        "can_revise_candidates": _can(request, "MEAL_MENU", "create"),
+        "can_create": _can(request, "MEAL_MENU", "create"),
+        "error": error,
+    })
+
+
+@require_GET
+def meal_menu_ai_mock_start(request, source_id):
+    _require_meal_menu_ai_mock_ui()
+    source, source_request = _meal_menu_ai_mock_source_request(request, source_id)
+    from core.services.meal_menu_ai_api import prepare_review_from_mock_response
+    from core.services.meal_menu_ai_review import MealMenuAIReviewError
+    try:
+        preparation = prepare_review_from_mock_response(
+            source_request,
+            review_request=request,
+            response=_meal_menu_ai_mock_response(source.target_month),
+        )
+    except (MealMenuAIReviewError, ValueError) as exc:
+        raise Http404("模擬候補を準備できません。") from exc
+    review_id = uuid.uuid4().hex
+    token = signing.dumps({
+        "review_id": review_id, "source_id": source.pk, "actor_id": request.user.pk,
+    }, salt=MEAL_MENU_AI_MOCK_SALT)
+    state = {
+        "review_id": review_id,
+        "source_id": source.pk,
+        "actor_id": request.user.pk,
+        "token": token,
+        "target_month": source.target_month,
+        "confirmed": False,
+        "rows": _meal_menu_ai_mock_serialize_review(preparation.review),
+    }
+    session_reviews = request.session.get(MEAL_MENU_AI_MOCK_SESSION_KEY, {})
+    session_reviews[review_id] = state
+    request.session[MEAL_MENU_AI_MOCK_SESSION_KEY] = session_reviews
+    request.session.set_expiry(MEAL_MENU_AI_MOCK_MAX_AGE)
+    return redirect("meal-menu-ai-mock-review", source_id=source.pk, review_id=review_id)
+
+
+def _meal_menu_ai_mock_state(request, source_id, review_id):
+    _require_meal_menu_ai_mock_ui()
+    session_reviews = request.session.get(MEAL_MENU_AI_MOCK_SESSION_KEY, {})
+    state = session_reviews.get(review_id) if isinstance(session_reviews, dict) else None
+    if (not isinstance(state, dict) or state.get("source_id") != source_id
+            or state.get("actor_id") != request.user.pk):
+        raise Http404("候補確認が期限切れか、職員・原本が一致しません。")
+    try:
+        signed = signing.loads(
+            request.POST.get("review_token", state.get("token", "")) if request.method == "POST"
+            else state.get("token", ""),
+            salt=MEAL_MENU_AI_MOCK_SALT,
+            max_age=MEAL_MENU_AI_MOCK_MAX_AGE,
+        )
+    except signing.BadSignature as exc:
+        raise Http404("候補確認の識別情報を確認できません。") from exc
+    if signed != {"review_id": review_id, "source_id": source_id, "actor_id": request.user.pk}:
+        raise Http404("候補確認の識別情報が一致しません。")
+    try:
+        source = get_meal_menu_source(request, source_id=source_id)
+    except MealMenuSourceError as exc:
+        raise Http404("献立表原本を確認できません。") from exc
+    if source.target_month != state.get("target_month"):
+        raise Http404("候補確認の対象月が一致しません。")
+    return source, state, session_reviews
+
+
+@require_http_methods(["GET", "POST"])
+def meal_menu_ai_mock_review(request, source_id, review_id):
+    from core.services.meal_menu_ai_review import (
+        MealMenuAIReviewError, confirm_candidate_review, revise_candidate, set_candidate_choice,
+    )
+    source, state, session_reviews = _meal_menu_ai_mock_state(request, source_id, review_id)
+    if request.method == "GET":
+        return _meal_menu_ai_mock_render(request, source, state)
+    action = request.POST.get("action")
+    if action in ("revise", "confirm") and not _can(request, "MEAL_MENU", "create"):
+        raise PermissionDenied("献立候補を修正・確認する権限がありません。")
+    try:
+        review = _meal_menu_ai_mock_build_review(request, source, state)
+        if action in ("revise", "confirm"):
+            for index in range(len(review.rows)):
+                raw_date = request.POST.get(f"target_date_{index}", "").strip()
+                target_date = date.fromisoformat(raw_date) if raw_date else None
+                meal_type = request.POST.get(f"meal_type_{index}", "") or None
+                if meal_type not in MealMenu.MealType.values and meal_type is not None:
+                    raise MealMenuAIReviewError("食事区分を選択してください。")
+                review = revise_candidate(
+                    review, index,
+                    target_date=target_date,
+                    meal_type=meal_type,
+                    menu_content=request.POST.get(f"menu_content_{index}", ""),
+                    notes=request.POST.get(f"notes_{index}", ""),
+                    acknowledge_review=request.POST.get(f"acknowledge_review_{index}") == "yes",
+                )
+                disposition = request.POST.get(f"disposition_{index}", "include")
+                duplicate_action = request.POST.get(f"duplicate_action_{index}") or None
+                review = set_candidate_choice(
+                    review, index, disposition=disposition, duplicate_action=duplicate_action,
+                )
+            state["rows"] = _meal_menu_ai_mock_serialize_review(review)
+            state["confirmed"] = False
+        if action == "confirm":
+            review = confirm_candidate_review(review)
+            state["confirmed"] = True
+        elif action == "edit":
+            state["confirmed"] = False
+        elif action != "revise":
+            raise MealMenuAIReviewError("操作を選択してください。")
+    except (MealMenuAIReviewError, ValueError) as exc:
+        return _meal_menu_ai_mock_render(request, source, state, error=str(exc))
+    session_reviews[review_id] = state
+    request.session[MEAL_MENU_AI_MOCK_SESSION_KEY] = session_reviews
+    return _meal_menu_ai_mock_render(request, source, state)
+
+
+@require_POST
+def meal_menu_ai_mock_finalize(request, source_id, review_id):
+    from core.services.meal_menu_ai_review import (
+        MealMenuAIReviewError, confirm_candidate_review, finalize_candidate_review,
+    )
+    source, state, session_reviews = _meal_menu_ai_mock_state(request, source_id, review_id)
+    if not _can(request, "MEAL_MENU", "create"):
+        raise PermissionDenied("食事メニューを確定登録する権限がありません。")
+    if not state.get("confirmed"):
+        return _meal_menu_ai_mock_render(request, source, state, error="確定前に［確認完了］を行ってください。")
+    try:
+        review = confirm_candidate_review(_meal_menu_ai_mock_build_review(request, source, state))
+        result = finalize_candidate_review(
+            request, review, source_document=source, document_name=source.document_name,
+            provider_name=source.provider_name, source_notes=source.notes,
+        )
+    except MealMenuAIReviewError as exc:
+        state["confirmed"] = False
+        session_reviews[review_id] = state
+        request.session[MEAL_MENU_AI_MOCK_SESSION_KEY] = session_reviews
+        return _meal_menu_ai_mock_render(request, source, state, error=str(exc))
+    session_reviews.pop(review_id, None)
+    request.session[MEAL_MENU_AI_MOCK_SESSION_KEY] = session_reviews
+    if result.no_change:
+        return redirect("meal-menu-source-detail", source_id=source.pk)
+    first_date = next((row["target_date"] for row in state["rows"] if row.get("target_date")), None)
+    destination = reverse("meal-menu-list")
+    if first_date:
+        destination = f"{destination}?date={first_date}&result=created"
+    return redirect(destination)
 
 
 @require_http_methods(["GET", "POST"])
@@ -4281,6 +4570,7 @@ def meal_menu_source_list(request):
         "source_token": issue_source_create_token(actor_id=request.user.pk) if can_create else None,
         "target_month": raw_month,
         "message": message,
+        "ai_mock_ui_enabled": _meal_menu_ai_mock_ui_enabled() and can_create,
     })
 
 
@@ -4294,6 +4584,11 @@ def meal_menu_source_detail(request, source_id):
         raise Http404("献立表資料がありません。") from exc
     return render(request, "core/meal_menu_source_detail.html", {
         "source": source,
+        "ai_mock_ui_enabled": _meal_menu_ai_mock_ui_enabled() and _can(request, "MEAL_MENU", "create"),
+        "ai_mock_source_supported": (
+            source.registration_method != MealMenuSource.RegistrationMethod.CSV
+            and Path(source.original_file_reference).suffix.lower() in (".pdf", ".jpg", ".jpeg", ".png")
+        ),
         "message": {
             "created": "献立表原本を登録しました。",
             "replayed": "この登録操作はすでに処理されています。重複登録はしていません。",
@@ -4605,9 +4900,13 @@ def meal_record_list(request):
                 return redirect(f"{request.path}?date={target_date.isoformat()}&result=confirmed")
             else:
                 raise PermissionDenied("操作を確認できません。")
-        except (MealRecordOperationError, ValueError, TypeError):
+        except (MealRecordOperationError, ValueError, TypeError) as exc:
             # Do not reveal whether a record exists to callers without view permission.
-            message = "操作を完了できませんでした。権限・対象・最新状態を確認してください。"
+            message = (
+                _FACILITY_CLOSED_USER_MESSAGE
+                if isinstance(exc, MealRecordOperationError) and _is_facility_closed_operation_error(exc)
+                else "操作を完了できませんでした。権限・対象・最新状態を確認してください。"
+            )
         except PermissionDenied:
             raise
     else:
@@ -4721,8 +5020,11 @@ def insight_record_list(request):
                 else:
                     raise PermissionDenied("操作を確認できません。")
                 message = "入力内容を確認してください。"
-        except InsightOperationError:
-            message = "操作を完了できませんでした。権限・対象・設定・最新状態を確認してください。"
+        except InsightOperationError as exc:
+            message = (
+                _FACILITY_CLOSED_USER_MESSAGE if _is_facility_closed_operation_error(exc)
+                else "操作を完了できませんでした。権限・対象・設定・最新状態を確認してください。"
+            )
         except (ValueError, TypeError):
             message = "操作を完了できませんでした。対象と入力内容を確認してください。"
 
