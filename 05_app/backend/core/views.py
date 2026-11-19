@@ -2006,6 +2006,17 @@ def notebook_detail(request, facility_user_id):
                 return redirect(f"{request.path}?date={target_date.isoformat()}")
             except NotebookOperationError as exc:
                 error = str(exc)
+        elif action == "publish" and notebook:
+            if not _can(request, "NOTEBOOK_MANAGE", "publish"):
+                raise PermissionDenied("連絡帳の公開権限がありません。")
+            try:
+                publish_notebook(
+                    request, notebook_id=notebook.pk,
+                    expected_updated_at=request.POST.get("updated_at", ""),
+                )
+                return redirect("notebook-list")
+            except NotebookOperationError as exc:
+                error = str(exc)
         elif action in {"confirm", "reconfirm"} and notebook:
             try:
                 operation = confirm_notebook if action == "confirm" else reconfirm_notebook_vitals
