@@ -7,6 +7,7 @@ from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 APP_ENV_FILE = BASE_DIR.parent / ".env"
+PROJECT_A_DB_NAME_EXPLICIT = bool(os.environ.get("PROJECT_A_DB_NAME", "").strip())
 
 
 def load_local_environment(path: Path) -> None:
@@ -76,6 +77,7 @@ DATABASES = {
         "PORT": "15432",
     }
 }
+TEST_RUNNER = "core.safe_test_runner.SafeDiscoverRunner"
 
 LANGUAGE_CODE = "ja"
 TIME_ZONE = "Asia/Tokyo"

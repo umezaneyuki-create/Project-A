@@ -1,8 +1,8 @@
-"""Prepare the initial operator for isolated synthetic-facility generation.
+"""Prepare and validate isolated synthetic-facility demo data.
 
-This command is intentionally limited to a named synthetic database. It uses
-the existing credential issuance and temporary-password change services; it
-does not add an authentication or permission bypass.
+This command is restricted to a named synthetic database. Initial administrator
+preparation uses the existing credential services; generated demo accounts get
+a shared password hash only through the synthetic initial-generation path.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 import platform
-import random
 import re
 import shutil
 import subprocess
@@ -53,19 +52,20 @@ from core.models import (
     MealMenu,
     MealRecord,
     Notebook,
+    OtherRecord,
     OperationHistory,
     PermissionRole,
     Photo,
     SystemLog,
     SystemSetting,
     SystemUser,
+    WaterRecord,
     WeeklyPlanVersion,
 )
 from core.services.credential_issuance import (
     VerificationEvidence,
     initial_admin_status,
     issue_initial_admin_credentials,
-    issue_staff_credentials,
 )
 from core.services.temporary_password_change import (
     PasswordChangeOutcome,
@@ -76,9 +76,17 @@ from core.services.bath_slots import confirm_settings as confirm_bath_slots, cre
 from core.services.facility_operations import (
     OPERATION_FIELDS,
     OPERATION_SETTING_LOCK_ID,
+    import_initial_holidays_after_operation_registration,
     register_initial_operation_version,
     register_weekly_plan,
     save_water_cup_ml,
+)
+from core.services.water_records import issue_water_cup_token, register_water_cup
+from core.services.insight_records import (
+    confirm_insight,
+    create_insight,
+    issue_insight_create_token,
+    issue_insight_record_token,
 )
 from core.services.facility_operations import evaluate_facility_opening
 from core.services.facility_user_management import create_facility_user, register_facility_user_start_date
@@ -145,14 +153,6 @@ class AdminCredentialPreparation:
 
 
 @dataclass(frozen=True)
-class SyntheticRecorderCredentialPreparation:
-    system_user_id: int
-    role_name: str
-    credential_status: str
-    authenticated: bool
-
-
-@dataclass(frozen=True)
 class SyntheticFoundationResult:
     facility_users: int
     family_accounts: int
@@ -173,6 +173,8 @@ class SyntheticDailyResult:
     activity_records: int
     photos: int
     notebooks: int
+    water_records: int
+    confirmed_insights: int
     excluded_past_dates: tuple[str, ...]
     not_generated: tuple[str, ...]
 
@@ -199,6 +201,8 @@ def validate_synthetic_database_name(database_name: str) -> None:
 
 
 BASELINE_FORMAT_VERSION = 1
+AUTHENTICATION_MODE_STANDARD = "standard"
+AUTHENTICATION_MODE_DEMO = "demo_shared_password"
 BASELINE_PAYLOADS = (
     "database/baseline.dump",
     "media/private_photos.tar",
@@ -304,6 +308,7 @@ def _assert_safe_media_tree(media_root: Path) -> Path:
 
 def create_baseline_package(*, destination: Path, media_root: Path, seed: int,
                             reference_date: date | None = None,
+                            demo_credentials: bool = False,
                             runner=subprocess.run) -> dict:
     """Create an atomic, checksummed package in a new path outside the repository."""
     validate_synthetic_database_name(connection.settings_dict.get("NAME", ""))
@@ -311,7 +316,7 @@ def create_baseline_package(*, destination: Path, media_root: Path, seed: int,
         raise CommandError("基準データ保存にはPostgreSQLが必要です。")
     from core.management.commands.validate_synthetic_facility import validate_foundation
 
-    validation = validate_foundation()
+    validation = validate_foundation(demo_credentials=demo_credentials)
     if validation["status"] != "valid" or not validation.get("baseline_ready", False):
         raise CommandError("基礎データまたはNo.32等の運用前提が未準備のため、基準データ保存を拒否しました。")
     destination = _require_external_path(Path(destination), "基準データ保存先")
@@ -354,6 +359,9 @@ def create_baseline_package(*, destination: Path, media_root: Path, seed: int,
         manifest = {
             "format_version": BASELINE_FORMAT_VERSION,
             "data_specification": IDENTITY_GENERATION_VERSION,
+            "authentication_mode": (
+                AUTHENTICATION_MODE_DEMO if demo_credentials else AUTHENTICATION_MODE_STANDARD
+            ),
             "source_database": connection.settings_dict["NAME"],
             "created_at": timezone.now().isoformat(),
             "baseline_date": resolve_reference_date(reference_date).isoformat(),
@@ -398,6 +406,9 @@ def verify_baseline_package(package_path: Path) -> dict:
         if (manifest.get("format_version") != BASELINE_FORMAT_VERSION
                 or manifest.get("payloads") != list(BASELINE_PAYLOADS)):
             raise ValueError("unsupported manifest")
+        if manifest.get("authentication_mode", AUTHENTICATION_MODE_STANDARD) not in (
+                AUTHENTICATION_MODE_STANDARD, AUTHENTICATION_MODE_DEMO):
+            raise ValueError("unsupported authentication mode")
         listed = {}
         for line in checksum_path.read_text(encoding="ascii").splitlines():
             digest, relative = line.split("  ", 1)
@@ -414,6 +425,14 @@ def verify_baseline_package(package_path: Path) -> dict:
                 raise ValueError("payload escaped package") from exc
             if path.is_symlink() or not path.is_file() or _sha256(path) != expected:
                 raise ValueError("payload checksum mismatch")
+        validation_result = json.loads((package / "validation-result.json").read_text(encoding="utf-8"))
+        if not isinstance(validation_result, dict):
+            raise ValueError("invalid validation result")
+        expected_authentication_mode = manifest.get(
+            "authentication_mode", AUTHENTICATION_MODE_STANDARD,
+        )
+        if validation_result.get("authentication_mode", AUTHENTICATION_MODE_STANDARD) != expected_authentication_mode:
+            raise ValueError("authentication mode mismatch")
         media_manifest = manifest.get("media_files")
         if not isinstance(media_manifest, dict):
             raise ValueError("invalid media manifest")
@@ -508,10 +527,16 @@ def restore_baseline_package(*, package_path: Path, media_destination: Path,
         photo_storage.location = str(media_destination)
         try:
             with override_settings(PROJECT_A_PRIVATE_PHOTO_ROOT=media_destination):
-                validation = validate_foundation()
+                validation = validate_foundation(
+                    demo_credentials=(manifest.get("authentication_mode", AUTHENTICATION_MODE_STANDARD)
+                                      == AUTHENTICATION_MODE_DEMO),
+                )
         finally:
             photo_storage.location = original_photo_location
-        if validation["status"] != "valid" or validation["counts"] != manifest.get("counts"):
+        if (validation["status"] != "valid"
+                or validation["counts"] != manifest.get("counts")
+                or validation.get("authentication_mode", AUTHENTICATION_MODE_STANDARD)
+                != manifest.get("authentication_mode", AUTHENTICATION_MODE_STANDARD)):
             raise CommandError("復元後のDB整合性検証に失敗しました。復元先を利用せず、内容を保全して確認してください。")
         restored_files = {
             item.relative_to(media_destination).as_posix(): _sha256(item)
@@ -534,6 +559,74 @@ def _extract_temporary_password(message) -> str:
     if len(matches) != 1:
         raise CommandError("模擬メールから一時認証情報を一意に取得できませんでした。")
     return matches[0]
+
+
+_SAFE_AUDIT_STATUS_KEYS = {
+    "credential_status",
+    "password_changed",
+    "password_change_status",
+}
+_SENSITIVE_AUDIT_KEY_PARTS = {
+    "password", "passwd", "pwd", "secret", "token", "apikey",
+    "authorization", "authheader", "bearer",
+}
+_SENSITIVE_AUDIT_KEY_PAIRS = {
+    ("api", "key"), ("access", "key"), ("private", "key"),
+    ("signing", "key"), ("client", "key"), ("smtp", "credential"),
+}
+
+
+def _audit_key_holds_secret(key: str) -> bool:
+    """Return whether an audit field name denotes secret material, not status."""
+    normalized = re.sub(r"[^a-z0-9]", "", key.casefold())
+    if normalized in {re.sub(r"[^a-z0-9]", "", item) for item in _SAFE_AUDIT_STATUS_KEYS}:
+        return False
+    # Camel case and common separators are normalized without using substring
+    # matches such as ``credential_status`` -> ``credential``.
+    words = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", key)
+    words = re.sub(r"[^A-Za-z0-9]+", " ", words).casefold().split()
+    compact_words = {re.sub(r"[^a-z0-9]", "", word) for word in words}
+    return (bool(compact_words & _SENSITIVE_AUDIT_KEY_PARTS)
+            or any(left in compact_words and right in compact_words
+                   for left, right in _SENSITIVE_AUDIT_KEY_PAIRS)
+            or normalized in {
+        "passwordhash", "passwordvalue", "temporarypassword", "newpassword",
+        "rawpassword", "clientsecret", "accesstoken", "refreshtoken",
+        "apikey", "accesskey", "privatekey", "signingkey", "clientkey",
+        "smtpcredential", "smtpcredentials",
+    })
+
+
+def assert_audit_data_has_no_plaintext_credentials(audit_data, credentials) -> None:
+    """Fail closed on secret-bearing audit keys, values, or unsupported shapes.
+
+    Only structured JSON-like data is accepted. Secret values are compared in
+    memory and never included in the exception text.
+    """
+    secrets_to_check = tuple(
+        value for value in credentials if isinstance(value, str) and value
+    )
+
+    def inspect(value) -> None:
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                if not isinstance(key, str):
+                    raise CommandError("監査記録の形式を安全に確認できないため、処理を停止しました。")
+                if _audit_key_holds_secret(key):
+                    raise CommandError("監査記録に機密情報用の項目があるため、処理を停止しました。")
+                inspect(nested)
+        elif isinstance(value, (list, tuple)):
+            for nested in value:
+                inspect(nested)
+        elif isinstance(value, str):
+            if any(secret in value for secret in secrets_to_check):
+                raise CommandError("監査記録に平文認証情報が含まれるため、処理を停止しました。")
+        elif value is None or isinstance(value, (bool, int, float)):
+            return
+        else:
+            raise CommandError("監査記録の形式を安全に確認できないため、処理を停止しました。")
+
+    inspect(audit_data)
 
 
 def _assert_empty_core_database() -> None:
@@ -595,7 +688,6 @@ def prepare_initial_admin_credentials(
     outbox = None
     captured_message = None
     temporary_password = None
-    plaintext_audit_snapshot = None
     try:
         with override_settings(**MEMORY_EMAIL_SETTINGS):
             backend = get_connection()
@@ -648,10 +740,10 @@ def prepare_initial_admin_credentials(
         logs = list(SystemLog.objects.filter(
             source__in=("core.credential_issuance", "core.temporary_password_change")
         ).values_list("event_details", "related_info", "error_info"))
-        # Inspect persisted audit values in memory without emitting them.
-        plaintext_audit_snapshot = repr((history_rows, logs))
-        if temporary_password in plaintext_audit_snapshot or new_password in plaintext_audit_snapshot:
-            raise CommandError("監査記録に平文認証情報が含まれるため、処理を停止しました。")
+        # Inspect structured persisted audit values in memory without emitting them.
+        assert_audit_data_has_no_plaintext_credentials(
+            (history_rows, logs), (temporary_password, new_password),
+        )
 
         return AdminCredentialPreparation(
             system_user_id=admin.pk,
@@ -675,95 +767,117 @@ def prepare_initial_admin_credentials(
         del temporary_password
         del captured_message
         del outbox
-        del plaintext_audit_snapshot
 
 
-def prepare_synthetic_recorder_credentials(
-    *, manager: SystemUser, manager_request, target_user: SystemUser,
-    new_password: str, password_confirmation: str,
-) -> SyntheticRecorderCredentialPreparation:
-    """Issue one recorder credential through existing staff services and locmem mail."""
+def _set_synthetic_demo_credentials(*, manager: SystemUser, manager_request,
+                                    generated_accounts: list[SystemUser],
+                                    demo_password: str) -> None:
+    """Set a shared password only for the 38 accounts created in this run."""
     validate_synthetic_database_name(connection.settings_dict.get("NAME", ""))
-    if target_user.account_type != SystemUser.AccountType.STAFF:
-        raise CommandError("生成用職員アカウントを確認できません。")
-    if target_user.credential_status != SystemUser.CredentialStatus.NOT_ISSUED:
-        raise CommandError("生成用職員は未発行状態である必要があります。")
-    role = PermissionRole.objects.filter(pk=target_user.permission_role_id).first()
-    if role is None or role.role_name not in (ROLE_GENERAL, ROLE_REVIEWER):
-        raise CommandError("生成用職員には承認済みの一般職員または記録確認担当ロールが必要です。")
-    if not has_staff_permission(manager_request, "STAFF_ACCOUNT", "manage"):
-        raise CommandError("職員認証準備には既存の職員管理権限が必要です。")
-    if new_password != password_confirmation:
-        raise CommandError("新しい職員パスワードの確認入力が一致しません。")
+    if connection.vendor != "postgresql":
+        raise CommandError("デモ認証情報の初期設定には隔離PostgreSQLが必要です。")
+    if (manager_request.user.pk != manager.pk
+            or manager.credential_status != SystemUser.CredentialStatus.REGULAR
+            or not has_staff_permission(manager_request, "STAFF_ACCOUNT", "manage")):
+        raise CommandError("既存の通常認証済み施設管理者を確認できません。")
+    if len(generated_accounts) != 38 or len({user.pk for user in generated_accounts}) != 38:
+        raise CommandError("生成対象アカウントの件数または一意性が不整合です。")
+    if any(user.pk == manager.pk for user in generated_accounts):
+        raise CommandError("初回管理者はデモ用認証情報の対象外です。")
+    if SystemUser.objects.exclude(pk=manager.pk).count() != 38:
+        raise CommandError("初回管理者以外に既存アカウントがあるため、デモ認証設定を拒否しました。")
+
+    expected_counts = {
+        SystemUser.AccountType.STAFF: 8,
+        SystemUser.AccountType.FAMILY: 27,
+        SystemUser.AccountType.PERSON: 3,
+    }
+    actual_counts = {
+        kind: sum(user.account_type == kind for user in generated_accounts)
+        for kind in expected_counts
+    }
+    if actual_counts != expected_counts:
+        raise CommandError("職員・家族・本人のデモアカウント構成が不整合です。")
+
+    manager = SystemUser.objects.select_for_update().select_related("permission_role").get(pk=manager.pk)
+    if (manager.account_type != SystemUser.AccountType.STAFF
+            or manager.account_status != SystemUser.AccountStatus.ENABLED
+            or manager.credential_status != SystemUser.CredentialStatus.REGULAR
+            or manager.permission_role.role_name != ROLE_MANAGER
+            or manager.permission_role.target_account_group != PermissionRole.AccountGroup.STAFF
+            or manager.facility_user_id is not None):
+        raise CommandError("初回管理者の既存保護条件を確認できません。")
     try:
-        validate_password(new_password, user=target_user)
+        validate_password(demo_password, user=manager)
     except ValidationError as exc:
-        raise CommandError("新しい職員パスワードが既存の強度条件を満たしません。") from exc
+        raise CommandError("デモ用パスワードが既存の強度条件を満たしません。") from exc
 
-    evidence = VerificationEvidence(
-        verification_method="架空施設作成者による隔離環境内の確認",
-        verification_result="一致",
-        recipient_category="職員本人",
-        recipient_authority_result="確認済み",
-        identity_confirmation_reference="synthetic-recorder-local-confirmation",
-        maintenance_record_reference="synthetic-facility-local-preparation",
-        facility_approval_reference="synthetic-facility-setup-approval",
-        operator_reference=manager.full_name,
-        reason="架空施設の日別データ生成を既存権限内で実行するため",
+    locked_accounts = []
+    for generated in generated_accounts:
+        user = SystemUser.objects.select_for_update(of=("self",)).select_related(
+            "permission_role", "facility_user"
+        ).get(pk=generated.pk)
+        if (user.pk == manager.pk
+                or user.account_status != SystemUser.AccountStatus.ENABLED
+                or user.credential_status != SystemUser.CredentialStatus.NOT_ISSUED
+                or user.has_usable_password()
+                or user.temporary_expires_at is not None
+                or user.issuance_id is not None):
+            raise CommandError("生成対象アカウントの初期認証状態が不整合です。")
+        role = user.permission_role
+        if user.account_type == SystemUser.AccountType.STAFF:
+            if (user.facility_user_id is not None
+                    or role.target_account_group != PermissionRole.AccountGroup.STAFF
+                    or role.role_name not in (ROLE_GENERAL, ROLE_REVIEWER)):
+                raise CommandError("生成職員の既存ロール構成が不整合です。")
+        elif (user.facility_user_id is None
+                or role.target_account_group != PermissionRole.AccountGroup.FAMILY_AND_PERSON):
+            raise CommandError("家族・本人アカウントの利用者紐づけまたは固定ロールが不整合です。")
+        try:
+            validate_password(demo_password, user=user)
+        except ValidationError as exc:
+            raise CommandError("デモ用パスワードが既存の強度条件を満たしません。") from exc
+        locked_accounts.append(user)
+
+    # The initial manager remains enabled, regular, and in its protected role;
+    # only its synthetic-demo password hash is aligned with the other accounts.
+    manager.set_password(demo_password)
+    manager.save(update_fields=("password", "updated_at"))
+    OperationHistory.objects.create(
+        target_entity="No.1",
+        target_record_id=str(manager.pk),
+        operation_type=OperationHistory.OperationType.UPDATE,
+        actor_type=OperationHistory.ActorType.SYSTEM_USER,
+        actor=manager,
+        operated_at=timezone.now(),
+        change_details={
+            "before": {"credential_status": SystemUser.CredentialStatus.REGULAR},
+            "after": {
+                "credential_status": SystemUser.CredentialStatus.REGULAR,
+                "source": "synthetic_demo_initial_setup",
+            },
+        },
     )
-    outbox = captured_message = temporary_password = None
-    try:
-        with override_settings(**MEMORY_EMAIL_SETTINGS):
-            backend = get_connection()
-            with backend:
-                outbox = mail.outbox
-                before = len(outbox)
-                result = issue_staff_credentials(manager_request, target_user.pk, evidence)
-                if result["credential_status"] != SystemUser.CredentialStatus.TEMPORARY:
-                    raise CommandError("生成用職員の模擬認証情報発行が完了しませんでした。")
-                if len(outbox) != before + 1:
-                    raise CommandError("職員向け模擬メール送信が1件ではありません。")
-                captured_message = outbox[-1]
-                temporary_password = _extract_temporary_password(captured_message)
-
-            request = RequestFactory().post("/staff/change-temporary-password/")
-            request.META["REMOTE_ADDR"] = "127.0.0.1"
-            SessionMiddleware(lambda _request: None).process_request(request)
-            request.session.save()
-            changed = change_temporary_password(
-                request, target_user.login_identifier, temporary_password, new_password,
-            )
-            if changed.outcome != PasswordChangeOutcome.COMPLETED:
-                raise CommandError("既存の職員パスワード変更処理が完了しませんでした。")
-
-        target_user.refresh_from_db()
-        authenticated = authenticate(
-            login_identifier=target_user.login_identifier, password=new_password,
+    for user in locked_accounts:
+        user.set_password(demo_password)
+        user.credential_status = SystemUser.CredentialStatus.REGULAR
+        user.temporary_expires_at = None
+        user.save(update_fields=("password", "credential_status", "temporary_expires_at", "updated_at"))
+        OperationHistory.objects.create(
+            target_entity="No.1",
+            target_record_id=str(user.pk),
+            operation_type=OperationHistory.OperationType.STATUS_CHANGE,
+            actor_type=OperationHistory.ActorType.SYSTEM_USER,
+            actor=manager,
+            operated_at=timezone.now(),
+            change_details={
+                "before": {"credential_status": SystemUser.CredentialStatus.NOT_ISSUED},
+                "after": {
+                    "credential_status": SystemUser.CredentialStatus.REGULAR,
+                    "source": "synthetic_demo_initial_setup",
+                },
+            },
         )
-        if (target_user.credential_status != SystemUser.CredentialStatus.REGULAR
-                or authenticated is None or authenticated.pk != target_user.pk):
-            raise CommandError("生成用職員の通常認証を確認できませんでした。")
-        history_values = list(OperationHistory.objects.filter(
-            target_entity="No.1", target_record_id=str(target_user.pk),
-        ).values_list("change_details", flat=True))
-        log_values = list(SystemLog.objects.filter(
-            source__in=("core.credential_issuance", "core.temporary_password_change"),
-        ).values_list("event_details", "related_info", "error_info"))
-        protected_snapshot = repr((history_values, log_values))
-        if temporary_password in protected_snapshot or new_password in protected_snapshot:
-            raise CommandError("職員認証の監査記録に平文が含まれるため停止しました。")
-        return SyntheticRecorderCredentialPreparation(
-            system_user_id=target_user.pk, role_name=role.role_name,
-            credential_status=target_user.credential_status, authenticated=True,
-        )
-    finally:
-        if captured_message is not None:
-            if outbox is not None and captured_message in outbox:
-                outbox.remove(captured_message)
-            captured_message.body = ""
-            captured_message.subject = ""
-            captured_message.to = []
-        del temporary_password, captured_message, outbox
 
 
 def _authenticated_operator(login_identifier: str, password: str):
@@ -825,21 +939,58 @@ def _assert_generation_state_is_empty(manager: SystemUser) -> None:
 
 
 def _weekly_values(index: int, seed: int, effective_date: date) -> dict[str, str | date]:
-    rng = random.Random(seed + index)
-    attendance = [False] * 7
-    # Weekday-only patterns of 2–5 days, deliberately varied by resident.
-    weekday_pool = [1, 2, 3, 4, 5]
-    days = rng.sample(weekday_pool, 2 + (index % 4))
-    for day in days:
-        attendance[day] = True
-    bathing = [False] * 7
-    for day in days:
-        bathing[day] = (day + index) % 2 == 0
+    if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= 35:
+        raise CommandError("架空利用者番号を確認できません。")
+    assignments = (
+        (frozenset((1, 9, 15, 21, 27, 33)), {"wed", "sat"}, {"sat"}),
+        (frozenset((2, 8, 14, 20, 26, 32)), {"tue", "fri"}, {"fri"}),
+        (frozenset((3, 7, 13, 19, 25, 31)), {"mon", "thu"}, {"thu"}),
+        (frozenset((4, 10, 16, 22, 28, 34)), {"mon", "thu"}, {"mon"}),
+        (frozenset((5, 11, 17, 23, 29, 35)), {"tue", "fri"}, {"tue"}),
+        (frozenset((6, 12, 18, 24, 30)), {"wed", "sat"}, {"wed"}),
+    )
+    attendance_days, bathing_days = next(
+        (attendance, bathing) for members, attendance, bathing in assignments if index in members
+    )
     values: dict[str, str | date] = {"effective_date": effective_date}
-    for position, field in enumerate(WEEKDAY_FIELDS):
-        values[f"attendance_{field}"] = WeeklyPlanVersion.DayValue.YES if attendance[position] else WeeklyPlanVersion.DayValue.NO
-        values[f"bathing_{field}"] = WeeklyPlanVersion.DayValue.YES if bathing[position] else WeeklyPlanVersion.DayValue.NO
+    for field in WEEKDAY_FIELDS:
+        values[f"attendance_{field}"] = (
+            WeeklyPlanVersion.DayValue.YES if field in attendance_days else WeeklyPlanVersion.DayValue.NO
+        )
+        values[f"bathing_{field}"] = (
+            WeeklyPlanVersion.DayValue.YES if field in bathing_days else WeeklyPlanVersion.DayValue.NO
+        )
     return values
+
+
+SYNTHETIC_RESIDENT_SURNAMES = (
+    ("山田", "ヤマダ"), ("青木", "アオキ"), ("西川", "ニシカワ"),
+    ("加藤", "カトウ"), ("渡辺", "ワタナベ"), ("木村", "キムラ"),
+    ("大野", "オオノ"), ("田中", "タナカ"), ("藤田", "フジタ"),
+    ("江口", "エグチ"), ("吉田", "ヨシダ"), ("久保", "クボ"),
+    ("中村", "ナカムラ"), ("柴田", "シバタ"), ("古川", "フルカワ"),
+    ("戸田", "トダ"), ("千葉", "チバ"), ("森", "モリ"),
+    ("橋本", "ハシモト"), ("上田", "ウエダ"), ("石井", "イシイ"),
+    ("小林", "コバヤシ"), ("高橋", "タカハシ"), ("沼田", "ヌマタ"),
+    ("寺田", "テラダ"), ("平野", "ヒラノ"), ("岡田", "オカダ"),
+    ("松本", "マツモト"), ("村田", "ムラタ"), ("津田", "ツダ"),
+    ("佐藤", "サトウ"), ("根本", "ネモト"), ("野口", "ノグチ"),
+    ("本田", "ホンダ"), ("三浦", "ミウラ"),
+)
+
+
+def synthetic_facility_user_identity(index: int, gender: str) -> tuple[str, str]:
+    """Build deterministic sort-test names for the approved synthetic residents."""
+    if isinstance(index, bool) or not isinstance(index, int) or not 1 <= index <= len(SYNTHETIC_RESIDENT_SURNAMES):
+        raise CommandError("架空利用者番号を確認できません。")
+    surname, surname_kana = SYNTHETIC_RESIDENT_SURNAMES[index - 1]
+    if gender == "男性":
+        given_name, given_kana = "デモ男", "デモオ"
+    elif gender == "女性":
+        given_name, given_kana = "デモ子", "デモコ"
+    else:
+        raise CommandError("架空利用者の性別値が未設定または未対応です。")
+    return f"{surname}　{given_name}", f"{surname_kana}　{given_kana}"
 
 
 def _initialize_synthetic_publication_defaults(*, manager: SystemUser, request) -> dict[str, int]:
@@ -934,7 +1085,8 @@ def _initialize_synthetic_publication_defaults(*, manager: SystemUser, request) 
 
 
 def _register_synthetic_initial_weekly_plan(*, manager: SystemUser, request, resident: FacilityUser,
-                                            values: dict[str, str | date]) -> WeeklyPlanVersion:
+                                            values: dict[str, str | date], reference_date: date,
+                                            history_days: int) -> WeeklyPlanVersion:
     """Create the synthetic-only historical No.37 initial version.
 
     This is the sole date-policy exception: new resident, no start date, no
@@ -958,9 +1110,9 @@ def _register_synthetic_initial_weekly_plan(*, manager: SystemUser, request, res
     expected_fields = {"effective_date", *(f"{kind}_{day}" for kind in ("attendance", "bathing") for day in WEEKDAY_FIELDS)}
     if set(values) != expected_fields or not isinstance(values.get("effective_date"), date):
         raise CommandError("No.37の適用日または14曜日項目を確認してください。")
-    today = timezone.localdate()
-    if values["effective_date"] > today or (today - values["effective_date"]).days > 13:
-        raise CommandError("No.37初期生成の特例は過去14日間の範囲に限定されています。")
+    first_date, end_date = history_date_window(reference_date, history_days)
+    if not first_date <= values["effective_date"] <= end_date:
+        raise CommandError("No.37初期生成日は指定基準日の対象期間内に限られます。")
     if any(values[field] not in WeeklyPlanVersion.DayValue.values for field in expected_fields - {"effective_date"}):
         raise CommandError("No.37の14曜日値を確認してください。")
 
@@ -989,7 +1141,8 @@ def _register_synthetic_initial_weekly_plan(*, manager: SystemUser, request, res
 
 
 def _register_synthetic_initial_operation_version(*, manager: SystemUser, request,
-                                                   values: dict[str, str | date]) -> FacilityOperationVersion:
+                                                   values: dict[str, str | date],
+                                                   reference_date: date, history_days: int) -> FacilityOperationVersion:
     """Create only the first synthetic No.38 version with a historical start.
 
     This is limited to an empty synthetic PostgreSQL database and the initial
@@ -1010,10 +1163,10 @@ def _register_synthetic_initial_operation_version(*, manager: SystemUser, reques
     expected_fields = {"effective_date", "holiday_policy", *OPERATION_FIELDS}
     if set(values) != expected_fields or not isinstance(values.get("effective_date"), date):
         raise CommandError("No.38の適用日、営業曜日7項目、祝日営業区分を確認してください。")
-    today = timezone.localdate()
     effective_date = values["effective_date"]
-    if effective_date > today or (today - effective_date).days > 13:
-        raise CommandError("No.38初回生成の特例は過去14日間の範囲に限定されています。")
+    first_date, end_date = history_date_window(reference_date, history_days)
+    if not first_date <= effective_date <= end_date:
+        raise CommandError("No.38初回生成日は指定基準日の対象期間内に限られます。")
     if any(values[field] not in FacilityOperationVersion.DayValue.values for field in OPERATION_FIELDS):
         raise CommandError("No.38の営業曜日7項目を確認してください。")
     if values["holiday_policy"] not in FacilityOperationVersion.HolidayPolicy.values:
@@ -1048,7 +1201,8 @@ def _register_synthetic_initial_operation_version(*, manager: SystemUser, reques
         return version
 
 
-def generate_synthetic_foundation(*, manager: SystemUser, request, seed: int = 20261120,
+def generate_synthetic_foundation(*, manager: SystemUser, request, demo_password: str,
+                                  seed: int = 20261120,
                                   history_days: int = 14,
                                   reference_date: date | None = None) -> SyntheticFoundationResult:
     """Create synthetic foundation with an isolated No.4/37 historical start."""
@@ -1056,10 +1210,11 @@ def generate_synthetic_foundation(*, manager: SystemUser, request, seed: int = 2
     if not isinstance(seed, int) or isinstance(seed, bool):
         raise CommandError("固定シードは整数で指定してください。")
     _assert_generation_state_is_empty(manager)
-    historical_start_date, today = history_date_window(reference_date, history_days)
+    historical_start_date, resolved_reference_date = history_date_window(reference_date, history_days)
 
     try:
         with transaction.atomic():
+            generated_accounts: list[SystemUser] = []
             role_map = {
                 role.role_name: role
                 for role in PermissionRole.objects.select_for_update().filter(
@@ -1088,9 +1243,10 @@ def generate_synthetic_foundation(*, manager: SystemUser, request, seed: int = 2
                 "friday": FacilityOperationVersion.DayValue.OPEN,
                 "saturday": FacilityOperationVersion.DayValue.OPEN,
             }
-            if historical_start_date < today:
+            if historical_start_date < resolved_reference_date:
                 _register_synthetic_initial_operation_version(
                     manager=manager, request=request, values=operation_values,
+                    reference_date=resolved_reference_date, history_days=history_days,
                 )
             else:
                 register_initial_operation_version(request, operation_values)
@@ -1131,15 +1287,18 @@ def generate_synthetic_foundation(*, manager: SystemUser, request, seed: int = 2
                     reason="架空施設基準データの準備",
                     expected_updated_at=staff.updated_at.isoformat(),
                 )
+                generated_accounts.append(staff)
 
             for index in range(1, 36):
+                gender = "女性" if index % 2 else "男性"
+                full_name, name_kana = synthetic_facility_user_identity(index, gender)
                 resident = create_facility_user(
                     request,
                     {
-                        "full_name": f"架空利用者{index:02d}",
-                        "name_kana": f"カクウリヨウシャ{index:02d}",
+                        "full_name": full_name,
+                        "name_kana": name_kana,
                         "date_of_birth": date(1938 + index % 20, 1 + index % 12, 1 + index % 27),
-                        "gender": ("女性" if index % 2 else "男性"),
+                        "gender": gender,
                         "care_level": FacilityUser.CareLevel.values[(index - 1) % len(FacilityUser.CareLevel.values)],
                         "contact_name": f"架空連絡窓口{index:02d}",
                         "contact_relationship": "家族",
@@ -1155,15 +1314,16 @@ def generate_synthetic_foundation(*, manager: SystemUser, request, seed: int = 2
                     },
                 )
                 weekly_values = _weekly_values(index, seed, historical_start_date)
-                if historical_start_date < today:
+                if historical_start_date < resolved_reference_date:
                     _register_synthetic_initial_weekly_plan(
                         manager=manager, request=request, resident=resident, values=weekly_values,
+                        reference_date=resolved_reference_date, history_days=history_days,
                     )
                 else:
                     register_weekly_plan(request, resident, weekly_values, initial_only=True)
                 register_facility_user_start_date(request, resident.pk, historical_start_date)
                 if index <= 30:
-                    register_family_account(
+                    family_account = register_family_account(
                         request,
                         resident.pk,
                         {
@@ -1183,6 +1343,18 @@ def generate_synthetic_foundation(*, manager: SystemUser, request, seed: int = 2
                             "phone": "",
                         },
                     )
+                    generated_accounts.append(family_account)
+
+            _set_synthetic_demo_credentials(
+                manager=manager,
+                manager_request=request,
+                generated_accounts=generated_accounts,
+                demo_password=demo_password,
+            )
+            from core.management.commands.validate_synthetic_facility import validate_foundation
+            validation = validate_foundation(demo_credentials=True)
+            if validation["status"] != "valid" or not validation.get("baseline_ready", False):
+                raise CommandError("デモ認証状態を含む架空施設の検証に失敗しました。生成を取り消します。")
 
     except CommandError:
         raise
@@ -1201,7 +1373,7 @@ def generate_synthetic_foundation(*, manager: SystemUser, request, seed: int = 2
         weekly_plan_versions=WeeklyPlanVersion.objects.filter(
             version_status=WeeklyPlanVersion.VersionStatus.REGISTERED
         ).count(),
-        generated_date=today.isoformat(),
+        generated_date=resolved_reference_date.isoformat(),
         historical_start_date=historical_start_date.isoformat(),
         seed=seed,
     )
@@ -1215,7 +1387,8 @@ def _synthetic_png() -> bytes:
 
 def generate_synthetic_daily_records(*, manager: SystemUser, request, seed: int = 20261120,
                                      history_days: int = 14,
-                                     reference_date: date | None = None) -> SyntheticDailyResult:
+                                     reference_date: date | None = None,
+                                     confirmation_request=None) -> SyntheticDailyResult:
     """Generate service-permitted A-class examples only on known open days.
 
     This does not backdate No.38 or bypass any business-service date checks.
@@ -1252,12 +1425,15 @@ def generate_synthetic_daily_records(*, manager: SystemUser, request, seed: int 
                 or MealMenu.objects.filter(target_date=target_date).exists()
                 or ActivityPlan.objects.filter(target_date=target_date).exists()
                 or Photo.objects.filter(captured_at__date=target_date).exists()
-                or Notebook.objects.filter(target_date=target_date).exists()):
+                or Notebook.objects.filter(target_date=target_date).exists()
+                or WaterRecord.objects.filter(created_at__date=target_date).exists()
+                or OtherRecord.objects.filter(created_at__date=target_date).exists()):
             raise CommandError(f"既存の日別データがあるため、重複生成を拒否しました（{target_date.isoformat()}）。")
 
     saved_photo_names = []
     health_count = meal_menu_count = meal_record_count = 0
     activity_plan_count = activity_record_count = photo_count = notebook_count = 0
+    water_record_count = confirmed_insight_count = 0
     not_generated = []
     weekly_plans = {
         plan.facility_user_id: plan
@@ -1386,6 +1562,35 @@ def generate_synthetic_daily_records(*, manager: SystemUser, request, seed: int 
                         body="架空データによる連絡帳下書きです。実際の職員確認・公開は行っていません。",
                     )
                     notebook_count += 1
+                if target_date == timezone.localdate():
+                    user_one = FacilityUser.objects.order_by("pk").first()
+                    if user_one is not None and user_one in scheduled_residents:
+                        water_result = register_water_cup(
+                            request, user_one.pk,
+                            issue_water_cup_token(actor_id=manager.pk, facility_user_id=user_one.pk),
+                        )
+                        if water_result.record is None:
+                            raise CommandError("当日の架空水分記録を確認できません。")
+                        water_record_count += int(water_result.created)
+
+                        insight_token = issue_insight_create_token(
+                            actor_id=manager.pk, facility_user_id=user_one.pk,
+                            categories=(OtherRecord.RecordCategory.HEALTH,),
+                        )
+                        insight = create_insight(
+                            request, token=insight_token,
+                            record_category=OtherRecord.RecordCategory.HEALTH,
+                            meal_menu_id=None,
+                            content="午後の休憩時、職員の声かけに笑顔で応じ、落ち着いて過ごされた。",
+                        )
+                        confirmer_request = confirmation_request or request
+                        confirm_insight(
+                            confirmer_request, record_id=insight.pk,
+                            token=issue_insight_record_token(
+                                actor_id=confirmer_request.user.pk, record=insight, operation="confirm",
+                            ),
+                        )
+                        confirmed_insight_count += 1
     except Exception as exc:
         storage = Photo._meta.get_field("file_reference").storage
         for name in saved_photo_names:
@@ -1402,6 +1607,7 @@ def generate_synthetic_daily_records(*, manager: SystemUser, request, seed: int 
         health_measurements=health_count, meal_menus=meal_menu_count,
         meal_records=meal_record_count, activity_plans=activity_plan_count,
         activity_records=activity_record_count, photos=photo_count, notebooks=notebook_count,
+        water_records=water_record_count, confirmed_insights=confirmed_insight_count,
         excluded_past_dates=tuple(excluded), not_generated=tuple(not_generated),
     )
 
@@ -1432,6 +1638,10 @@ class Command(BaseCommand):
         parser.add_argument("--media-root", default="")
         parser.add_argument("--restore-media-root", default="")
         parser.add_argument("--confirm", action="store_true")
+        parser.add_argument(
+            "--demo-credentials", action="store_true",
+            help="デモ共通パスワード認証状態として検証・保存する",
+        )
 
     def handle(self, *args, **options):
         if not options["confirm"]:
@@ -1493,16 +1703,31 @@ class Command(BaseCommand):
         if not login_identifier:
             raise CommandError("--operator-login-id を指定してください。")
         password = getpass.getpass("施設管理者パスワード: ")
+        demo_password = getpass.getpass("全デモアカウント共通パスワード: ")
+        demo_password_confirmation = getpass.getpass("全デモアカウント共通パスワード（確認）: ")
         try:
+            if demo_password != demo_password_confirmation:
+                raise CommandError("デモ用パスワードの確認入力が一致しません。")
             manager, request = _authenticated_operator(login_identifier, password)
             result = generate_synthetic_foundation(
-                manager=manager, request=request, seed=options["seed"],
+                manager=manager, request=request, demo_password=demo_password,
+                seed=options["seed"],
                 history_days=options["history_days"],
                 reference_date=options["reference_date"],
             )
+            from core.services.holiday_import import HolidayImportError
+            try:
+                holiday_result = import_initial_holidays_after_operation_registration(request)
+                holiday_status = (
+                    f"成功（対象年={holiday_result['years']}年、追加={holiday_result['changes']['追加']}件）"
+                    if holiday_result["years"] else "対象年未公開のため未確認"
+                )
+            except HolidayImportError as exc:
+                holiday_status = f"取得失敗（No.38は維持。手動再取得が必要：{exc}）"
         finally:
-            del password
+            del password, demo_password, demo_password_confirmation
         self.stdout.write(self.style.SUCCESS("架空施設の基礎データを生成しました。"))
+        self.stdout.write(f"公式祝日CSV初回取得: {holiday_status}")
         self.stdout.write(
             f"利用者={result.facility_users}, 家族・本人={result.family_accounts}, "
             f"職員={result.staff_accounts}, No.37={result.weekly_plan_versions}, "
@@ -1521,6 +1746,7 @@ class Command(BaseCommand):
                 destination=Path(options["save_baseline"]),
                 media_root=Path(options["media_root"]), seed=options["seed"],
                 reference_date=options["reference_date"],
+                demo_credentials=options["demo_credentials"],
             )
         finally:
             del password
@@ -1532,39 +1758,46 @@ class Command(BaseCommand):
         if not options["operator_login_id"].strip():
             raise CommandError("日別データ生成には --operator-login-id（施設管理者）が必要です。")
         manager_password = getpass.getpass("施設管理者パスワード: ")
-        recorder_password = getpass.getpass("生成用職員の新しいパスワード: ")
-        recorder_confirmation = getpass.getpass("生成用職員の新しいパスワード（確認）: ")
+        demo_password = getpass.getpass("生成用職員のデモパスワード: ")
         try:
-            manager, manager_request = _authenticated_operator(
-                options["operator_login_id"].strip(), manager_password,
-            )
+            _authenticated_operator(options["operator_login_id"].strip(), manager_password)
             recorder = SystemUser.objects.filter(
                 account_type=SystemUser.AccountType.STAFF,
                 permission_role__role_name=ROLE_GENERAL,
-                credential_status=SystemUser.CredentialStatus.NOT_ISSUED,
+                account_status=SystemUser.AccountStatus.ENABLED,
+                credential_status=SystemUser.CredentialStatus.REGULAR,
             ).order_by("pk").first()
             if recorder is None:
-                raise CommandError("未発行状態の一般職員がいません。再発行は自動実行しません。")
-            prepare_synthetic_recorder_credentials(
-                manager=manager, manager_request=manager_request, target_user=recorder,
-                new_password=recorder_password, password_confirmation=recorder_confirmation,
-            )
+                raise CommandError("通常認証可能な生成用一般職員がいません。")
             recorder, recorder_request = _authenticated_synthetic_recorder(
-                recorder.login_identifier, recorder_password,
+                recorder.login_identifier, demo_password,
+            )
+            reviewer = SystemUser.objects.filter(
+                account_type=SystemUser.AccountType.STAFF,
+                permission_role__role_name=ROLE_REVIEWER,
+                account_status=SystemUser.AccountStatus.ENABLED,
+                credential_status=SystemUser.CredentialStatus.REGULAR,
+            ).order_by("pk").first()
+            if reviewer is None:
+                raise CommandError("通常認証可能な確認担当職員がいません。")
+            _reviewer, reviewer_request = _authenticated_synthetic_recorder(
+                reviewer.login_identifier, demo_password,
             )
             result = generate_synthetic_daily_records(
                 manager=recorder, request=recorder_request, seed=options["seed"],
                 history_days=options["history_days"],
                 reference_date=options["reference_date"],
+                confirmation_request=reviewer_request,
             )
         finally:
-            del manager_password, recorder_password, recorder_confirmation
+            del manager_password, demo_password
         self.stdout.write(self.style.SUCCESS("営業状態と利用状態を確認できる日だけ、架空記録を生成しました。"))
         self.stdout.write(
             f"対象日={','.join(result.eligible_dates)} / 除外日数={len(result.excluded_past_dates)} / "
             f"健康測定={result.health_measurements} / 食事メニュー={result.meal_menus} / "
             f"食事記録={result.meal_records} / 活動予定={result.activity_plans} / 活動記録={result.activity_records} / "
             f"写真={result.photos} / 下書き連絡帳={result.notebooks} / "
+            f"水分記録={result.water_records} / 確認済み気づき={result.confirmed_insights} / "
             f"未生成理由={'; '.join(result.not_generated)}"
         )
 

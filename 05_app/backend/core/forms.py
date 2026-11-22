@@ -1220,6 +1220,7 @@ class PhotoCreateForm(forms.Form):
             f"{row.bath_plan.bath_slot.slot_number}枠（No.18 ID:{row.pk}）"
         )
         self.fields["facility_users"].queryset = FacilityUser.objects.order_by("name_kana", "full_name", "pk")
+        self.fields["facility_users"].label_from_instance = lambda user: user.full_name
 
     def clean(self):
         cleaned = super().clean()
@@ -1248,6 +1249,7 @@ class PhotoTagForm(forms.Form):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["facility_user"].queryset = FacilityUser.objects.order_by("name_kana", "full_name", "pk")
+        self.fields["facility_user"].label_from_instance = lambda user: user.full_name
 
 
 class PhotoDeleteForm(forms.Form):

@@ -8,7 +8,7 @@ import calendar
 import json
 import os
 import uuid
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from django.core.paginator import Paginator
 from django.core import signing
 from django.conf import settings
@@ -1214,10 +1214,53 @@ def _staff_message_filter(request):
 
 
 def _staff_message_return_to(value, default="/staff/messages/"):
-    if (isinstance(value, str) and value.startswith("/staff/messages/")
-            and not value.startswith("//") and "\\" not in value):
-        return value
-    return default
+    if not isinstance(value, str) or "\\" in value or any(ord(char) < 32 for char in value):
+        return default
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme or parsed.netloc or parsed.fragment or parsed.path != "/staff/messages/":
+            return default
+        pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=20)
+    except ValueError:
+        return default
+
+    allowed = {"tab", "status", "sender", "start_date", "end_date", "ordering"}
+    values = {}
+    for key, item in pairs:
+        if key not in allowed or key in values:
+            continue
+        values[key] = item
+
+    tab = values.get("tab")
+    effective_tab = tab or "inbox"
+    if effective_tab not in {"inbox", "sent", "drafts"}:
+        return default
+    safe_values = {"tab": tab} if tab else {}
+    status = values.get("status", "")
+    permitted_statuses = {
+        "inbox": {"", "未対応", "対応中", "対応済み"},
+        "sent": {"", "未確認", "確認済み"},
+        "drafts": {""},
+    }
+    if status in permitted_statuses[effective_tab] and status:
+        safe_values["status"] = status
+    sender = values.get("sender", "").strip()
+    if sender and len(sender) <= 200 and not any(ord(char) < 32 for char in sender):
+        safe_values["sender"] = sender
+    for key in ("start_date", "end_date"):
+        raw_date = values.get(key, "")
+        if raw_date:
+            try:
+                parsed_date = date.fromisoformat(raw_date)
+            except ValueError:
+                continue
+            if parsed_date.isoformat() == raw_date:
+                safe_values[key] = raw_date
+    ordering = values.get("ordering", "")
+    if ordering in {"newest", "oldest"}:
+        safe_values["ordering"] = ordering
+    query = urlencode(safe_values)
+    return f"/staff/messages/?{query}" if query else "/staff/messages/"
 
 
 @require_GET
@@ -1471,13 +1514,16 @@ def staff_message_response_status(request, message_id):
         )
     except ContactMessageError as exc:
         raise Http404 from exc
-    fallback = f"/staff/messages/users/{message.facility_user_id}/?message={message.pk}"
+    fallback = "/staff/messages/"
     return redirect(_staff_message_return_to(request.POST.get("return_to"), fallback))
 
 
 @require_http_methods(["GET", "POST"])
 def staff_message_user_detail(request, facility_user_id):
     _require_screen_permission(request, "MESSAGE_MANAGE", "view")
+    return_to = _staff_message_return_to(
+        request.GET.get("return_to") or request.POST.get("return_to")
+    )
     sender_filter = request.GET.get("sender", "").strip()
     requested_status = request.GET.get("response_status", "").strip()
     status_error = requested_status not in {"", "未対応", "対応中", "対応済み"}
@@ -1622,7 +1668,7 @@ def staff_message_user_detail(request, facility_user_id):
                     operation_error = str(exc) if isinstance(exc, ContactMessageError) else "下書きを確認できません。"
                 else:
                     if not operation_error:
-                        return redirect(f"/staff/messages/users/{facility_user.pk}/?message={reply.pk}")
+                        return redirect(return_to)
                 composer_visible = True
                 review = action == "final_send" and "expected_response_status" in request.POST
                 draft = ContactMessageDraft.objects.filter(
@@ -1644,10 +1690,6 @@ def staff_message_user_detail(request, facility_user_id):
 
     if not composer_visible and not selected_message and not message_rows:
         pass
-    return_to = _staff_message_return_to(
-        request.GET.get("return_to") or request.POST.get("return_to"),
-        f"/staff/messages/users/{facility_user.pk}/",
-    )
     return render(request, "core/staff_message_detail.html", {
         "facility_user": facility_user,
         "messages_list": message_rows,
@@ -3259,13 +3301,24 @@ def today_facility_users(request):
     can_view_water = _can(request, "WATER_RECORD", "view")
     cup_ml = current_water_cup_ml()
     target_date = timezone.localdate()
+    search_query = request.GET.get("q", "").strip()
+    is_searching = bool(search_query)
     rows = []
     for facility_user in FacilityUser.objects.all().order_by("name_kana", "full_name", "pk"):
         if derive_facility_user_status(facility_user, target_date) != "利用中":
             continue
+        visit = derive_daily_visit(facility_user, target_date)
+        is_scheduled = visit.status in ("基本利用", "追加利用")
+        matches_search = (
+            search_query.casefold() in facility_user.full_name.casefold()
+            or search_query.casefold() in facility_user.name_kana.casefold()
+        )
+        if (is_searching and not matches_search) or (not is_searching and not is_scheduled):
+            continue
         summary = water_day_summary(facility_user, target_date) if can_view_water else None
         rows.append({
             "facility_user": facility_user,
+            "visit_status": visit.status,
             "water_summary": summary,
             "water_token": issue_water_cup_token(actor_id=request.user.pk, facility_user_id=facility_user.pk)
             if can_create_water and cup_ml is not None else None,
@@ -3278,6 +3331,8 @@ def today_facility_users(request):
     }
     return render(request, "core/today_facility_users.html", {
         "rows": rows,
+        "is_searching": is_searching,
+        "search_query": search_query,
         "today": target_date,
         "cup_ml": cup_ml,
         "can_create_water": can_create_water,
@@ -3557,7 +3612,7 @@ def health_measurements(request, facility_user_id):
                         and group not in flags
                         and getattr(health_record, source_fields[group]) is None):
                     bulk_candidates.append({
-                        "label": f"{item.measured_at:%H:%M} No.17 #{item.pk}・{group_labels[group]}",
+                        "label": f"{timezone.localtime(item.measured_at):%H:%M} No.17 #{item.pk}・{group_labels[group]}",
                         "value": f"{health_record.pk}|{item.pk}|{group}|" + issue_health_adoption_token(
                             actor_id=request.user.pk, health_record=health_record, measurement=item, group=group
                         ),
@@ -6062,11 +6117,50 @@ def bath_plan_day(request):
         version_id, slots, by_slot, candidates = None, [], {}, bath_plan_candidates(target_date)
         message = message or str(exc)
     rows = []
+    can_view_bath_records = _can(request, "BATH_RECORD", "view")
+    can_view_notebooks = _can(request, "NOTEBOOK_MANAGE", "view")
+    past_summary = None
     candidate_ids = {item["id"] for item in candidates}
     if mode == "past":
-        for plan in by_slot.values():
-            if plan.facility_user_id:
-                rows.append({"slot": plan.bath_slot, "plan": plan, "user": plan.facility_user, "staff": plan.assigned_staff})
+        assigned_plans = [plan for plan in by_slot.values() if plan.facility_user_id]
+        records_by_plan = {}
+        if can_view_bath_records and assigned_plans:
+            records_by_plan = {
+                record.bath_plan_id: record
+                for record in BathRecord.objects.filter(
+                    bath_plan_id__in=[plan.pk for plan in assigned_plans]
+                )
+            }
+        notebooks_by_user = {}
+        if can_view_notebooks and assigned_plans:
+            notebooks_by_user = dict(Notebook.objects.filter(
+                facility_user_id__in=[plan.facility_user_id for plan in assigned_plans],
+                target_date=target_date,
+            ).values_list("facility_user_id", "pk"))
+        for plan in sorted(assigned_plans, key=lambda row: (row.bath_slot.slot_number, row.pk)):
+            record = records_by_plan.get(plan.pk)
+            notebook_id = notebooks_by_user.get(plan.facility_user_id)
+            rows.append({
+                "slot": plan.bath_slot, "plan": plan, "user": plan.facility_user,
+                "staff": plan.assigned_staff, "record": record,
+                "notebook_url": (
+                    f"{reverse('notebook-detail', args=(plan.facility_user_id,))}"
+                    f"?history=1&date={target_date.isoformat()}"
+                ) if notebook_id else "",
+            })
+        if can_view_bath_records:
+            past_summary = {
+                "wish": len(candidates),
+                "performed": sum(
+                    row["record"] is not None and row["record"].implementation_status == BathRecord.ImplementationStatus.PERFORMED
+                    for row in rows
+                ),
+                "not_performed": sum(
+                    row["record"] is not None and row["record"].implementation_status == BathRecord.ImplementationStatus.NOT_PERFORMED
+                    for row in rows
+                ),
+                "no_record": sum(row["record"] is None for row in rows),
+            }
     else:
         for slot in slots:
             plan = by_slot.get(slot.pk)
@@ -6104,6 +6198,9 @@ def bath_plan_day(request):
         "state_token": state_token, "message": message, "version_id": version_id,
         "permissions": permissions, "save_form": save_form,
         "can_edit_today": mode == "today" and any(permissions[op] for op in ("create", "edit", "delete")),
+        "can_view_bath_records": can_view_bath_records,
+        "can_view_notebooks": can_view_notebooks,
+        "past_summary": past_summary,
     })
 
 

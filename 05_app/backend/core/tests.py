@@ -5944,6 +5944,38 @@ class HealthMeasurementTests(TestCase):
         self.assertTrue(HealthMeasurementRecord._meta.get_field("health_record").remote_field.on_delete.__name__ == "PROTECT")
         self.assertEqual(HealthMeasurementRecord._meta.get_field("adopted_history").default, False)
 
+    def test_bulk_adoption_candidate_times_use_local_timezone_without_changing_ids_or_records(self):
+        self.target_date = date(2026, 11, 12)
+        self.facility_user.start_date = date(2026, 11, 1)
+        self.facility_user.save(update_fields=("start_date", "updated_at"))
+        self.permission.confirm_permission = FunctionPermission.PermissionValue.ALLOW
+        self.permission.save(update_fields=("confirm_permission",))
+
+        record = HealthRecord.objects.create(facility_user=self.facility_user, target_date=self.target_date)
+        first = HealthMeasurementRecord.objects.create(
+            health_record=record, measured_at=datetime(2026, 11, 12, 1, tzinfo=timezone.utc),
+            measured_by=self.staff, temperature=Decimal("36.5"),
+            systolic_blood_pressure=120, diastolic_blood_pressure=80, pulse=72, oxygen_saturation=98,
+        )
+        second = HealthMeasurementRecord.objects.create(
+            health_record=record, measured_at=datetime(2026, 11, 12, 2, tzinfo=timezone.utc),
+            measured_by=self.staff, pulse=71,
+        )
+        audit_count = OperationHistory.objects.count()
+
+        response = self.client.get(self.url, {"date": self.target_date.isoformat()})
+
+        self.assertEqual(response.status_code, 200)
+        labels = [candidate["label"] for candidate in response.context["bulk_candidates"]]
+        self.assertTrue(any(label.startswith("10:00 No.17 #") for label in labels), labels)
+        self.assertTrue(any(label.startswith("11:00 No.17 #") for label in labels), labels)
+        self.assertContains(response, "2026-11-12 10:00")
+        candidate_ids = {candidate["value"].split("|", 3)[1] for candidate in response.context["bulk_candidates"]}
+        self.assertEqual(candidate_ids, {str(first.pk), str(second.pk)})
+        first.refresh_from_db()
+        self.assertEqual(first.measured_at, datetime(2026, 11, 12, 1, tzinfo=timezone.utc))
+        self.assertEqual(OperationHistory.objects.count(), audit_count)
+
     def test_registration_creates_no16_no17_and_audits_atomically_without_adoption(self):
         response = self._post(fields={"systolic_blood_pressure": "120", "diastolic_blood_pressure": "80"})
         self.assertEqual(response.status_code, 302)
@@ -9379,6 +9411,38 @@ class PhotoManagementTests(TestCase):
         from core.services.photos import issue_photo_token
         return issue_photo_token(actor_id=self.staff.pk, photo=photo, operation=operation, tag_id=tag_id)
 
+    def test_photo_create_and_tag_forms_render_full_names_with_facility_user_ids(self):
+        photo = self._create()
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/photos/")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.content.decode()
+        for user in (self.user_a, self.user_b):
+            self.assertIn(user.full_name, body)
+            self.assertIn(f'value="{user.pk}"', body)
+        self.assertNotIn("FacilityUser object (", body)
+        self.assertContains(response, f'id="photo-{photo.pk}"')
+
+    def test_photo_tag_form_preserves_selected_facility_user_id(self):
+        from core.models import PhotoFacilityUserRelation
+
+        photo = self._create()
+        self.client.force_login(self.staff)
+        response = self.client.post("/staff/photos/", {
+            "action": "tag_add",
+            "photo_id": str(photo.pk),
+            "operation_token": self._operation_token(photo, "tag_add"),
+            "facility_user": str(self.user_b.pk),
+        })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            list(PhotoFacilityUserRelation.objects.filter(photo=photo).values_list("facility_user_id", flat=True)),
+            [self.user_b.pk],
+        )
+
     def test_t19_3_16_bathing_photo_is_linked_to_no18_and_auto_tagged_to_its_user(self):
         from core.models import BathRecord
         from core.services.photos import create_photo, issue_photo_create_token
@@ -10018,6 +10082,123 @@ class BathPlanTests(TestCase):
         self.assertEqual(row.assigned_staff_id, self.staff.pk)
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.10").count(), 1)
 
+    def _assert_no9_no_bathing_is_blocked_by_no18(self, implementation_status):
+        from core.models import BathRecord
+        from core.services.visit_schedule import VisitScheduleOperationError, create_visit_change
+        plan = BathPlan.objects.create(
+            target_date=self.today, bath_slot=self.slots[0],
+            facility_user=self.facility_user, assigned_staff=self.staff,
+        )
+        record_values = {
+            "bath_plan": plan, "recorded_by": self.staff,
+            "implementation_status": implementation_status,
+            "special_note_publish_status": BathRecord.PublishStatus.PRIVATE,
+        }
+        if implementation_status == BathRecord.ImplementationStatus.PERFORMED:
+            record_values.update(started_at="09:00", ended_at="09:30")
+        else:
+            record_values["not_performed_reason"] = "本人都合"
+        record = BathRecord.objects.create(**record_values)
+        before_counts = {
+            "no9": VisitPlanChange.objects.count(),
+            "no10_history": OperationHistory.objects.filter(target_entity="No.10").count(),
+            "no18_history": OperationHistory.objects.filter(target_entity="No.18").count(),
+            "no29": OperationHistory.objects.count(),
+        }
+
+        with self.assertRaisesRegex(VisitScheduleOperationError, "入浴記録があるため"):
+            create_visit_change(
+                self.request, facility_user_id=self.facility_user.pk, target_date=self.today,
+                category=VisitPlanChange.ChangeCategory.CONTENT_CHANGE,
+                applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+                applicant_name="申請者", reason="入浴希望なし",
+                bathing_preference=VisitPlanChange.BathingPreference.NO,
+            )
+
+        plan.refresh_from_db()
+        record.refresh_from_db()
+        self.assertEqual(plan.facility_user_id, self.facility_user.pk)
+        self.assertEqual(plan.assigned_staff_id, self.staff.pk)
+        self.assertEqual(record.bath_plan_id, plan.pk)
+        self.assertEqual(VisitPlanChange.objects.count(), before_counts["no9"])
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10").count(), before_counts["no10_history"])
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.18").count(), before_counts["no18_history"])
+        self.assertEqual(OperationHistory.objects.count(), before_counts["no29"])
+
+    def test_t19_3_24_no9_no_bathing_is_blocked_by_performed_no18_without_writes(self):
+        from core.models import BathRecord
+        self._assert_no9_no_bathing_is_blocked_by_no18(BathRecord.ImplementationStatus.PERFORMED)
+
+    def test_t19_3_25_no9_no_bathing_is_blocked_by_unperformed_no18_without_writes(self):
+        from core.models import BathRecord
+        self._assert_no9_no_bathing_is_blocked_by_no18(BathRecord.ImplementationStatus.NOT_PERFORMED)
+
+    def test_t19_3_26_shared_release_blocks_live_no18_and_deleted_no18_history(self):
+        from core.models import BathRecord
+        from core.services.bath_plans import BathPlanError, release_user_assignment
+        live_plan = BathPlan.objects.create(
+            target_date=self.today, bath_slot=self.slots[0],
+            facility_user=self.facility_user, assigned_staff=self.staff,
+        )
+        live_record = BathRecord.objects.create(
+            bath_plan=live_plan, recorded_by=self.staff,
+            implementation_status=BathRecord.ImplementationStatus.NOT_PERFORMED,
+            not_performed_reason="本人都合",
+            special_note_publish_status=BathRecord.PublishStatus.PRIVATE,
+        )
+        before_no10 = OperationHistory.objects.filter(target_entity="No.10").count()
+        with self.assertRaisesRegex(BathPlanError, "入浴記録がある"):
+            release_user_assignment(self.today, self.facility_user, actor=self.staff, reason="テスト")
+        live_plan.refresh_from_db()
+        self.assertEqual(live_plan.facility_user_id, self.facility_user.pk)
+        self.assertTrue(BathRecord.objects.filter(pk=live_record.pk, bath_plan=live_plan).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10").count(), before_no10)
+
+        other_user = FacilityUser.objects.create(
+            full_name="削除履歴利用者", name_kana="サクジョリレキ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=30),
+        )
+        deleted_plan = BathPlan.objects.create(
+            target_date=self.today, bath_slot=self.slots[1],
+            facility_user=other_user, assigned_staff=self.staff,
+        )
+        deleted_record = BathRecord.objects.create(
+            bath_plan=deleted_plan, recorded_by=self.staff,
+            implementation_status=BathRecord.ImplementationStatus.NOT_PERFORMED,
+            not_performed_reason="本人都合",
+            special_note_publish_status=BathRecord.PublishStatus.PRIVATE,
+        )
+        deleted_record_id = deleted_record.pk
+        deleted_record.delete()
+        OperationHistory.objects.create(
+            target_entity="No.18", target_record_id=str(deleted_record_id),
+            operation_type=OperationHistory.OperationType.DELETE,
+            actor_type=OperationHistory.ActorType.SYSTEM_USER, actor=self.staff,
+            operated_at=django_timezone.now(),
+            change_details={"before": {"bath_plan_id": deleted_plan.pk}, "after": None},
+        )
+        before_no10 = OperationHistory.objects.filter(target_entity="No.10").count()
+        before_no29 = OperationHistory.objects.count()
+        with self.assertRaisesRegex(BathPlanError, "削除された枠"):
+            release_user_assignment(self.today, other_user, actor=self.staff, reason="テスト")
+        deleted_plan.refresh_from_db()
+        self.assertEqual(deleted_plan.facility_user_id, other_user.pk)
+        self.assertEqual(deleted_plan.assigned_staff_id, self.staff.pk)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10").count(), before_no10)
+        self.assertEqual(OperationHistory.objects.count(), before_no29)
+        from core.services.visit_schedule import VisitScheduleOperationError, create_visit_change
+        with self.assertRaises(VisitScheduleOperationError):
+            create_visit_change(
+                self.request, facility_user_id=other_user.pk, target_date=self.today,
+                category=VisitPlanChange.ChangeCategory.CONTENT_CHANGE,
+                applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+                applicant_name="申請者", reason="入浴希望なし",
+                bathing_preference=VisitPlanChange.BathingPreference.NO,
+            )
+        self.assertFalse(VisitPlanChange.objects.filter(facility_user=other_user).exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10").count(), before_no10)
+        self.assertEqual(OperationHistory.objects.count(), before_no29)
+
     def test_t19_2_18_no9_and_no10_histories_roll_back_together(self):
         from unittest.mock import patch
         from core.services.visit_schedule import VisitScheduleOperationError, create_visit_change
@@ -10061,11 +10242,151 @@ class BathPlanTests(TestCase):
         self.assertTrue(BathPlan.objects.filter(target_date=self.today).exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.31", "No.10")).exists())
 
-    def test_t19_2_22_no18_is_not_modelled_or_inferred_by_the_plan_screen(self):
-        field_names = {field.name for field in BathPlan._meta.fields}
-        self.assertFalse(any("record" in name and "18" in name for name in field_names))
-        response = self.client.get("/staff/bath-plans/day/", {"date": (self.today-timedelta(days=1)).isoformat()})
-        self.assertContains(response, "実施・未実施は表示しません")
+    def _past_plan(self, *, user=None, slot=None, assigned_staff=None):
+        target = self.today - timedelta(days=1)
+        return BathPlan.objects.create(
+            target_date=target, bath_slot=slot or self.slots[0],
+            facility_user=user if user is not None else self.facility_user,
+            assigned_staff=assigned_staff if assigned_staff is not None else self.staff,
+        )
+
+    def _past_user(self, number):
+        user = FacilityUser.objects.create(
+            full_name=f"過去入浴利用者{number}", name_kana=f"カコニュウヨク{number}",
+            care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today - timedelta(days=30),
+        )
+        weekly = {field: WeeklyPlanVersion.DayValue.YES for field in (
+            "attendance_sun", "attendance_mon", "attendance_tue", "attendance_wed",
+            "attendance_thu", "attendance_fri", "attendance_sat", "bathing_sun",
+            "bathing_mon", "bathing_tue", "bathing_wed", "bathing_thu", "bathing_fri",
+            "bathing_sat",
+        )}
+        WeeklyPlanVersion.objects.create(
+            facility_user=user, effective_date=self.today - timedelta(days=30), **weekly,
+        )
+        return user
+
+    def _grant_notebook_view(self, value="ALLOW"):
+        FunctionPermission.objects.create(
+            permission_role=self.role, business_function="NOTEBOOK_MANAGE",
+            view_permission=value, create_permission="NOT_APPLICABLE",
+            edit_permission="NOT_APPLICABLE", delete_permission="NOT_APPLICABLE",
+            confirm_permission="NOT_APPLICABLE", publish_permission="NOT_APPLICABLE",
+            manage_permission="NOT_APPLICABLE",
+        )
+
+    def test_t19_2_22_past_screen_shows_no18_performed_unperformed_and_missing_without_staff_only_rows(self):
+        from core.models import BathRecord
+        target = self.today - timedelta(days=1)
+        base_weekly = WeeklyPlanVersion.objects.get(facility_user=self.facility_user)
+        for field in (
+            "attendance_sun", "attendance_mon", "attendance_tue", "attendance_wed",
+            "attendance_thu", "attendance_fri", "attendance_sat", "bathing_sun",
+            "bathing_mon", "bathing_tue", "bathing_wed", "bathing_thu", "bathing_fri",
+            "bathing_sat",
+        ):
+            setattr(base_weekly, field, WeeklyPlanVersion.DayValue.NO)
+        base_weekly.save()
+        performed_user = self._past_user(1)
+        unperformed_user = self._past_user(2)
+        missing_user = self._past_user(3)
+        performed_plan = self._past_plan(user=performed_user, slot=self.slots[0])
+        unperformed_plan = self._past_plan(user=unperformed_user, slot=self.slots[1])
+        self._past_plan(user=missing_user, slot=self.slots[2])
+        staff_only_slot = BathSlot.objects.create(
+            setting_version_id=self.version, slot_number=4, start_time="12:00", end_time="13:00",
+            slot_type="区分なし", is_active=True,
+        )
+        BathPlan.objects.create(target_date=target, bath_slot=staff_only_slot, assigned_staff=self.staff)
+        BathRecord.objects.create(
+            bath_plan=performed_plan, recorded_by=self.staff, implementation_status="実施",
+            started_at="09:05", ended_at="09:35", special_note_publish_status="非公開",
+            confirmation_status="確認済み", confirmed_by=self.staff,
+            confirmed_at=django_timezone.now(),
+        )
+        BathRecord.objects.create(
+            bath_plan=unperformed_plan, recorded_by=self.staff, implementation_status="未実施",
+            not_performed_reason="本人都合", special_note_publish_status="非公開",
+        )
+
+        history_before = OperationHistory.objects.count()
+        response = self.client.get("/staff/bath-plans/day/", {"date": target.isoformat()})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "過去日は参照専用です。")
+        self.assertContains(response, "入浴希望あり 3人／実施 1人／未実施 1人／記録なし 1人")
+        self.assertContains(response, "過去入浴利用者1")
+        self.assertContains(response, "過去入浴利用者2")
+        self.assertContains(response, "過去入浴利用者3")
+        self.assertContains(response, "09:05〜09:35")
+        self.assertContains(response, "確認済み")
+        self.assertContains(response, "記録なし")
+        self.assertEqual(len(response.context["rows"]), 3)
+        self.assertNotContains(response, "No.18未実装")
+        self.assertNotContains(response, 'name="planned_rows"')
+        self.assertNotContains(response, "type=\"submit\"")
+        self.assertEqual(OperationHistory.objects.count(), history_before)
+
+    def test_t19_2_23_past_screen_shows_no_plan_message_and_has_no_edit_or_delete_controls(self):
+        target = self.today - timedelta(days=1)
+        history_before = OperationHistory.objects.count()
+        response = self.client.get("/staff/bath-plans/day/", {"date": target.isoformat()})
+        self.assertContains(response, "保存済みの入浴予定はありません")
+        self.assertNotContains(response, 'name="planned_rows"')
+        self.assertNotContains(response, "割当解除")
+        post = self.client.post("/staff/bath-plans/day/", {"target_date": target.isoformat()})
+        self.assertEqual(post.status_code, 403)
+        self.assertEqual(OperationHistory.objects.count(), history_before)
+
+    def test_t19_2_24_past_screen_shows_notebook_link_or_absence_only_with_view_permission(self):
+        from django.urls import reverse
+        target = self.today - timedelta(days=1)
+        with_notebook = self._past_user(4)
+        without_notebook = self._past_user(5)
+        self._past_plan(user=with_notebook, slot=self.slots[0])
+        self._past_plan(user=without_notebook, slot=self.slots[1])
+        Notebook.objects.create(facility_user=with_notebook, target_date=target, body="過去日の連絡帳")
+        self._grant_notebook_view()
+
+        response = self.client.get("/staff/bath-plans/day/", {"date": target.isoformat()})
+        self.assertContains(response, "連絡帳を開く")
+        self.assertContains(response, f"{reverse('notebook-detail', args=(with_notebook.pk,))}?history=1&amp;date={target.isoformat()}")
+        self.assertContains(response, "連絡帳なし")
+        history_response = self.client.get(
+            reverse("notebook-detail", args=(with_notebook.pk,)),
+            {"history": "1", "date": target.isoformat()},
+        )
+        self.assertEqual(history_response.status_code, 200)
+
+    def test_t19_2_25_past_screen_hides_no18_and_no26_existence_without_permissions(self):
+        from core.models import BathRecord
+        target = self.today - timedelta(days=1)
+        plan = self._past_plan()
+        BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="実施",
+            started_at="09:05", ended_at="09:35", special_note_publish_status="非公開",
+        )
+        Notebook.objects.create(facility_user=self.facility_user, target_date=target, body="権限非表示の連絡帳")
+        FunctionPermission.objects.filter(
+            permission_role=self.role, business_function="BATH_RECORD",
+        ).update(view_permission="DENY")
+        response = self.client.get("/staff/bath-plans/day/", {"date": target.isoformat()})
+        self.assertNotContains(response, "実施 1人")
+        self.assertNotContains(response, "09:05〜09:35")
+        self.assertNotContains(response, "No.18実績")
+        self.assertNotContains(response, "連絡帳なし")
+        self.assertNotContains(response, "連絡帳を開く")
+
+    def test_t19_2_26_today_and_future_modes_keep_existing_controls_and_no_stale_no18_warning(self):
+        today_response = self.client.get("/staff/bath-plans/day/", {"date": self.today.isoformat()})
+        future_response = self.client.get(
+            "/staff/bath-plans/day/", {"date": (self.today + timedelta(days=1)).isoformat()},
+        )
+        self.assertContains(today_response, 'name="planned_rows"')
+        self.assertNotContains(today_response, "No.18未実装")
+        self.assertNotContains(future_response, 'name="planned_rows"')
+        self.assertContains(future_response, "未来日は候補の参照のみです")
 
     def _no18_plan_and_default(self):
         from core.models import SystemSetting
@@ -10640,6 +10961,64 @@ class BathPlanConcurrencyTests(TransactionTestCase):
         self.assertEqual(sum(result.endswith("saved") for _, result in outcomes), 1, outcomes)
         self.assertFalse(VisitPlanChange.objects.filter(target_date=self.today, is_active=True).exists()
                          and __import__("core.models", fromlist=["BathRecord"]).BathRecord.objects.exists())
+
+    def test_t19_3_23_no9_no_bathing_and_no18_race_leave_consistent_state(self):
+        from types import SimpleNamespace
+        from core.models import BathRecord
+        from core.services.visit_schedule import VisitScheduleOperationError, create_visit_change
+        plan = self._prepare_no18_create()
+        barrier = threading.Barrier(2)
+        outcomes, result_lock = [], threading.Lock()
+
+        def no9():
+            close_old_connections()
+            try:
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                barrier.wait(timeout=10)
+                create_visit_change(
+                    request, facility_user_id=self.facility_user.pk, target_date=self.today,
+                    category=VisitPlanChange.ChangeCategory.CONTENT_CHANGE,
+                    applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+                    applicant_name="家族", reason="入浴希望なし",
+                    bathing_preference=VisitPlanChange.BathingPreference.NO,
+                )
+                value = "no9_saved"
+            except VisitScheduleOperationError:
+                value = "no9_rejected"
+            except Exception as exc:
+                value = f"unexpected:{type(exc).__name__}:{exc}"
+            finally:
+                close_old_connections()
+            with result_lock:
+                outcomes.append(("no9", value))
+
+        def no18():
+            self._run_competing_no18(outcomes, result_lock, barrier, "no18", plan.pk)
+
+        threads = [threading.Thread(target=no9), threading.Thread(target=no18)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=25)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertFalse(any(result.startswith("unexpected:") for _, result in outcomes), outcomes)
+        self.assertEqual(sum(result.endswith("saved") for _, result in outcomes), 1, outcomes)
+
+        plan.refresh_from_db()
+        record = BathRecord.objects.filter(bath_plan=plan).first()
+        visit_change = VisitPlanChange.objects.filter(
+            facility_user=self.facility_user, target_date=self.today,
+            change_category=VisitPlanChange.ChangeCategory.CONTENT_CHANGE, is_active=True,
+        ).first()
+        if record:
+            self.assertEqual(plan.facility_user_id, self.facility_user.pk)
+            self.assertIsNone(visit_change)
+        else:
+            self.assertIsNone(plan.facility_user_id)
+            self.assertIsNotNone(visit_change)
+            self.assertEqual(visit_change.bathing_preference, VisitPlanChange.BathingPreference.NO)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.9").count(), 1 if visit_change else 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.18").count(), 1 if record else 0)
 
     def test_t19_3_21_no10_assignment_clear_and_no18_race_leave_consistent_state(self):
         from types import SimpleNamespace

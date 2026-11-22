@@ -321,6 +321,8 @@ def release_user_assignment(target_date, facility_user, *, actor, reason):
     rows = list(BathPlan.objects.select_for_update().select_related("bath_slot").filter(
         target_date=target_date, facility_user=facility_user,
     ).order_by("pk"))
+    if any(_has_bath_record_or_deleted_record(row.pk) for row in rows):
+        raise BathPlanError("入浴記録がある、または記録後に削除された枠は通常変更できません。")
     for row in rows:
         before = _plan_snapshot(row)
         if row.assigned_staff_id is None:

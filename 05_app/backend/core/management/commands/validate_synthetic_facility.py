@@ -11,6 +11,7 @@ from django.db.models import Q
 from django.core.management.base import BaseCommand, CommandError
 from django.db import connection
 from django.utils import timezone
+from django.contrib.auth.hashers import identify_hasher
 
 from core.management.commands.generate_synthetic_facility import (
     ROLE_GENERAL,
@@ -138,7 +139,8 @@ DATE_GENERATION_CLASSIFICATION = {
 
 
 def validate_foundation(*, expected_users: int = 35, expected_family_accounts: int = 30,
-                        expected_staff_accounts: int = 9) -> dict:
+                        expected_staff_accounts: int = 9,
+                        demo_credentials: bool = False) -> dict:
     """Inspect foundation rows without creating, updating, or deleting data."""
     validate_synthetic_database_name(connection.settings_dict.get("NAME", ""))
     errors: list[str] = []
@@ -208,7 +210,18 @@ def validate_foundation(*, expected_users: int = 35, expected_family_accounts: i
     linked_resident_ids = {user.facility_user_id for user in family if user.facility_user_id is not None}
     if len(linked_resident_ids) != expected_family_accounts:
         errors.append("家族・本人アカウントの利用者紐づけが重複または欠損しています。")
-    if any(user.credential_status != SystemUser.CredentialStatus.NOT_ISSUED for user in family):
+    if demo_credentials:
+        if any(user.credential_status != SystemUser.CredentialStatus.REGULAR for user in family):
+            errors.append("デモモードでは家族・本人アカウントが通常認証可能である必要があります。")
+        if (sum(user.account_type == SystemUser.AccountType.FAMILY for user in family) != 27
+                or sum(user.account_type == SystemUser.AccountType.PERSON for user in family) != 3):
+            errors.append("デモモードの家族27件・本人3件の構成が一致しません。")
+        if any(user.account_status != SystemUser.AccountStatus.ENABLED for user in family):
+            errors.append("デモモードでは家族・本人アカウントが有効である必要があります。")
+        if any(user.permission_role.target_account_group != PermissionRole.AccountGroup.FAMILY_AND_PERSON
+               or user.facility_user_id is None for user in family):
+            errors.append("デモモードの家族・本人アカウントに固定ロールまたは利用者紐づけの不整合があります。")
+    elif any(user.credential_status != SystemUser.CredentialStatus.NOT_ISSUED for user in family):
         errors.append("家族・本人アカウントに未発行以外の認証状態があります。")
 
     if any(not user.email.endswith(".invalid") for user in all_users):
@@ -233,14 +246,28 @@ def validate_foundation(*, expected_users: int = 35, expected_family_accounts: i
         for user in staff:
             if user.permission_role_id not in (roles[ROLE_MANAGER].pk, roles[ROLE_GENERAL].pk, roles[ROLE_REVIEWER].pk):
                 errors.append(f"職員に未承認ロールが割り当てられています（No.1 ID {user.pk}）。")
-        regular_staff = [u for u in staff if u.permission_role_id != roles[ROLE_MANAGER].pk
-                         and u.credential_status == SystemUser.CredentialStatus.REGULAR]
-        if (len(regular_staff) > 1
-                or any(user.permission_role_id != roles[ROLE_GENERAL].pk for user in regular_staff)):
-            errors.append("通常認証可能な追加職員は、一般職員1名以下に限定してください。")
-        unissued = sum(user.credential_status == SystemUser.CredentialStatus.NOT_ISSUED for user in staff)
-        if unissued != expected_staff_accounts - 1 - len(regular_staff):
-            errors.append("管理者・生成用職員以外の職員認証状態が未発行の想定と一致しません。")
+        if demo_credentials:
+            if any(user.credential_status != SystemUser.CredentialStatus.REGULAR for user in staff):
+                errors.append("デモモードでは全職員が通常認証可能である必要があります。")
+            if any(user.account_status != SystemUser.AccountStatus.ENABLED for user in staff):
+                errors.append("デモモードでは全職員アカウントが有効である必要があります。")
+        else:
+            regular_staff = [u for u in staff if u.permission_role_id != roles[ROLE_MANAGER].pk
+                             and u.credential_status == SystemUser.CredentialStatus.REGULAR]
+            if (len(regular_staff) > 1
+                    or any(user.permission_role_id != roles[ROLE_GENERAL].pk for user in regular_staff)):
+                errors.append("通常認証可能な追加職員は、一般職員1名以下に限定してください。")
+            unissued = sum(user.credential_status == SystemUser.CredentialStatus.NOT_ISSUED for user in staff)
+            if unissued != expected_staff_accounts - 1 - len(regular_staff):
+                errors.append("管理者・生成用職員以外の職員認証状態が未発行の想定と一致しません。")
+
+    if demo_credentials:
+        for user in all_users:
+            try:
+                if not user.has_usable_password() or identify_hasher(user.password) is None:
+                    raise ValueError("unusable")
+            except (ValueError, TypeError):
+                errors.append(f"デモモードの認証ハッシュがDjango標準形式ではありません（No.1 ID {user.pk}）。")
 
     if len(operations) != 1 or len(all_operations) != 1:
         errors.append(f"登録済み施設営業設定が1件ではありません: {len(operations)}")
@@ -470,6 +497,7 @@ def validate_foundation(*, expected_users: int = 35, expected_family_accounts: i
     return {
         "database_name": connection.settings_dict.get("NAME"),
         "database_vendor": connection.vendor,
+        "authentication_mode": "demo_shared_password" if demo_credentials else "standard",
         "status": "valid" if not errors else "invalid",
         "counts": {
             "facility_users": len(residents),
@@ -511,6 +539,10 @@ class Command(BaseCommand):
         parser.add_argument("--expected-users", type=int, default=35)
         parser.add_argument("--expected-family-accounts", type=int, default=30)
         parser.add_argument("--expected-staff-accounts", type=int, default=9)
+        parser.add_argument(
+            "--demo-credentials", action="store_true",
+            help="デモ共通パスワード認証状態として検証する",
+        )
 
     def handle(self, *args, **options):
         validate_synthetic_database_name(connection.settings_dict.get("NAME", ""))
@@ -520,6 +552,7 @@ class Command(BaseCommand):
             expected_users=options["expected_users"],
             expected_family_accounts=options["expected_family_accounts"],
             expected_staff_accounts=options["expected_staff_accounts"],
+            demo_credentials=options["demo_credentials"],
         )
         self.stdout.write(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         if result["errors"]:

@@ -5,6 +5,7 @@ from hashlib import sha256
 
 from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.db.models import Q
+from django.utils.dateparse import parse_datetime
 from django.utils import timezone
 
 from core.models import (
@@ -31,6 +32,20 @@ from core.services.staff_permissions import has_staff_permission
 
 class NotebookOperationError(Exception):
     """A notebook-related operation cannot safely be completed."""
+
+
+def _updated_at_matches(notebook, expected_updated_at):
+    """Compare an ISO timestamp token by instant, independent of UTC offset spelling."""
+    if not isinstance(expected_updated_at, str):
+        return False
+    try:
+        expected = parse_datetime(expected_updated_at)
+    except ValueError:
+        return False
+    current = notebook.updated_at
+    if expected is None or not timezone.is_aware(expected) or not timezone.is_aware(current):
+        return False
+    return current == expected
 
 
 def search_notebook_history(*, facility_user_id, start_date=None, end_date=None):
@@ -635,7 +650,7 @@ def edit_notebook(request, *, notebook_id, body, expected_updated_at):
             notebook.refresh_from_db()
             if notebook.notebook_status == Notebook.Status.PUBLISHED:
                 raise NotebookOperationError("公開済み連絡帳は通常編集できません。")
-            if notebook.updated_at.isoformat() != expected_updated_at:
+            if not _updated_at_matches(notebook, expected_updated_at):
                 raise NotebookOperationError("連絡帳が別の操作で更新されています。再読み込みしてください。")
             before = _notebook_snapshot(notebook)
             if notebook.notebook_status == Notebook.Status.CONFIRMED:
@@ -670,7 +685,7 @@ def start_notebook_edit(request, *, notebook_id, expected_updated_at):
         actor = SystemUser.objects.get(pk=request.user.pk, account_type=SystemUser.AccountType.STAFF)
         with transaction.atomic():
             notebook = Notebook.objects.select_for_update().get(pk=notebook_id)
-            if notebook.updated_at.isoformat() != expected_updated_at:
+            if not _updated_at_matches(notebook, expected_updated_at):
                 raise NotebookOperationError("連絡帳が別の操作で更新されています。再読み込みしてください。")
             if notebook.notebook_status != Notebook.Status.CONFIRMED:
                 raise NotebookOperationError("編集開始できるのは確認済み・未公開の連絡帳です。")
@@ -711,7 +726,7 @@ def save_and_confirm_notebook(request, *, notebook_id, body, expected_updated_at
             notebook = Notebook.objects.select_for_update().get(pk=notebook_id)
             _lock(_notebook_key(notebook.facility_user_id, notebook.target_date))
             notebook.refresh_from_db()
-            if notebook.updated_at.isoformat() != expected_updated_at:
+            if not _updated_at_matches(notebook, expected_updated_at):
                 raise NotebookOperationError("連絡帳が別の操作で更新されています。再読み込みしてください。")
             if notebook.notebook_status != Notebook.Status.DRAFT:
                 raise NotebookOperationError("最新の下書きを再読み込みしてください。")
@@ -807,7 +822,7 @@ def confirm_notebook(request, *, notebook_id, expected_updated_at):
             notebook = Notebook.objects.select_for_update().get(pk=notebook_id)
             _lock(_notebook_key(notebook.facility_user_id, notebook.target_date))
             notebook.refresh_from_db()
-            if notebook.updated_at.isoformat() != expected_updated_at:
+            if not _updated_at_matches(notebook, expected_updated_at):
                 raise NotebookOperationError("連絡帳が別の操作で更新されています。再読み込みしてください。")
             if notebook.notebook_status != Notebook.Status.DRAFT or not notebook.body.strip():
                 raise NotebookOperationError("下書きの本文を確認してください。")
@@ -847,7 +862,7 @@ def reconfirm_notebook_vitals(request, *, notebook_id, expected_updated_at):
             if _unresolved_reviews(request, notebook.facility_user_id, notebook.target_date,
                                    enforce_view_permissions=False, lock=True):
                 raise NotebookOperationError("元記録に未解消の要確認があります。対象記録を確認してください。")
-            if notebook.updated_at.isoformat() != expected_updated_at:
+            if not _updated_at_matches(notebook, expected_updated_at):
                 raise NotebookOperationError("連絡帳が別の操作で更新されています。再読み込みしてください。")
             before = _notebook_snapshot(notebook)
             for field, value in current_vitals(notebook.facility_user_id, notebook.target_date, lock=True).items():
@@ -906,7 +921,7 @@ def _publish_notebook_common(*, request, notebook_id, expected_updated_at, actor
             notebook.refresh_from_db()
             if staff_permission and not has_staff_permission(request, "NOTEBOOK_MANAGE", "publish"):
                 raise NotebookOperationError("連絡帳の公開権限がありません。")
-            if notebook.updated_at.isoformat() != expected_updated_at:
+            if not _updated_at_matches(notebook, expected_updated_at):
                 raise NotebookOperationError("連絡帳が別の操作で更新されています。再読み込みしてください。")
             if notebook.notebook_status != Notebook.Status.CONFIRMED:
                 raise NotebookOperationError("公開できるのは確認済みの連絡帳だけです。")

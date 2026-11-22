@@ -16,11 +16,15 @@
   <p>施設営業状態：{% if opening.operating is True %}営業{% elif opening.operating is False %}休業{% else %}営業設定の適用対象外{% endif %}（{{ opening.reason }}）{% if opening.holiday_name %}／{{ opening.holiday_name }}{% endif %}</p>
   {% if holiday_unconfirmed %}<p class="notice">祝日情報未確認のため、No.31・No.38による暫定判定を表示しています。</p>{% endif %}
   {% if mode == 'past' %}
-    <p class="notice">過去日は参照専用です。No.18未実装のため、実施・未実施は表示しません。</p>
-    {% if rows %}<table><thead><tr><th>予定時刻</th><th>枠</th><th>利用者</th><th>担当職員</th></tr></thead><tbody>
-    {% for row in rows %}<tr><td>{{ row.slot.start_time|time:'H:i' }}〜{{ row.slot.end_time|time:'H:i' }}</td><td>{{ row.slot.slot_number }}（{{ row.slot.slot_type }}）</td><td>{{ row.user.full_name }}</td><td>{{ row.staff.full_name|default:'未設定' }}</td></tr>{% endfor %}
+    <p class="notice">過去日は参照専用です。</p>
+    {% if past_summary %}<p>入浴希望あり {{ past_summary.wish }}人／実施 {{ past_summary.performed }}人／未実施 {{ past_summary.not_performed }}人／記録なし {{ past_summary.no_record }}人</p>{% endif %}
+    {% if rows %}<table><thead><tr><th>予定開始時刻</th><th>枠</th><th>利用者</th><th>担当職員</th>{% if can_view_bath_records %}<th>No.18実績</th>{% endif %}{% if can_view_notebooks %}<th>No.26連絡帳</th>{% endif %}</tr></thead><tbody>
+    {% for row in rows %}<tr>
+      <td>{{ row.slot.start_time|time:'H:i' }}</td><td>{{ row.slot.slot_number }}（{{ row.slot.slot_type }}）</td><td>{{ row.user.full_name }}</td><td>{{ row.staff.full_name|default:'未設定' }}</td>
+      {% if can_view_bath_records %}<td>{% if row.record %}{{ row.record.implementation_status }}{% if row.record.implementation_status == '実施' %}（{{ row.record.started_at|time:'H:i' }}〜{{ row.record.ended_at|time:'H:i' }}）{% endif %}／{{ row.record.confirmation_status }}{% else %}記録なし{% endif %}</td>{% endif %}
+      {% if can_view_notebooks %}<td>{% if row.notebook_url %}<a href="{{ row.notebook_url }}">連絡帳を開く</a>{% else %}連絡帳なし{% endif %}</td>{% endif %}
+    </tr>{% endfor %}
     </tbody></table>{% else %}<p>保存済みの入浴予定はありません。</p>{% endif %}
-    <p>No.18実績およびNo.26連絡帳への接続は後続工程で行います。</p>
   {% elif mode == 'future' %}
     <p>未来日は候補の参照のみです。入浴枠への割当は当日になってから行います。</p>
     <p>入浴希望候補 {{ candidates|length }}人</p>
@@ -30,7 +34,6 @@
     <p>基本利用 {{ basic_count }}人／追加利用 {{ additional_count }}人</p>
   {% else %}
     {% if can_edit_today %}
-    <p class="notice">No.18未実装のため、No.18作成済み枠の編集保護は19-3で接続します。</p>
     <form method="post" id="bath-plan-form">
       {% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
       <input type="hidden" name="planned_rows" id="planned-rows" value="">

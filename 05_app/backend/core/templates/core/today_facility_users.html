@@ -11,6 +11,13 @@
     <h1>本日の利用者</h1>
     <p>{{ today|date:"Y年n月j日" }}</p>
     <p><a href="{% url 'a1-user-records' %}">利用者ビュー（当日・過去）</a></p>
+    <p>本日の来所予定者を表示しています。在籍利用者は氏名または氏名カナで検索できます。</p>
+    <form method="get" action="{% url 'today-facility-users' %}">
+      <label for="facility-user-search">在籍利用者を検索</label>
+      <input id="facility-user-search" type="search" name="q" value="{{ search_query }}">
+      <button type="submit">検索</button>
+      {% if is_searching %}<a href="{% url 'today-facility-users' %}">検索を解除</a>{% endif %}
+    </form>
     {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
     {% if setting_message %}<p role="status">{{ setting_message }}</p>{% endif %}
     <nav aria-label="日中業務">
@@ -19,11 +26,17 @@
     {% if can_access_bath_records %}<p><a href="{% url 'bath-record-list' %}">本日の入浴</a></p>{% endif %}
     {% if can_access_activity_records %}<p><a href="{% url 'activity-record-list' %}">活動記録の登録・参照</a></p>{% endif %}
     {% if can_access_activity_observations %}<p><a href="{% url 'activity-observation-list' %}">活動観察記録</a></p>{% endif %}
+    {% if is_searching %}
+      <h2>在籍利用者の検索結果（{{ rows|length }}名）</h2>
+    {% else %}
+      <h2>本日の来所予定（{{ rows|length }}名）</h2>
+    {% endif %}
     {% if rows %}
       <ul>
       {% for row in rows %}
         <li>
           <h2>{{ row.facility_user.full_name }}</h2>
+          <p>来所予定：{{ row.visit_status }}</p>
           {% if row.can_access_health %}<p><a href="{% url 'health-measurements' row.facility_user.pk %}">健康測定を記録・参照</a></p>{% endif %}
           {% if can_view_water %}
             <p>水分：{{ row.water_summary.cup_count }}杯{% if row.water_summary.last_water %} · 最終 {{ row.water_summary.last_water.created_at|date:"H:i" }}{% endif %}</p>
@@ -42,7 +55,8 @@
         </li>
       {% endfor %}
       </ul>
-    {% else %}<p>本日の利用期間に該当する利用者はいません。</p>{% endif %}
+    {% elif is_searching %}<p>条件に一致する在籍利用者はいません。</p>
+    {% else %}<p>本日の来所予定者はいません。氏名または氏名カナで在籍利用者を検索できます。</p>{% endif %}
   </main>
 </body>
 </html>

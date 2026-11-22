@@ -296,7 +296,17 @@ def create_visit_change(request, *, facility_user_id, target_date, category, app
                 ).exists():
                     raise VisitScheduleOperationError("入浴記録があるため、当日欠席へ変更できません。")
             elif category == VisitPlanChange.ChangeCategory.CONTENT_CHANGE:
-                pass
+                if (
+                    target_date == timezone.localdate()
+                    and bathing_preference == VisitPlanChange.BathingPreference.NO
+                    and BathRecord.objects.filter(
+                        bath_plan__target_date=target_date,
+                        bath_plan__facility_user=facility_user,
+                    ).exists()
+                ):
+                    raise VisitScheduleOperationError(
+                        "入浴記録があるため、通常の入浴希望変更はできません。"
+                    )
             else:
                 raise VisitScheduleOperationError("変更区分を確認してください。")
             if category in existing:

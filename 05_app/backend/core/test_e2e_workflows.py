@@ -1,6 +1,8 @@
 """Cross-role E2E checks for the staff-to-family notebook workflow."""
 
+from datetime import datetime
 from io import BytesIO
+import re
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
@@ -305,3 +307,49 @@ class StaffFamilyNotebookE2ETests(TestCase):
         notebook.refresh_from_db()
         self.assertEqual(notebook.notebook_status, Notebook.Status.CONFIRMED)
         self.assertEqual(OperationHistory.objects.count(), audit_count)
+
+    def test_notebook_screen_timestamp_offset_confirms_and_publishes(self):
+        notebook_url = f"/staff/notebooks/{self.facility_user.pk}/"
+        created = self.staff_client.post(notebook_url, {
+            "target_date": self.target_date.isoformat(),
+            "action": "create",
+            "body": "画面トークンのタイムゾーン照合テストです。",
+        })
+        self.assertEqual(created.status_code, 302)
+
+        def screen_updated_at_token():
+            page = self.staff_client.get(f"{notebook_url}?date={self.target_date.isoformat()}")
+            self.assertEqual(page.status_code, 200)
+            match = re.search(rb'name="updated_at" value="([^"]+)"', page.content)
+            self.assertIsNotNone(match)
+            token = match.group(1).decode("ascii")
+            parsed = datetime.fromisoformat(token)
+            notebook = Notebook.objects.get(
+                facility_user=self.facility_user, target_date=self.target_date,
+            )
+            self.assertTrue(timezone.is_aware(parsed))
+            self.assertEqual(parsed, notebook.updated_at)
+            self.assertEqual(parsed, timezone.localtime(notebook.updated_at))
+            return token
+
+        confirm_token = screen_updated_at_token()
+        confirmed = self.staff_client.post(notebook_url, {
+            "target_date": self.target_date.isoformat(),
+            "action": "confirm",
+            "updated_at": confirm_token,
+        })
+        self.assertEqual(confirmed.status_code, 302)
+        notebook = Notebook.objects.get(
+            facility_user=self.facility_user, target_date=self.target_date,
+        )
+        self.assertEqual(notebook.notebook_status, Notebook.Status.CONFIRMED)
+
+        publish_token = screen_updated_at_token()
+        published = self.staff_client.post(notebook_url, {
+            "target_date": self.target_date.isoformat(),
+            "action": "publish",
+            "updated_at": publish_token,
+        })
+        self.assertEqual(published.status_code, 302)
+        notebook.refresh_from_db()
+        self.assertEqual(notebook.notebook_status, Notebook.Status.PUBLISHED)

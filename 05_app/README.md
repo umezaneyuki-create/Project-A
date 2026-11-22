@@ -92,7 +92,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Djangoシステムチェックが失敗しま�
 .\.venv\Scripts\python.exe manage.py shell -c "from django.db import connection; cursor = connection.cursor(); cursor.execute('SELECT current_database(), current_setting(\'server_version\'), 1'); print('|'.join(map(str, cursor.fetchone())))"
 ```
 
-最後の出力で専用DB名、PostgreSQLバージョン、接続確認値`1`を確認します。`PROJECT_A_DB_NAME`は現在のPowerShellプロセスだけに設定され、`.env`やGit管理ファイルには書き込みません。Djangoテストを実行するときは通常DB名の前に`test_`が付いた専用テストDBが作成・破棄されます。
+最後の出力で専用DB名、PostgreSQLバージョン、接続確認値`1`を確認します。`PROJECT_A_DB_NAME`は現在のPowerShellプロセスだけに設定され、`.env`やGit管理ファイルには書き込みません。この手動環境確認用DB名はテスト実行に流用しません。テストは毎回、未作成の新しい元DB名と`test_`付きテストDB名を割り当て、両方の不存在を確認して実行します。
 
 ## 開発サーバーと基本動作
 
@@ -110,14 +110,30 @@ $response = Invoke-WebRequest -Uri 'http://127.0.0.1:8000/staff/login/'
 
 `HTTP 200`とログインフォームの表示を確認したら、サーバーを起動したPowerShellで`Ctrl+C`を押して停止します。`8000`番ポートが使用中なら、既存プロセスを終了せず原因を確認してください。
 
-## 模擬データによる最小確認
+## 安全なDjangoテスト実行
 
-隔離DBで既存の模擬データを使う関連テストを1件実行する例です。テストランナーは`test_`接頭辞の別DBを作成し、テスト後に削除します。
+各テスト実行で新しい`project_a_verify_<32桁UUID>`を使用します。元DBは事前作成せず、Djangoが`test_<元DB名>`をテスト専用DBとして作成・破棄します。以下の事前照合とプログラム側の`SafeDiscoverRunner`の両方が必要です。衝突・接続確認失敗・テスト異常終了後にDBが残った場合は停止し、既存DBを削除・再利用しません。
 
 ```powershell
+Set-Location 'C:\Project A\05_app\database'
+$env:PROJECT_A_DB_NAME = 'project_a_verify_' + [guid]::NewGuid().ToString('N')
+$testDbName = 'test_' + $env:PROJECT_A_DB_NAME
+$existingNames = docker compose --env-file ..\.env exec -T postgres psql -U project_a_dev -d project_a_dev -Atc "SELECT datname FROM pg_catalog.pg_database WHERE datname IN ('$env:PROJECT_A_DB_NAME', '$testDbName')"
+if ($LASTEXITCODE -ne 0 -or $existingNames) { throw '元DB名またはテストDB名を確認できません。実行を中止してください。' }
+
 Set-Location 'C:\Project A\05_app\backend'
-.\.venv\Scripts\python.exe manage.py test core.tests.FacilityUserManagementFlowTests.test_list_search_and_state_filters_use_derived_status
+.\.venv\Scripts\python.exe manage.py test core.tests.FacilityUserManagementFlowTests.test_list_search_and_state_filters_use_derived_status --noinput
+$testExitCode = $LASTEXITCODE
+
+Set-Location 'C:\Project A\05_app\database'
+$remainingNames = docker compose --env-file ..\.env exec -T postgres psql -U project_a_dev -d project_a_dev -Atc "SELECT datname FROM pg_catalog.pg_database WHERE datname IN ('$env:PROJECT_A_DB_NAME', '$testDbName')"
+if ($LASTEXITCODE -ne 0) { throw 'テスト後のDB状態を確認できません。削除せず調査してください。' }
+if ($remainingNames) { throw 'DBが残っています。自動削除せず、名前と所有者を確認してください。' }
+if ($testExitCode -ne 0) { throw 'テストが失敗しました。次回は新しいUUID名を使ってください。' }
+Remove-Item Env:PROJECT_A_DB_NAME
 ```
+
+`--noinput`を指定しても独自ランナーが自動削除を無効化し、作成直前の競合時は拒否して停止します。`--keepdb`、並列テスト（`--parallel`が2以上）、`--testrunner`は拒否されます。テストが異常終了しDBが残った場合、次回実行は衝突で停止します。残存DBは自動削除せず、所有者・内容を確認してから別途扱います。
 
 ## 停止・後片付け
 
@@ -175,13 +191,13 @@ Set-Location 'C:\Project A\05_app\backend'
 
 ## 29-2 模擬SMTPによる認証情報メール発行検証
 
-認証情報発行テストは、29-1の手順で作成した一意名の隔離DBを指定し、DB確認・テストDB作成とマイグレーションを行ってから実行します。以下のテストクラスは、職員向け発行ではDjangoのメモリ内メールバックエンド、家族・本人向け発行では`send_mail`のモックを使用します。テスト用の架空アドレス（`example.test`等）だけを使い、実SMTP接続・外部送信は行いません。
+認証情報発行テストは、上記「安全なDjangoテスト実行」の手順で毎回新しいUUID名を設定し、テストDBを作成して実行します。29-1の手動環境確認用DB名は流用しません。以下のテストクラスは、職員向け発行ではDjangoのメモリ内メールバックエンド、家族・本人向け発行では`send_mail`のモックを使用します。テスト用の架空アドレス（`example.test`等）だけを使い、実SMTP接続・外部送信は行いません。
 
-```powershell
-Set-Location 'C:\Project A\05_app\backend'
-# PROJECT_A_DB_NAMEには、29-1手順で作成した一意名の隔離DBを指定しておきます。
-.\.venv\Scripts\python.exe manage.py test core.tests.CredentialIssuanceTests core.tests.CredentialIssuanceConcurrencyTests core.test_family_accounts.FamilyCredentialIssuanceTests --verbosity 2
-```
+上記「安全なDjangoテスト実行」ブロックの`manage.py test`行に、次の3ラベルを指定してください。
+
+- `core.tests.CredentialIssuanceTests`
+- `core.tests.CredentialIssuanceConcurrencyTests`
+- `core.test_family_accounts.FamilyCredentialIssuanceTests`
 
 今回の検証では26件が成功しました。職員向け18件と並行発行1件、家族・本人向け7件です。正常送信時は1回の受付後に限り認証を一時有効化し、発行IDでNo.29とNo.30の記録を照合します。一時認証の有効期限は168時間です。送信タイムアウト／結果不明、送信前のログ失敗、送信後のDB・監査失敗、送信先欠落、再発行、同時発行を既存テストで確認し、失敗時に認証を有効化しないことと自動再送しないことを検証しました。職員向けテストでは平文一時パスワードやメール本文の情報が監査記録に含まれないことも確認します。
 

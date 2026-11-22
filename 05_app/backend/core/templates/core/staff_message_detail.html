@@ -1,9 +1,10 @@
 <!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><title>{{ facility_user.full_name }}さんの連絡</title></head><body>
 <main>
-  <p><a href="{{ return_to }}">メッセージ一覧へ戻る</a></p>
+  <p><a href="{{ return_to }}">メッセージ一覧へ戻る</a> · <a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
   <h1>{{ facility_user.full_name }}さんの連絡履歴</h1>
   <form method="get">
+    <input type="hidden" name="return_to" value="{{ return_to }}">
     <label>送信者 <input name="sender" value="{{ sender_filter }}"></label>
     <label>対応状況 <select name="response_status"><option value="">すべて</option><option value="未対応" {% if response_status_filter == '未対応' %}selected{% endif %}>未対応</option><option value="対応中" {% if response_status_filter == '対応中' %}selected{% endif %}>対応中</option><option value="対応済み" {% if response_status_filter == '対応済み' %}selected{% endif %}>対応済み</option></select></label>
     <label>開始日 <input type="date" name="from" value="{{ start_date }}"></label>
@@ -15,7 +16,7 @@
   {% if status_error %}<p role="alert">対応状況を確認してください。</p>{% endif %}
   <ol>
   {% for item in messages_list %}<li>
-    <a href="?message={{ item.pk }}&amp;sender={{ sender_filter|urlencode }}&amp;response_status={{ response_status_filter|urlencode }}&amp;from={{ start_date|urlencode }}&amp;to={{ end_date|urlencode }}&amp;ordering={{ ordering }}">{{ item.sent_at }} — {{ item.sender.full_name }} — {{ item.content|truncatechars:80 }}</a>
+    <a href="?message={{ item.pk }}&amp;sender={{ sender_filter|urlencode }}&amp;response_status={{ response_status_filter|urlencode }}&amp;from={{ start_date|urlencode }}&amp;to={{ end_date|urlencode }}&amp;ordering={{ ordering }}&amp;return_to={{ return_to|urlencode }}">{{ item.sent_at }} — {{ item.sender.full_name }} — {{ item.content|truncatechars:80 }}</a>
     {% if item.hidden_by_family %}<span>本人側非表示</span>{% endif %}
     {% if item.response_status %}<span>対応状況：{{ item.response_status }}</span>{% else %}<span>確認状態：{{ item.confirmation_status }}</span>{% endif %}
   </li>{% empty %}<li>該当する記録はありません。</li>{% endfor %}
@@ -32,15 +33,16 @@
         <button type="submit">対応状況を更新</button>
       </form>
       {% endif %}
-      {% if selected_message.response_status and can_create %}<p><a href="?reply_to={{ selected_message.pk }}">返信する</a></p>{% endif %}
+      {% if selected_message.response_status and can_create %}<p><a href="?reply_to={{ selected_message.pk }}&amp;return_to={{ return_to|urlencode }}">返信する</a></p>{% endif %}
     </section>
   {% endif %}
-  {% if can_create %}<p><a href="?compose=1">新しい連絡を作成</a></p>{% endif %}
+  {% if can_create %}<p><a href="?compose=1&amp;return_to={{ return_to|urlencode }}">新しい連絡を作成</a></p>{% endif %}
   {% if composer_visible %}
     <section aria-labelledby="compose-heading"><h2 id="compose-heading">{% if reply_source %}返信{% else %}新しい連絡{% endif %}</h2>
       {% if operation_error %}<p role="alert">{{ operation_error }}</p>{% endif %}
       {% if review %}
         <form method="post">{% csrf_token %}
+          <input type="hidden" name="return_to" value="{{ return_to }}">
           <input type="hidden" name="action" value="final_send"><input type="hidden" name="draft_id" value="{{ draft.pk }}">
           <input type="hidden" name="content" value="{{ form.content.value|default:'' }}">
           <p>送信内容を確認してください。</p><blockquote>{{ form.content.value|default:''|linebreaksbr }}</blockquote>
@@ -52,6 +54,7 @@
         </form>
       {% else %}
         <form method="post" id="staff-message-form" data-autosave="{% url 'staff-message-draft-autosave' %}">{% csrf_token %}
+          <input type="hidden" name="return_to" value="{{ return_to }}">
           <input type="hidden" name="facility_user_id" value="{{ facility_user.pk }}">
           <input type="hidden" name="reply_to_message_id" value="{{ reply_source.pk|default:'' }}">
           <input type="hidden" name="draft_id" id="draft-id" value="{{ draft.pk|default:'' }}">

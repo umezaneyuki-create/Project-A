@@ -357,16 +357,58 @@ class StaffMessageViewTests(TestCase):
 
     def test_status_change_is_audited_without_touching_confirmation(self):
         message = self.incoming()
+        return_to = "/staff/messages/?tab=inbox&status=%E6%9C%AA%E5%AF%BE%E5%BF%9C&ordering=oldest"
         response = self.client.post(f"/staff/messages/{message.pk}/status/", {
             "response_status": ContactMessage.ResponseStatus.IN_PROGRESS,
+            "return_to": return_to,
         })
         self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], return_to)
         message.refresh_from_db()
         self.assertEqual(message.response_status, ContactMessage.ResponseStatus.IN_PROGRESS)
         self.assertIsNone(message.confirmed_at)
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.28",
                          target_record_id=str(message.pk),
                          operation_type=OperationHistory.OperationType.STATUS_CHANGE).count(), 1)
+
+    def test_user_history_back_link_defaults_to_message_list_and_staff_home(self):
+        response = self.client.get(f"/staff/messages/users/{self.facility_user.pk}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["return_to"], "/staff/messages/")
+        self.assertContains(response, 'href="/staff/messages/"')
+        self.assertContains(response, 'href="/staff/">職員ページへ戻る</a>')
+
+    def test_user_history_back_link_preserves_safe_list_filters(self):
+        self.incoming(body="検索条件引継ぎ確認")
+        queue = self.client.get("/staff/messages/", {
+            "tab": "inbox", "status": "未対応", "sender": "架空家族",
+            "start_date": "2026-11-01", "end_date": "2026-11-30", "ordering": "oldest",
+        })
+        self.assertEqual(queue.status_code, 200)
+        self.assertContains(queue, "検索条件引継ぎ確認")
+        return_to = queue.context["return_to"]
+        response = self.client.get(
+            f"/staff/messages/users/{self.facility_user.pk}/",
+            {"return_to": return_to},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["return_to"], return_to)
+        self.assertContains(response, "メッセージ一覧へ戻る")
+
+    def test_user_history_rejects_external_or_nested_return_targets(self):
+        for unsafe in (
+            "https://example.invalid/staff/messages/",
+            "//example.invalid/staff/messages/",
+            "/staff/messages/../../family/",
+            "/staff/messages/%2e%2e/family/",
+        ):
+            with self.subTest(unsafe=unsafe):
+                response = self.client.get(
+                    f"/staff/messages/users/{self.facility_user.pk}/",
+                    {"return_to": unsafe},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.context["return_to"], "/staff/messages/")
 
     def test_autosave_uses_version_and_rejects_stale_overwrite(self):
         data = {"facility_user_id": self.facility_user.pk, "content": "最初の本文"}
@@ -406,6 +448,7 @@ class StaffMessageViewTests(TestCase):
             "content": "保存済み本文",
         })
         self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], "/staff/messages/")
         message = ContactMessage.objects.get(sender=self.staff)
         self.assertEqual(message.content, "保存済み本文")
         self.assertEqual(message.confirmation_status, ContactMessage.ConfirmationStatus.UNCONFIRMED)
@@ -431,17 +474,21 @@ class StaffMessageViewTests(TestCase):
             type("Request", (), {"user": self.staff})(), content="返信本文",
             facility_user_id=self.facility_user.pk, reply_to_message_id=source.pk,
         )
+        return_to = "/staff/messages/?tab=inbox&sender=架空家族&ordering=oldest"
         response = self.client.post(f"/staff/messages/users/{self.facility_user.pk}/?draft={draft.pk}", {
             "action": "review", "draft_id": draft.pk, "facility_user_id": self.facility_user.pk,
-            "content": "返信本文",
+            "content": "返信本文", "return_to": return_to,
         })
         self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'name="return_to"')
         response = self.client.post(f"/staff/messages/users/{self.facility_user.pk}/", {
             "action": "final_send", "draft_id": draft.pk, "content": "返信本文",
             "expected_response_status": ContactMessage.ResponseStatus.UNHANDLED,
             "response_status": ContactMessage.ResponseStatus.COMPLETED,
+            "return_to": return_to,
         })
         self.assertEqual(response.status_code, 302)
+        self.assertEqual(response["Location"], "/staff/messages/?tab=inbox&sender=%E6%9E%B6%E7%A9%BA%E5%AE%B6%E6%97%8F&ordering=oldest")
         source.refresh_from_db()
         reply = ContactMessage.objects.get(sender=self.staff)
         self.assertEqual(source.response_status, ContactMessage.ResponseStatus.COMPLETED)

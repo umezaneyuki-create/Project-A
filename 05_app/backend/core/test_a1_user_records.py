@@ -1,4 +1,6 @@
 from datetime import datetime, time, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from django.test import TestCase
 from django.utils import timezone
@@ -113,6 +115,7 @@ class A1UserRecordsTests(TestCase):
         self.assertNotContains(response, "合計")
         self.assertNotContains(response, "非表示住所")
         self.assertEqual(HealthMeasurementRecord.objects.filter(pk=measurement.pk).count(), 1)
+
 
     def test_no22_view_does_not_reveal_parent_activity_details(self):
         self._permission("ACTIVITY_OBSERVATION", view="ALLOW")
@@ -480,3 +483,97 @@ class A1UserRecordsTests(TestCase):
         self.assertEqual(BathRecord.objects.get(pk=bath_record.pk).updated_at, before_bath_updated_at)
         self.assertEqual(list(OperationHistory.objects.values_list("pk", "operated_at")), before_audit)
         self.assertEqual(list(SystemLog.objects.values_list("pk", "occurred_at")), before_logs)
+
+
+class A1TodayFacilityUsersTests(TestCase):
+    def setUp(self):
+        self.today = timezone.localdate()
+        self.role = PermissionRole.objects.create(
+            role_name="A-1本日の利用者一覧試験",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-A1TODAYUSERS",
+            password="A1-Today-Users-Test-Password-1!",
+            permission_role=self.role,
+            full_name="A-1試験職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.role,
+            business_function="HEALTH_RECORD",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.DENY,
+            publish_permission=FunctionPermission.PermissionValue.DENY,
+            manage_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+        self.basic = self._resident("山田　デモ子", "ヤマダ　デモコ")
+        self.extra = self._resident("青木　デモ男", "アオキ　デモオ")
+        self.other = self._resident("西川　デモ子", "ニシカワ　デモコ")
+        self.ended = self._resident(
+            "加藤　デモ男", "カトウ　デモオ", end_date=self.today - timedelta(days=1),
+        )
+        self.client.force_login(self.staff)
+
+    def _resident(self, full_name, name_kana, *, end_date=None):
+        start_date = self.today - timedelta(days=40) if end_date else self.today
+        return FacilityUser.objects.create(
+            full_name=full_name,
+            name_kana=name_kana,
+            care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    def test_default_list_contains_only_basic_and_additional_visits_in_kana_order(self):
+        statuses = {
+            self.basic.pk: "基本利用",
+            self.extra.pk: "追加利用",
+            self.other.pk: "来所予定なし",
+            self.ended.pk: "基本利用",
+        }
+        with patch("core.views.derive_daily_visit", side_effect=lambda user, _day: SimpleNamespace(
+                status=statuses[user.pk])):
+            response = self.client.get("/staff/today/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.basic.full_name)
+        self.assertContains(response, self.extra.full_name)
+        self.assertNotContains(response, self.other.full_name)
+        self.assertNotContains(response, self.ended.full_name)
+        self.assertLess(response.content.index(self.extra.full_name.encode()),
+                        response.content.index(self.basic.full_name.encode()))
+        for shortcut in ("健康", "水分＋", "気づき", "写真"):
+            self.assertContains(response, shortcut)
+
+    def test_search_finds_other_active_residents_by_name_or_kana_and_empty_schedule_stays_empty(self):
+        statuses = {user.pk: "来所予定なし" for user in (self.basic, self.extra, self.other, self.ended)}
+        with patch("core.views.derive_daily_visit", side_effect=lambda user, _day: SimpleNamespace(
+                status=statuses[user.pk])):
+            initial = self.client.get("/staff/today/")
+            by_kana = self.client.get("/staff/today/", {"q": "ニシカワ"})
+            by_name = self.client.get("/staff/today/", {"q": "青木"})
+            all_matching = self.client.get("/staff/today/", {"q": "デモ"})
+
+        self.assertEqual(initial.status_code, 200)
+        self.assertNotContains(initial, self.basic.full_name)
+        self.assertContains(initial, "本日の来所予定者はいません")
+        self.assertNotContains(initial, self.extra.full_name)
+        self.assertNotContains(initial, self.other.full_name)
+        self.assertContains(by_kana, self.other.full_name)
+        self.assertNotContains(by_kana, self.basic.full_name)
+        self.assertContains(by_name, self.extra.full_name)
+        self.assertNotContains(by_name, self.ended.full_name)
+        for resident in (self.extra, self.basic, self.other):
+            self.assertContains(all_matching, resident.full_name)
+        self.assertNotContains(all_matching, self.ended.full_name)
+        self.assertLess(all_matching.content.index(self.extra.full_name.encode()),
+                        all_matching.content.index(self.other.full_name.encode()))
+        self.assertLess(all_matching.content.index(self.other.full_name.encode()),
+                        all_matching.content.index(self.basic.full_name.encode()))
