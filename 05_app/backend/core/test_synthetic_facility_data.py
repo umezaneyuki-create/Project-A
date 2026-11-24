@@ -6,7 +6,7 @@ import json
 import hashlib
 import secrets
 import tempfile
-from datetime import date
+from datetime import date, datetime, timezone as datetime_timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -552,7 +552,18 @@ class SyntheticAdminCredentialPreparationTests(TestCase):
 
     @patch("smtplib.SMTP", side_effect=AssertionError("external SMTP must never be opened"))
     @patch("smtplib.SMTP_SSL", side_effect=AssertionError("external SMTP must never be opened"))
-    def test_service_based_foundation_generation_is_deterministic_and_replay_safe(self, _ssl, _smtp):
+    @patch("django.utils.timezone.now", return_value=datetime(
+        2026, 11, 21, 3, 0, tzinfo=datetime_timezone.utc,
+    ))
+    @patch.object(
+        WaterRecord._meta.get_field("created_at"), "_get_default",
+        return_value=datetime(2026, 11, 21, 3, 0, tzinfo=datetime_timezone.utc),
+    )
+    def test_service_based_foundation_generation_is_deterministic_and_replay_safe(
+        self, _water_created_at, _now, _ssl, _smtp,
+    ):
+        self.assertEqual(date(2026, 11, 21), timezone.localdate())
+        self.assertEqual(date(2026, 11, 21), timezone.localtime(timezone.now()).date())
         manager_password = secrets.token_urlsafe(24)
         with override_settings(**MEMORY_EMAIL_SETTINGS):
             prepared = prepare_initial_admin_credentials(
@@ -659,7 +670,6 @@ class SyntheticAdminCredentialPreparationTests(TestCase):
         )
         self.assertNotIn(demo_password, audit_json)
         self.assertNotEqual(validate_foundation()["status"], "valid")
-        from datetime import date
         self.assertEqual(
             FacilityUser.objects.filter(start_date=date.fromisoformat(result.historical_start_date)).count(),
             35,

@@ -2,11 +2,16 @@
 
 import hashlib
 import json
+import math
 import re
 import socket
-from datetime import date, datetime
+import os
+import warnings
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
@@ -24,6 +29,15 @@ from core.models import (
     WaterRecord,
 )
 from core.services.facility_user_management import derive_facility_user_status
+from core.services.ai_api_guard import (
+    EvaluationError,
+    PRICES_USD_PER_MILLION,
+    finalize_notebook_request,
+    money,
+    parse_timestamp,
+    reserve_notebook_request,
+    write_json_atomic,
+)
 from core.services.insight_records import allowed_categories
 from core.services.notebooks import (
     NotebookOperationError,
@@ -42,6 +56,18 @@ PUBLIC = "公開"
 _EMAIL_PATTERN = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.IGNORECASE)
 _PHONE_PATTERN = re.compile(r"(?<!\d)(?:\+?81[-\s]?)?0\d{1,4}[-\s]?\d{1,4}[-\s]?\d{3,4}(?!\d)")
 _POSTAL_PATTERN = re.compile(r"〒?\d{3}-\d{4}")
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Reject redirect requests without forwarding credentials or payloads."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def urlopen(request, timeout):
+    # A private opener leaves urllib's global configuration and TLS defaults intact.
+    return build_opener(_NoRedirect()).open(request, timeout=timeout)
 
 
 class NotebookAIGenerationError(Exception):
@@ -212,10 +238,12 @@ def _response_payload(source):
     }
 
 
-def _call_openai(source):
+def _call_openai(source, *, model=None, project_id=None, return_usage=False, one_time=False):
     api_key = getattr(settings, "OPENAI_API_KEY", "")
-    model = getattr(settings, "NOTEBOOK_AI_MODEL", "")
+    model = model or getattr(settings, "NOTEBOOK_AI_MODEL", "")
     timeout = getattr(settings, "NOTEBOOK_AI_TIMEOUT_SECONDS", 20)
+    if not one_time and not getattr(settings, "NOTEBOOK_AI_OFFLINE_TEST_MODE", False):
+        raise NotebookAIGenerationError("通常のAI送信は停止中です。承認済みの単件経路のみ利用できます。")
     if not api_key:
         raise NotebookAIGenerationError("OpenAI APIキーが設定されていません。")
     if not model or model.strip() != model:
@@ -227,11 +255,18 @@ def _call_openai(source):
     if timeout < 1 or timeout > 120:
         raise NotebookAIGenerationError("AI接続タイムアウト設定を確認できません。")
 
-    body = json.dumps(_response_payload(source), ensure_ascii=False).encode("utf-8")
+    payload = _response_payload(source)
+    payload["model"] = model
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    if one_time:
+        if not project_id:
+            raise NotebookAIGenerationError("承認済みProject IDを確認できません。")
+        headers["OpenAI-Project"] = project_id
     request = Request(
         RESPONSES_URL,
         data=body,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:
@@ -266,7 +301,138 @@ def _call_openai(source):
     draft = "\n".join(texts).strip()
     if not draft or len(draft) > MAX_BODY_CHARACTERS:
         raise NotebookAIGenerationError("AI下書きが空欄または上限超過のため保存できません。")
+    usage = result.get("usage")
+    if return_usage:
+        return draft, usage
     return draft
+
+
+def _notebook_ledger_path():
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    return Path(settings.BASE_DIR) / "evaluations" / "meal_menu_ai" / ".results" / f"usage-{month}.json"
+
+
+def _estimate_notebook_request(source):
+    payload = _response_payload(source)
+    payload["model"] = "gpt-6-luna"
+    serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    input_tokens = max(3000, math.ceil(len(serialized) * 2.0) + 800)
+    if input_tokens > 250_000:
+        raise NotebookAIGenerationError("連絡帳リクエストの費用を安全に上限評価できません。")
+    rates = PRICES_USD_PER_MILLION["gpt-6-luna"]
+    estimated = money(Decimal(input_tokens) * rates["input"] / Decimal(1_000_000)
+                      + Decimal(MAX_OUTPUT_TOKENS) * rates["output"] / Decimal(1_000_000))
+    if estimated <= 0 or estimated > Decimal("0.05"):
+        raise NotebookAIGenerationError("連絡帳リクエストの事前費用見積りが上限を超えました。")
+    return estimated, input_tokens
+
+
+def _mark_notebook_db_outcome(path, approval_id, outcome):
+    from core.services.ai_api_guard import ledger_lock
+
+    with ledger_lock(path):
+        try:
+            ledger = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raise NotebookAIGenerationError("費用台帳の結果を確認できません。下書きは保存しませんでした。") from None
+        matches = [row for row in ledger.get("request_records", [])
+                   if row.get("one_time_approval_id") == approval_id]
+        if len(matches) != 1:
+            raise NotebookAIGenerationError("費用台帳の単件記録を確認できません。下書きは保存しませんでした。")
+        matches[0]["db_outcome"] = outcome
+        write_json_atomic(path, ledger)
+
+
+def generate_notebook_draft_once(request, *, facility_user_id, target_date, context):
+    """Dedicated, fail-closed single-request path; never called from HTTP or automation."""
+    if not isinstance(target_date, date) or isinstance(target_date, datetime):
+        raise NotebookAIGenerationError("連絡帳の対象日を確認してください。")
+    try:
+        with transaction.atomic():
+            lock_notebook_publication_day(target_date)
+            user = FacilityUser.objects.select_for_update().get(pk=facility_user_id)
+            _require_active_target(user, target_date)
+            _require_create_permission(request)
+            if Notebook.objects.filter(facility_user_id=facility_user_id, target_date=target_date).exists():
+                raise NotebookAIGenerationError("同じ利用者・対象日の連絡帳がすでにあります。")
+            source = _visible_source(request, user, target_date, system_automation=False)
+            source_digest = _source_digest(source)
+    except NotebookAIGenerationError:
+        raise
+    except Exception:
+        raise NotebookAIGenerationError("対象利用者または業務記録を確認できません。") from None
+    if not source:
+        raise NotebookAIGenerationError("AI下書きに利用できる閲覧可能な日中記録がありません。")
+
+    ledger_path = _notebook_ledger_path()
+    estimate, input_tokens = _estimate_notebook_request(source)
+    request_context = dict(context, estimated_usd=str(estimate), model="gpt-6-luna",
+                           actor_id=str(request.user.pk), facility_user_id=str(facility_user_id),
+                           target_date=target_date.isoformat())
+    request_context["project_id_match"] = (
+        bool(os.environ.get("OPENAI_PROJECT_ID"))
+        and os.environ.get("OPENAI_PROJECT_ID") == context.get("approved_project_id")
+    )
+    try:
+        reserve_notebook_request(ledger_path, context=request_context)
+    except Exception as exc:
+        if isinstance(exc, EvaluationError):
+            raise NotebookAIGenerationError(str(exc)) from None
+        raise NotebookAIGenerationError("費用予約を保存できません。API送信せず停止しました。") from None
+    # The conservative reserve and approval are durable before this warning and
+    # before the only possible request. The explicit --confirm gate was required.
+    try:
+        ledger_after_reserve = json.loads(ledger_path.read_text(encoding="utf-8"))
+        if ledger_after_reserve["request_records"][-1].get("three_dollar_warning"):
+            warnings.warn("Project usage plus reserves reached the $3 warning threshold.", RuntimeWarning)
+    except Exception:
+        raise NotebookAIGenerationError("費用予約状態を再確認できません。API送信せず停止しました。") from None
+
+    try:
+        parse_timestamp(context["usage_checked_at"])
+        if (not settings.OPENAI_API_KEY or not os.environ.get("OPENAI_PROJECT_ID")
+                or os.environ.get("OPENAI_PROJECT_ID") != context.get("approved_project_id")):
+            raise ValueError
+    except Exception:
+        # The durable reservation consumes the approval and remains unresolved;
+        # no request is sent and no retry is allowed.
+        raise NotebookAIGenerationError("送信直前のUsage・Project確認に失敗しました。予約を保持して停止しました。") from None
+
+    try:
+        draft, usage = _call_openai(source, model="gpt-6-luna", project_id=context.get("approved_project_id"),
+                                    return_usage=True, one_time=True)
+    except Exception:
+        try:
+            finalize_notebook_request(ledger_path, approval_id=context["approval_id"], usage=None,
+                                      api_outcome="unknown", db_outcome="not_attempted")
+        except Exception:
+            pass  # durable pre-send reservation remains the fail-closed record
+        raise NotebookAIGenerationError("AI応答が未確認です。費用予約を保持し、再試行せず停止してください。") from None
+    try:
+        finalized = finalize_notebook_request(ledger_path, approval_id=context["approval_id"],
+                                              usage=usage, api_outcome="completed", db_outcome="pending")
+    except Exception:
+        raise NotebookAIGenerationError("費用台帳を確定できません。下書きは保存せず停止してください。") from None
+    if finalized.get("status") != "completed":
+        raise NotebookAIGenerationError("API使用量を確認できないため費用を未確定として保留しました。")
+
+    try:
+        with transaction.atomic():
+            lock_notebook_publication_day(target_date)
+            user = FacilityUser.objects.select_for_update().get(pk=facility_user_id)
+            _require_active_target(user, target_date)
+            _require_create_permission(request)
+            if Notebook.objects.filter(facility_user_id=facility_user_id, target_date=target_date).exists():
+                raise NotebookAIGenerationError("生成中に連絡帳が作成されたため、下書きを保存しませんでした。")
+            if _source_digest(_visible_source(request, user, target_date, system_automation=False)) != source_digest:
+                raise NotebookAIGenerationError("生成中に元記録または閲覧権限が変わったため、下書きを保存しませんでした。")
+            notebook = create_notebook(request, facility_user_id=facility_user_id,
+                                       target_date=target_date, body=draft)
+    except Exception:
+        _mark_notebook_db_outcome(ledger_path, context["approval_id"], "failed_or_not_saved")
+        raise NotebookAIGenerationError("費用は記録済みですが下書きを保存できませんでした。再試行しないでください。") from None
+    _mark_notebook_db_outcome(ledger_path, context["approval_id"], "created_private_draft")
+    return notebook
 
 
 def generate_notebook_draft(request, *, facility_user_id, target_date):

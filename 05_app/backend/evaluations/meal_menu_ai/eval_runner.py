@@ -10,21 +10,34 @@ import math
 import os
 import re
 import sys
-import tempfile
 import time
 import uuid
 import re
 import urllib.error
 import urllib.request
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Callable
 from unicodedata import normalize
 
-if os.name != "nt":
-    import fcntl
+_BACKEND_ROOT = Path(__file__).resolve().parents[2]
+if str(_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_ROOT))
+
+from core.services.ai_api_guard import (
+    EvaluationError,
+    PRICES_USD_PER_MILLION,
+    assert_no_unresolved_ledgers as _shared_assert_no_unresolved_ledgers,
+    dashboard_spend as _dashboard_spend,
+    estimate_actual_usd,
+    ledger_lock as _ledger_lock,
+    parse_timestamp as _parse_timestamp,
+    safe_diagnostic_value as _safe_diagnostic_value,
+    safe_http_diagnostics as _safe_http_diagnostics,
+    unresolved_reserve_total as _unresolved_reserve_total,
+    write_json_atomic as _write_json_atomic,
+)
 
 from generate_fixtures import FIXTURE_DIR, GOLDEN_PATH, MANIFEST_PATH, verify as verify_fixtures
 
@@ -68,12 +81,6 @@ MODEL_FOR_KIND = {
     "retry": "gpt-6-luna",
     "mini": "gpt-5.4-mini",
 }
-PRICES_USD_PER_MILLION = {
-    # Standard short-context text-token rates checked against official OpenAI model pages on 2026-11-18.
-    "gpt-6-luna": {"input": Decimal("0.10"), "cached_input": Decimal("0.01"), "output": Decimal("0.50")},
-    "gpt-5.6-luna": {"input": Decimal("0.20"), "cached_input": Decimal("0.02"), "output": Decimal("1.20")},
-    "gpt-5.4-mini": {"input": Decimal("0.75"), "cached_input": Decimal("0.075"), "output": Decimal("4.50")},
-}
 PROMPT = """あなたは架空の給食献立表から候補を読み取ります。これは評価専用です。
 資料にない内容を推測・補完しないでください。各献立行は見えている順に1件ずつ返してください。
 対象日、食事区分、料理名・内容、備考を読み取ります。日付欄が空、欄が欠損、文字が不鮮明、読みが確定できない場合は、その項目をnullにし、needs_review=trueとして理由を記してください。
@@ -105,10 +112,6 @@ SCHEMA = {
     },
     "required": ["records"],
 }
-
-
-class EvaluationError(Exception):
-    """A fail-closed evaluation error safe to display without source contents."""
 
 
 class ResponseFailure(EvaluationError):
@@ -153,22 +156,6 @@ SAFE_RESPONSE_CATEGORIES = {
 
 def _utc_now():
     return datetime.now(timezone.utc)
-
-
-def _parse_timestamp(value):
-    if not value:
-        raise EvaluationError("--usage-checked-at is required and must be a recent UTC timestamp.")
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise EvaluationError("--usage-checked-at must be ISO-8601 with a UTC offset.") from exc
-    if parsed.tzinfo is None:
-        raise EvaluationError("--usage-checked-at must include a UTC offset.")
-    parsed = parsed.astimezone(timezone.utc)
-    age_seconds = (_utc_now() - parsed).total_seconds()
-    if age_seconds < -60 or age_seconds > 600:
-        raise EvaluationError("The project usage check must be no more than 10 minutes old.")
-    return parsed
 
 
 def _month_key(now=None):
@@ -224,27 +211,6 @@ def estimate_worst_case_usd(model, file_size_bytes):
     input_cost = Decimal(input_tokens) * rates["input"] / Decimal(1_000_000)
     output_cost = Decimal(MAX_OUTPUT_TOKENS) * rates["output"] / Decimal(1_000_000)
     return _money(input_cost + output_cost), input_tokens
-
-
-def estimate_actual_usd(model, usage):
-    if model not in PRICES_USD_PER_MILLION:
-        raise EvaluationError("No verified rate card exists for the requested model.")
-    input_tokens = usage.get("input_tokens")
-    output_tokens = usage.get("output_tokens")
-    if not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
-        return None
-    cached = ((usage.get("input_tokens_details") or {}).get("cached_tokens") or 0)
-    if not isinstance(cached, int) or cached < 0 or cached > input_tokens:
-        cached = 0
-    rates = PRICES_USD_PER_MILLION[model]
-    ordinary_input = input_tokens - cached
-    amount = (Decimal(ordinary_input) * rates["input"] + Decimal(cached) * rates["cached_input"]
-              + Decimal(output_tokens) * rates["output"]) / Decimal(1_000_000)
-    if input_tokens > 272_000:
-        amount = (Decimal(ordinary_input) * rates["input"] * 2
-                  + Decimal(cached) * rates["cached_input"] * 2
-                  + Decimal(output_tokens) * rates["output"] * Decimal("1.5")) / Decimal(1_000_000)
-    return _money(amount)
 
 
 def _data_uri(path, mime):
@@ -962,15 +928,6 @@ def _read_ledger(path, now=None, *, allow_limited_exception=False, allow_r2_deve
     return data
 
 
-def _unresolved_reserve_total(ledger):
-    return sum(
-        (Decimal(item.get("provisional_reserved_usd", item.get("reserved_estimate_usd", "0")))
-         for item in ledger.get("request_records", [])
-         if item.get("status") in ("in_progress", "unknown_spend")),
-        Decimal("0"),
-    )
-
-
 def _assert_limited_exception_eligible(ledger, *, fixture_id, attempt_kind):
     """Allow only this user's one-time, three-request exception without clearing unknown spend."""
     if not ledger.get("unknown_spend"):
@@ -1093,59 +1050,7 @@ def _assert_r2_development_risk_eligible(ledger, *, fixture_id):
 
 
 def _assert_no_unresolved_ledgers(current_path):
-    for path in RESULTS_DIR.glob("usage-????-??.json"):
-        if path == current_path:
-            continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise EvaluationError("A prior Usage ledger is unreadable; stopping without an API call.") from exc
-        if not isinstance(data, dict):
-            raise EvaluationError("A prior Usage ledger is invalid; stopping without an API call.")
-        if data.get("unknown_spend"):
-            raise EvaluationError("A prior month has unverified spend. Reconcile it before any API call.")
-
-
-def _write_json_atomic(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            json.dump(data, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-@contextmanager
-def _ledger_lock(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_suffix(path.suffix + ".lock")
-    with open(lock_path, "a+b") as stream:
-        if os.name == "nt":
-            import msvcrt
-            stream.seek(0)
-            if stream.tell() == 0:
-                stream.write(b"0")
-                stream.flush()
-            stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    _shared_assert_no_unresolved_ledgers(RESULTS_DIR, current_path)
 
 
 def _record_attempt(ledger, fixture_id, attempt_kind, *, round_id=None, prior_luna_attempts=0,
@@ -1176,17 +1081,6 @@ def _record_attempt(ledger, fixture_id, attempt_kind, *, round_id=None, prior_lu
     if attempt_kind == "mini" and attempts["mini"] >= MINI_MAX_ATTEMPTS_PER_FIXTURE:
         raise EvaluationError("Mini comparison is limited to one explicit run per fixture.")
     attempts[attempt_kind] += 1
-
-
-def _dashboard_spend(ledger, platform_mtd, checked_at):
-    actual = _money(platform_mtd)
-    old_estimate = Decimal(ledger.get("estimated_since_dashboard_check_usd", "0"))
-    old_baseline = Decimal(ledger.get("dashboard_baseline_usd", "0"))
-    conservative = max(actual, old_baseline + old_estimate)
-    ledger["dashboard_baseline_usd"] = str(conservative)
-    ledger["estimated_since_dashboard_check_usd"] = "0"
-    ledger["last_usage_checked_at"] = checked_at.isoformat()
-    return conservative
 
 
 def _parse_utc(value, label):
@@ -1324,6 +1218,20 @@ def release_unknown_spend(*, fixture_id, attempt_kind, failure_at_utc, recovery_
     path = _ledger_path(failed_at)
     with _ledger_lock(path):
         ledger = _load_recovery_ledger(path)
+        records = ledger.get("request_records")
+        if not isinstance(records, list):
+            raise EvaluationError("The preserved usage history is inconsistent; recovery was not applied.")
+        unresolved_unknown = [row for row in records if isinstance(row, dict)
+                              and row.get("status") in ("in_progress", "unknown_spend")]
+        if len(unresolved_unknown) != 1:
+            raise EvaluationError("Recovery requires exactly one unresolved request; the ledger was not changed.")
+        try:
+            actual_reserve = _unresolved_reserve_total(ledger)
+            recorded_reserve = Decimal(str(ledger.get("provisional_reserved_usd_total", "0")))
+        except Exception as exc:
+            raise EvaluationError("The unresolved-spend reserve is inconsistent; the ledger was not changed.") from exc
+        if not recorded_reserve.is_finite() or actual_reserve != recorded_reserve:
+            raise EvaluationError("The unresolved-spend reserve is inconsistent; the ledger was not changed.")
         request, fingerprint = _find_unknown_request(ledger, fixture_id, attempt_kind)
         if request.get("failed_at_utc") and _parse_utc(request["failed_at_utc"], "stored failure time") != failed_at:
             raise EvaluationError("The supplied failure time does not match the preserved request record.")
@@ -1377,46 +1285,6 @@ def release_unknown_spend(*, fixture_id, attempt_kind, failure_at_utc, recovery_
         ledger["last_usage_checked_at"] = last_at.isoformat()
         _write_json_atomic(path, ledger)
     return resolution
-
-
-_SAFE_DIAGNOSTIC_PATTERNS = {
-    "error_type": re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z"),
-    "error_code": re.compile(r"[A-Za-z0-9_.:-]{1,64}\Z"),
-    "error_param": re.compile(r"[A-Za-z0-9_.:\-\[\]]{1,128}\Z"),
-    "request_id": re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z"),
-}
-
-
-def _safe_diagnostic_value(name, value):
-    if not isinstance(value, str) or not _SAFE_DIAGNOSTIC_PATTERNS[name].fullmatch(value):
-        return None
-    return value
-
-
-_SAFE_HTTP_DIAGNOSTIC_ENUMS = {
-    "response_content_type": {"json", "html", "text", "other", "missing"},
-    "response_body_state": {"empty", "non_empty"},
-    "response_utf8_decode": {"success", "failed"},
-    "response_json_parse": {"success", "failed", "not_attempted"},
-    "response_error_structure": {"error_object", "other_json", "not_json"},
-}
-
-
-def _safe_http_diagnostics(values):
-    """Return only fixed-shape, bounded diagnostics; never retain raw headers or body."""
-    values = values if isinstance(values, dict) else {}
-    safe = {}
-    for name, allowed in _SAFE_HTTP_DIAGNOSTIC_ENUMS.items():
-        value = values.get(name)
-        safe[name] = value if isinstance(value, str) and value in allowed else "not_attempted" if name == "response_json_parse" else (
-            "not_json" if name == "response_error_structure" else "missing" if name == "response_content_type" else None
-        )
-    count = values.get("response_body_bytes_observed")
-    safe["response_body_bytes_observed"] = count if type(count) is int and 0 <= count <= MAX_ERROR_BODY_BYTES + 1 else 0
-    safe["response_body_size_capped"] = values.get("response_body_size_capped") is True
-    safe["request_id_present"] = values.get("request_id_present") is True
-    safe["request_id_valid"] = values.get("request_id_valid") is True
-    return safe
 
 
 def _classify_api_error(status, error):

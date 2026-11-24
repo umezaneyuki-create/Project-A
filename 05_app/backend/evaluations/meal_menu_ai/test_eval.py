@@ -1237,6 +1237,7 @@ class UnknownSpendRecoveryTests(unittest.TestCase):
         }
         ledger = runner._default_ledger(self.failed_at)
         ledger.update({"request_count": 1, "unknown_spend": True,
+                       "provisional_reserved_usd_total": "0.022726",
                        "fixture_attempts": {"MM-AI-01": {"initial": 1, "retry": 0, "mini": 0}},
                        "request_records": [json.loads(json.dumps(self.request))]})
         runner._write_json_atomic(self.ledger_path, ledger)

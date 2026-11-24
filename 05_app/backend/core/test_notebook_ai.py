@@ -1,13 +1,16 @@
 """23-1 tests for secure, single-day No.26 AI draft generation."""
 
 import json
+import os
 import socket
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timezone as dt_timezone
 from datetime import time
 from decimal import Decimal
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import patch
 
 from django.test import RequestFactory, TransactionTestCase, override_settings
@@ -40,6 +43,7 @@ from core.models import (
 from core.services.notebook_ai import (
     NotebookAIGenerationError,
     generate_notebook_draft,
+    generate_notebook_draft_once,
 )
 from core.services.notebooks import confirm_notebook, edit_notebook
 
@@ -48,6 +52,7 @@ from core.services.notebooks import confirm_notebook, edit_notebook
     OPENAI_API_KEY="test-key-never-sent-to-model-input",
     NOTEBOOK_AI_MODEL="gpt-6-luna",
     NOTEBOOK_AI_TIMEOUT_SECONDS=4,
+    NOTEBOOK_AI_OFFLINE_TEST_MODE=True,
 )
 class NotebookAIDraftTests(TransactionTestCase):
     reset_sequences = True
@@ -152,6 +157,7 @@ class NotebookAIDraftTests(TransactionTestCase):
         body = {
             "status": status,
             "error": None,
+            "usage": {"input_tokens": 100, "output_tokens": 30, "input_tokens_details": {"cached_tokens": 0}},
             "output": [{
                 "type": "message",
                 "role": "assistant",
@@ -450,3 +456,140 @@ class NotebookAIDraftTests(TransactionTestCase):
         self.assertEqual(notebook.notebook_status, Notebook.Status.CONFIRMED)
         self.assertEqual(notebook.confirmer_id, self.staff.pk)
         self.assertIsNotNone(notebook.confirmed_at)
+
+    @staticmethod
+    def _one_shot_ledger():
+        rows = [
+            {"fixture_id": "MM-AI-01", "attempt_kind": "initial", "model": "gpt-6-luna",
+             "status": "unknown_spend", "provisional_reserved_usd": "0.022726"},
+            {"fixture_id": "MM-AI-01", "attempt_kind": "retry", "model": "gpt-6-luna",
+             "status": "unknown_spend", "http_status": 400, "limited_exception": True,
+             "limited_exception_sequence": 1, "provisional_reserved_usd": "0.022726"},
+            {"fixture_id": "MM-AI-02", "attempt_kind": "initial", "model": "gpt-6-luna",
+             "status": "completed", "limited_exception": True, "limited_exception_sequence": 2,
+             "provisional_reserved_usd": "0"},
+            {"fixture_id": "MM-AI-01", "attempt_kind": "initial", "round_id": "DEC196-R2",
+             "model": "gpt-6-luna", "status": "unknown_spend", "provisional_reserved_usd": "0.022726"},
+        ]
+        return {
+            "month_utc": "2026-11", "request_count": 4, "estimated_usd": "0.000319",
+            "estimated_since_dashboard_check_usd": "0", "dashboard_baseline_usd": "0.000319",
+            "provisional_reserved_usd_total": "0.068178", "unknown_spend": True,
+            "limited_exception_request_count": 2, "request_records": rows,
+        }
+
+    def _run_one_shot(self, *, approval_id, path, api_side_effect=None):
+        target_date = date(2026, 11, 20)
+        self.target_date = target_date
+        self._health()
+        now = datetime.now(dt_timezone.utc)
+        context = {
+            "approval_id": approval_id, "approved_project_id": "proj-test",
+            "platform_mtd_usd": "0.00", "usage_checked_at": now.isoformat(),
+            "hard_limit_verified": True, "model_access_verified": True,
+            "model": "gpt-6-luna", "target_date": target_date.isoformat(),
+        }
+        Path(path).write_text(json.dumps(self._one_shot_ledger()), encoding="utf-8")
+        with patch.dict(os.environ, {"OPENAI_PROJECT_ID": "proj-test"}), \
+                patch("core.services.notebook_ai._notebook_ledger_path", return_value=Path(path)), \
+                patch("core.services.notebook_ai.urlopen", side_effect=api_side_effect or
+                      [self._api_response("単件検証の下書き")]) as opener:
+            result = generate_notebook_draft_once(
+                self.request, facility_user_id=self.user.pk, target_date=target_date, context=context,
+            )
+        return result, opener
+
+    def test_t07_one_shot_creates_private_draft_audit_and_cost_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger_path = os.path.join(directory, "usage-2026-11.json")
+            notebook, opener = self._run_one_shot(
+                approval_id="DEC213-TEST-T07-0001", path=ledger_path,
+            )
+            self.assertEqual(1, opener.call_count)
+            self.assertEqual(Notebook.Status.DRAFT, notebook.notebook_status)
+            self.assertTrue(OperationHistory.objects.filter(
+                target_entity="No.26", target_record_id=notebook.pk,
+            ).exists())
+            ledger = json.loads(Path(ledger_path).read_text(encoding="utf-8"))
+            self.assertTrue(ledger["unknown_spend"])
+            self.assertEqual(5, ledger["request_count"])
+            self.assertEqual("created_private_draft", ledger["request_records"][-1]["db_outcome"])
+
+    def test_t09_api_cost_is_retained_and_atomic_db_failure_creates_no_partial_notebook(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger_path = os.path.join(directory, "usage-2026-11.json")
+            target_date = date(2026, 11, 20)
+            self.target_date = target_date
+            self._health()
+            now = datetime.now(dt_timezone.utc)
+            context = {
+                "approval_id": "DEC213-TEST-T09-0001", "approved_project_id": "proj-test",
+                "platform_mtd_usd": "0.00", "usage_checked_at": now.isoformat(),
+                "hard_limit_verified": True, "model_access_verified": True,
+                "model": "gpt-6-luna", "target_date": target_date.isoformat(),
+            }
+            Path(ledger_path).write_text(json.dumps(self._one_shot_ledger()), encoding="utf-8")
+            with patch.dict(os.environ, {"OPENAI_PROJECT_ID": "proj-test"}), \
+                    patch("core.services.notebook_ai._notebook_ledger_path", return_value=Path(ledger_path)), \
+                    patch("core.services.notebook_ai.urlopen", return_value=self._api_response("単件検証")) as opener, \
+                    patch("core.services.notebooks._history", side_effect=DatabaseError("simulated audit failure")):
+                with self.assertRaises(NotebookAIGenerationError):
+                    generate_notebook_draft_once(
+                        self.request, facility_user_id=self.user.pk, target_date=target_date, context=context,
+                    )
+            self.assertEqual(1, opener.call_count)
+            self.assertFalse(Notebook.objects.filter(facility_user=self.user, target_date=target_date).exists())
+            self.assertFalse(OperationHistory.objects.filter(target_entity="No.26").exists())
+            ledger = json.loads(Path(ledger_path).read_text(encoding="utf-8"))
+            row = ledger["request_records"][-1]
+            self.assertEqual("completed", row["status"])
+            self.assertIn("actual_usd", row)
+            self.assertEqual("failed_or_not_saved", row["db_outcome"])
+
+
+class NotebookAIRedirectTransportTests(__import__("unittest").TestCase):
+    def test_real_opener_rejects_redirects_and_accepts_200(self):
+        import io
+        import json
+        import logging
+        from contextlib import redirect_stdout, redirect_stderr
+        import urllib.request
+        from email.message import Message
+        from urllib.response import addinfourl
+        from core.services import notebook_ai
+        from django.test import override_settings
+        from unittest.mock import patch
+
+        for status in (200, 301, 302, 303, 307, 308, 304):
+            for location in ("https://api.openai.com/redirect-secret", "https://other.invalid/redirect-secret"):
+                requests = []
+                class Transport(urllib.request.BaseHandler):
+                    handler_order = 0
+                    def https_open(self, request):
+                        requests.append(request.full_url)
+                        headers = Message()
+                        headers["Location"] = location
+                        body = {"status": "completed", "output": [{"type": "message", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "架空下書き"}]}]}
+                        encoded = json.dumps(body).encode() if status == 200 else b"response-body-secret"
+                        response = addinfourl(io.BytesIO(encoded), headers, request.full_url, status)
+                        response.msg = "mock"
+                        return response
+                def opener(handler):
+                    return urllib.request.build_opener(handler, Transport())
+                output = io.StringIO()
+                log_handler = logging.StreamHandler(output)
+                logging.getLogger().addHandler(log_handler)
+                self.addCleanup(logging.getLogger().removeHandler, log_handler)
+                with self.subTest(status=status, location=location), redirect_stdout(output), redirect_stderr(output), override_settings(OPENAI_API_KEY="test-secret", NOTEBOOK_AI_MODEL="gpt-6-luna", NOTEBOOK_AI_TIMEOUT_SECONDS=4), patch.object(notebook_ai, "build_opener", side_effect=opener):
+                    if status == 200:
+                        self.assertEqual("架空下書き", notebook_ai._call_openai({"食事": "架空"}, project_id="project-secret", one_time=True))
+                    else:
+                        with self.assertRaises(notebook_ai.NotebookAIGenerationError) as error:
+                            notebook_ai._call_openai({"食事": "架空"}, project_id="project-secret", one_time=True)
+                        self.assertNotIn("redirect-secret", str(error.exception))
+                        self.assertNotIn("test-secret", str(error.exception))
+                        self.assertNotIn("project-secret", str(error.exception))
+                    self.assertEqual([notebook_ai.RESPONSES_URL], requests)
+                    for secret in ("redirect-secret", "test-secret", "project-secret", "response-body-secret"):
+                        self.assertNotIn(secret, output.getvalue())
+                logging.getLogger().removeHandler(log_handler)
