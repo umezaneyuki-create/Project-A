@@ -206,6 +206,31 @@ def validate_notebook_initial_ledger(ledger):
     return ledger
 
 
+def validate_step_f_initial_ledger(ledger):
+    """Accept only the preserved DEC-199 history plus the completed STEP E request."""
+    records = ledger.get("request_records")
+    if not isinstance(records, list) or len(records) != 5 or ledger.get("request_count") != 5:
+        raise EvaluationError("STEP F requires the exact five-record starting state.")
+    previous = dict(ledger, request_count=4, request_records=records[:4])
+    validate_notebook_initial_ledger(previous)
+    expected = {"flow": "notebook_once", "one_time_approval_id": "NB-AI-20261125-01",
+                "status": "completed", "api_outcome": "completed", "db_outcome": "created_private_draft",
+                "api_requests": 1, "actual_usd": "0.000042", "model": "gpt-6-luna",
+                "actor_id": "2", "facility_user_id": "1", "target_date": "2026-11-07"}
+    row = records[4]
+    if not isinstance(row, dict) or any(row.get(k) != v for k, v in expected.items()):
+        raise EvaluationError("STEP E completion record does not match the approved state.")
+    try:
+        if (Decimal(str(row.get("provisional_reserved_usd"))) != 0
+                or Decimal(str(ledger.get("estimated_usd"))) != Decimal("0.000361")
+                or Decimal(str(ledger.get("estimated_since_dashboard_check_usd"))) != Decimal("0.000042")
+                or Decimal(str(ledger.get("dashboard_baseline_usd"))) != Decimal("0.000319")):
+            raise ValueError
+    except Exception as exc:
+        raise EvaluationError("STEP F ledger totals do not match the approved state.") from exc
+    return ledger
+
+
 def reserve_notebook_request(path, *, context, now=None):
     """Persist the one-time approval and conservative reserve before any network call."""
     try:
@@ -235,7 +260,14 @@ def reserve_notebook_request(path, *, context, now=None):
             ledger = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise EvaluationError("The shared Usage ledger is unreadable; no API call was made.") from exc
-        validate_notebook_initial_ledger(ledger)
+        if context.get("step_f") is True:
+            if (str(context.get("actor_id")) != "2" or str(context.get("facility_user_id")) != "6"
+                    or str(context.get("target_date")) != "2026-11-25"
+                    or context.get("isolated_step_f_verified") is not True):
+                raise EvaluationError("STEP F target does not match the approved isolated environment.")
+            validate_step_f_initial_ledger(ledger)
+        else:
+            validate_notebook_initial_ledger(ledger)
         if ledger.get("month_utc") != usage_at.strftime("%Y-%m"):
             raise EvaluationError("The one-time authorization cannot cross a Usage-ledger month boundary.")
         if ledger.get("request_count", 0) >= 48:
@@ -259,6 +291,8 @@ def reserve_notebook_request(path, *, context, now=None):
             "estimated_usd": str(reserve), "provisional_reserved_usd": str(reserve),
             "api_requests": 1, "three_dollar_warning": aggregate >= Decimal("3.00"),
         }
+        if context.get("step_f") is True:
+            record["step_f"] = True
         ledger["request_records"].append(record)
         ledger["request_count"] += 1
         ledger["provisional_reserved_usd_total"] = str(unresolved_reserve_total(ledger))

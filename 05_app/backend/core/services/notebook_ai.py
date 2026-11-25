@@ -343,6 +343,23 @@ def _mark_notebook_db_outcome(path, approval_id, outcome):
         write_json_atomic(path, ledger)
 
 
+def _verify_step_f_environment():
+    from django.db import connection
+    expected_db = "project_a_synthetic_notebook_ai_test_20261125_r2"
+    expected_root = Path(r"C:\Project A Data\synthetic-work\notebook-ai-test-20261125-r2")
+    if (os.environ.get("PROJECT_A_DB_NAME") != expected_db
+        or connection.settings_dict.get("NAME") != expected_db
+        or not os.environ.get("PROJECT_A_PRIVATE_PHOTO_ROOT")
+        or Path(os.environ["PROJECT_A_PRIVATE_PHOTO_ROOT"]).resolve() != expected_root.resolve()
+        or Path(settings.PROJECT_A_PRIVATE_PHOTO_ROOT).resolve() != expected_root.resolve()
+        or not expected_root.is_dir()):
+        raise NotebookAIGenerationError("STEP Fの隔離環境を確認できません。")
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT current_database()")
+        if cursor.fetchone()[0] != expected_db:
+            raise NotebookAIGenerationError("STEP Fの接続先DBが一致しません。")
+
+
 def generate_notebook_draft_once(request, *, facility_user_id, target_date, context):
     """Dedicated, fail-closed single-request path; never called from HTTP or automation."""
     if not isinstance(target_date, date) or isinstance(target_date, datetime):
@@ -364,6 +381,9 @@ def generate_notebook_draft_once(request, *, facility_user_id, target_date, cont
     if not source:
         raise NotebookAIGenerationError("AI下書きに利用できる閲覧可能な日中記録がありません。")
 
+    if context.get("step_f") is True:
+        _verify_step_f_environment()
+        context = dict(context, isolated_step_f_verified=True)
     ledger_path = _notebook_ledger_path()
     estimate, input_tokens = _estimate_notebook_request(source)
     request_context = dict(context, estimated_usd=str(estimate), model="gpt-6-luna",
