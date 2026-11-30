@@ -1,28 +1,127 @@
 {% load static %}
 <!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入浴記録 | Project A</title></head>
-<body><main data-a1-voice-page="bath">
-  <p><a href="{% url 'bath-record-list' %}">本日の入浴一覧へ</a> · <a href="{% url 'staff-home' %}">職員ページへ</a></p>
-  <h1>入浴記録</h1><p>{{ plan.target_date|date:"Y年n月j日" }} · {{ plan.facility_user.full_name|default:"利用者未設定" }} · {{ plan.bath_slot.start_time|time:"H:i" }}〜{{ plan.bath_slot.end_time|time:"H:i" }}</p>
-  {% if message %}<p role="alert">{{ message }}</p>{% endif %}
-  {% if record %}
-    <dl><dt>入浴記録ID</dt><dd>{{ record.pk }}</dd><dt>No.10日別入浴予定ID</dt><dd>{{ plan.pk }}</dd><dt>対象利用者</dt><dd>{{ plan.facility_user.full_name }}</dd><dt>担当職員</dt><dd>{{ plan.assigned_staff.full_name|default:"未設定" }}</dd><dt>入浴枠</dt><dd>{{ plan.bath_slot.slot_number }}枠 · {{ plan.bath_slot.start_time|time:"H:i" }}〜{{ plan.bath_slot.end_time|time:"H:i" }}</dd><dt>実施状態</dt><dd>{{ record.implementation_status }}</dd><dt>実績時刻</dt><dd>{{ record.started_at|time:"H:i"|default:"－" }}〜{{ record.ended_at|time:"H:i"|default:"－" }}</dd><dt>未実施理由</dt><dd>{{ record.not_performed_reason|default:"－" }}</dd><dt>皮膚状態</dt><dd>{{ record.skin_status|default:"－" }}</dd><dt>特記事項</dt><dd>{{ record.special_note|default:"－" }}</dd><dt>記録職員</dt><dd>{{ record.recorded_by.full_name }}</dd><dt>確認状態</dt><dd>{{ record.confirmation_status }}{% if record.requires_review %}（要確認）{% endif %}</dd><dt>確認職員・日時</dt><dd>{{ record.confirmed_by.full_name|default:"－" }} · {{ record.confirmed_at|date:"Y-m-d H:i"|default:"－" }}</dd><dt>特記事項公開状態</dt><dd>{{ record.special_note_publish_status }}</dd><dt>確認コメント</dt><dd>{{ record.confirmation_comment|default:"－" }}（{{ record.confirmation_comment_publish_status }}）</dd></dl>
-    {% if can_create_photo %}<p><a href="{% url 'photo-list' %}?bathing_record_id={{ record.pk }}">入浴・皮膚状態写真を登録</a></p>{% endif %}
-    {% if bath_photos %}<h2>関連する入浴・皮膚状態写真</h2><ul>{% for photo in bath_photos %}<li><a href="{% url 'photo-image' photo.pk %}">写真 {{ photo.pk }}</a> · {{ photo.captured_at|date:"Y-m-d H:i"|default:"撮影日時未登録" }}</li>{% endfor %}</ul>{% endif %}
-  {% endif %}
+<html lang="ja">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>入浴記録 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-notebook/staff-notebook-theme.css' %}">
+  <link rel="stylesheet" href="{% static 'core/staff-bath/staff-bath-theme.css' %}">
+</head>
+<body class="staff-notebook bath-theme">
+<header class="bath-header">
+  <a class="bath-back" href="{% url 'bath-record-list' %}" aria-label="本日の入浴一覧へ戻る"><img src="{% static 'core/staff-bath/icons/back.svg' %}" alt=""></a>
+  <h1>入浴記録</h1>
+  <img class="bath-header-icon" src="{% static 'core/staff-bath/icons/bath.svg' %}" alt="">
+</header>
+<main class="bath-shell bath-detail-page" data-a1-voice-page="bath">
+  <nav class="bath-breadcrumb"><a href="{% url 'bath-record-list' %}">本日の入浴一覧</a><span aria-hidden="true">›</span><a href="{% url 'staff-home' %}">職員ページ</a></nav>
+  <section class="bath-context-card">
+    <div class="bath-context-user"><img src="{% static 'core/staff-bath/icons/person.svg' %}" alt=""><div><small>対象利用者</small><strong>{{ plan.facility_user.full_name|default:"利用者未設定" }}</strong></div></div>
+    <div class="bath-context-item"><img src="{% static 'core/staff-bath/icons/calendar.svg' %}" alt=""><div><small>対象日</small><strong>{{ plan.target_date|date:"Y年n月j日（D）" }}</strong></div></div>
+    <div class="bath-context-item"><img src="{% static 'core/staff-bath/icons/clock.svg' %}" alt=""><div><small>入浴予定</small><strong>{{ plan.bath_slot.start_time|time:"H:i" }}〜{{ plan.bath_slot.end_time|time:"H:i" }} · {{ plan.bath_slot.slot_number }}枠</strong></div></div>
+    <div class="bath-context-item"><img src="{% static 'core/staff-bath/icons/person.svg' %}" alt=""><div><small>担当職員</small><strong>{{ plan.assigned_staff.full_name|default:"未設定" }}</strong></div></div>
+  </section>
+
+  {% if message %}<p class="bath-message" role="alert">{{ message }}</p>{% endif %}
+
   {% if form and not record and permissions.create %}
-    <h2>新規登録</h2><p>特記事項の公開初期値は設定から自動適用されます。確認状態は未確認、確認コメントは非公開で作成されます。</p>
-    <form method="post">{% csrf_token %}<input type="hidden" name="action" value="create">{{ form.as_p }}<button type="submit">記録する</button></form>
-  {% elif form and can_correct %}
-    <h2>訂正</h2><form method="post">{% csrf_token %}<input type="hidden" name="action" value="edit">{{ form.as_p }}<button type="submit">訂正を保存</button></form>
+  <section class="bath-panel bath-entry-panel">
+    <div class="bath-section-title"><img src="{% static 'core/staff-bath/icons/bath.svg' %}" alt=""><div><h2>入浴を記録</h2><p>内容を確認して保存してください。</p></div></div>
+    <form method="post" class="bath-record-form" data-bath-form data-bath-new-entry>
+      {% csrf_token %}<input type="hidden" name="action" value="create">
+      <div class="bath-form-error" {% if not form.non_field_errors %}hidden{% endif %} role="alert">{{ form.non_field_errors }}</div>
+      <fieldset class="bath-fieldset bath-status-field">
+        <legend>実施状態 <span class="bath-required">必須</span></legend>
+        {% if form.implementation_status.errors %}<div class="bath-field-errors">{{ form.implementation_status.errors }}</div>{% endif %}
+        <div class="bath-choice-row" data-bath-status-choice>
+          {% for value, label in form.implementation_status.field.choices %}
+          <label class="bath-choice bath-choice-status {% if value == '実施' %}is-performed{% else %}is-not-performed{% endif %}"><input type="radio" name="implementation_status" value="{{ value }}" {% if form.implementation_status.value == value %}checked{% endif %}><span><img src="{% if value == '実施' %}{% static 'core/staff-bath/icons/bath.svg' %}{% else %}{% static 'core/staff-bath/icons/not-performed.svg' %}{% endif %}" alt="">{{ label }}</span></label>
+          {% endfor %}
+        </div>
+      </fieldset>
+
+      <div class="bath-entry-grid">
+        <section class="bath-input-card bath-time-group" data-bath-performed-group {% if form.started_at.errors or form.ended_at.errors %}data-has-errors="true"{% endif %}>
+          <h3><img src="{% static 'core/staff-bath/icons/clock.svg' %}" alt="">実施時刻 <span class="bath-required">実施の場合は必須</span></h3>
+          <div class="bath-time-row">
+            <label for="id_started_at">開始<input id="id_started_at" name="started_at" type="time" value="{{ form.started_at.value|default_if_none:'' }}" {% if form.started_at.errors %}aria-invalid="true"{% endif %}></label>
+            <span class="bath-time-separator" aria-hidden="true">〜</span>
+            <label for="id_ended_at">終了<input id="id_ended_at" name="ended_at" type="time" value="{{ form.ended_at.value|default_if_none:'' }}" {% if form.ended_at.errors %}aria-invalid="true"{% endif %}></label>
+          </div>
+          {% if form.started_at.errors %}<div class="bath-field-errors">{{ form.started_at.errors }}</div>{% endif %}{% if form.ended_at.errors %}<div class="bath-field-errors">{{ form.ended_at.errors }}</div>{% endif %}
+        </section>
+        <section class="bath-input-card bath-reason-group" data-bath-not-performed-group {% if form.not_performed_reason.errors %}data-has-errors="true"{% endif %}>
+          <div class="bath-input-heading-row"><h3><img src="{% static 'core/staff-bath/icons/not-performed.svg' %}" alt="">未実施理由 <span class="bath-required">未実施の場合は必須</span></h3><div data-bath-voice-slot="not-performed"></div></div>
+          <label class="bath-visually-hidden" for="id_not_performed_reason">未実施理由</label>
+          <textarea id="id_not_performed_reason" name="not_performed_reason" rows="2" {% if form.not_performed_reason.errors %}aria-invalid="true"{% endif %}>{{ form.not_performed_reason.value|default_if_none:'' }}</textarea>
+          {% if form.not_performed_reason.errors %}<div class="bath-field-errors">{{ form.not_performed_reason.errors }}</div>{% endif %}
+        </section>
+      </div>
+
+      <section class="bath-input-card bath-skin-group" data-bath-skin-group {% if form.skin_status.errors %}data-has-errors="true"{% endif %}>
+        <h3><img src="{% static 'core/staff-bath/icons/skin.svg' %}" alt="">皮膚状態 <small>任意</small></h3>
+        {% if form.skin_status.errors %}<div class="bath-field-errors">{{ form.skin_status.errors }}</div>{% endif %}
+        <div class="bath-choice-row bath-skin-choices">
+          {% for value, label in form.skin_status.field.choices %}
+          <label class="bath-choice bath-choice-skin"><input type="radio" name="skin_status" value="{{ value }}" {% if form.skin_status.value == value or not form.skin_status.value and value == '' %}checked{% endif %}><span>{% if value == '異常あり' %}<img src="{% static 'core/staff-bath/icons/abnormal.svg' %}" alt="">{% elif value == '異常なし' %}<img src="{% static 'core/staff-bath/icons/normal.svg' %}" alt="">{% else %}<img src="{% static 'core/staff-bath/icons/info.svg' %}" alt="">{% endif %}{{ label|default:"未選択" }}</span></label>
+          {% endfor %}
+        </div>
+        <p class="bath-field-help">異常ありを選ぶ場合は、特記事項も入力してください。</p>
+      </section>
+
+      <section class="bath-input-card bath-note-group" data-bath-note-group {% if form.special_note.errors %}data-has-errors="true"{% endif %}>
+        <div class="bath-input-heading-row"><label class="bath-field-heading" for="id_special_note"><img src="{% static 'core/staff-bath/icons/note.svg' %}" alt=""><span>特記事項</span><strong class="bath-required bath-note-required {% if form.skin_status.value == '異常あり' %}is-required{% endif %}" data-bath-note-requirement>{% if form.skin_status.value == '異常あり' %}必須{% else %}任意{% endif %}</strong></label><div data-bath-voice-slot="special-note"></div></div>
+        {% if form.special_note.errors %}<div class="bath-field-errors">{{ form.special_note.errors }}</div>{% endif %}
+        <textarea id="id_special_note" name="special_note" rows="2" placeholder="{% if form.skin_status.value == '異常あり' %}皮膚の状態などを入力してください{% else %}必要な場合に入力してください{% endif %}" {% if form.skin_status.value == '異常あり' %}required aria-required="true"{% endif %} {% if form.special_note.errors %}aria-invalid="true"{% endif %}>{{ form.special_note.value|default_if_none:'' }}</textarea>
+      </section>
+      <p class="bath-private-note"><img src="{% static 'core/staff-bath/icons/info.svg' %}" alt="">公開状態は既存の設定に従います。確認・公開は別の操作です。</p>
+      <button class="bath-button bath-button-primary bath-save-button" type="submit">入浴記録を保存する</button>
+    </form>
+  </section>
   {% endif %}
-  {% if record and permissions.confirm and record.confirmation_status == "未確認" %}
-    <h2>確認・確定</h2><form method="post">{% csrf_token %}<input type="hidden" name="action" value="confirm"><label>確認コメント（非公開）<textarea name="confirmation_comment" rows="2">{{ record.confirmation_comment }}</textarea></label><button type="submit">確認済みにする</button></form>
+
+  {% if record %}
+  <section class="bath-panel bath-existing-record">
+    <div class="bath-section-title"><img src="{% static 'core/staff-bath/icons/bath.svg' %}" alt=""><div><h2>入浴記録の詳細</h2><p>記録ID {{ record.pk }} · No.10日別入浴予定ID {{ plan.pk }}</p></div></div>
+    <dl class="bath-record-facts">
+      <div><dt>実施状態</dt><dd>{{ record.implementation_status }}</dd></div>
+      <div><dt>実績時刻</dt><dd>{{ record.started_at|time:"H:i"|default:"－" }}〜{{ record.ended_at|time:"H:i"|default:"－" }}</dd></div>
+      <div><dt>未実施理由</dt><dd>{{ record.not_performed_reason|default:"－" }}</dd></div>
+      <div><dt>皮膚状態</dt><dd>{{ record.skin_status|default:"－" }}</dd></div>
+      <div><dt>特記事項</dt><dd>{{ record.special_note|default:"－" }} <span class="bath-state-inline">{{ record.special_note_publish_status }}</span></dd></div>
+      <div><dt>記録職員</dt><dd>{{ record.recorded_by.full_name }}</dd></div>
+      <div><dt>確認状態</dt><dd>{{ record.confirmation_status }}{% if record.requires_review %} · 要確認{% endif %}</dd></div>
+      <div><dt>確認職員・日時</dt><dd>{{ record.confirmed_by.full_name|default:"－" }} · {{ record.confirmed_at|date:"Y-m-d H:i"|default:"－" }}</dd></div>
+      <div><dt>確認コメント</dt><dd>{{ record.confirmation_comment|default:"－" }} <span class="bath-state-inline">{{ record.confirmation_comment_publish_status }}</span></dd></div>
+    </dl>
+    {% if can_create_photo %}<a class="bath-button bath-button-secondary bath-photo-link" href="{% url 'photo-list' %}?bathing_record_id={{ record.pk }}"><img src="{% static 'core/staff-bath/icons/camera.svg' %}" alt="">入浴・皮膚状態写真を登録</a>{% endif %}
+    {% if bath_photos %}<section class="bath-photo-list"><h3><img src="{% static 'core/staff-bath/icons/camera.svg' %}" alt="">関連する入浴・皮膚状態写真</h3><ul>{% for photo in bath_photos %}<li><a href="{% url 'photo-image' photo.pk %}">写真 {{ photo.pk }}</a> · {{ photo.captured_at|date:"Y-m-d H:i"|default:"撮影日時未登録" }}</li>{% endfor %}</ul></section>{% endif %}
+  </section>
+
+  {% if form and can_correct %}
+  <section class="bath-panel bath-correction-panel">
+    <details class="bath-operation-details"><summary>入浴記録を訂正</summary>
+      <form method="post" class="bath-record-form" data-bath-form>
+        {% csrf_token %}<input type="hidden" name="action" value="edit"><div class="bath-form-error" {% if not form.non_field_errors %}hidden{% endif %} role="alert">{{ form.non_field_errors }}</div>
+        <fieldset class="bath-fieldset bath-status-field"><legend>実施状態 <span class="bath-required">必須</span></legend>{% if form.implementation_status.errors %}<div class="bath-field-errors">{{ form.implementation_status.errors }}</div>{% endif %}<div class="bath-choice-row" data-bath-status-choice>{% for value, label in form.implementation_status.field.choices %}<label class="bath-choice bath-choice-status {% if value == '実施' %}is-performed{% else %}is-not-performed{% endif %}"><input type="radio" name="implementation_status" value="{{ value }}" {% if form.implementation_status.value == value %}checked{% endif %}><span><img src="{% if value == '実施' %}{% static 'core/staff-bath/icons/bath.svg' %}{% else %}{% static 'core/staff-bath/icons/not-performed.svg' %}{% endif %}" alt="">{{ label }}</span></label>{% endfor %}</div></fieldset>
+        <div class="bath-entry-grid"><section class="bath-input-card bath-time-group" data-bath-performed-group {% if form.started_at.errors or form.ended_at.errors %}data-has-errors="true"{% endif %}><h3><img src="{% static 'core/staff-bath/icons/clock.svg' %}" alt="">実施時刻</h3><div class="bath-time-row"><label for="edit_started_at">開始<input id="edit_started_at" name="started_at" type="time" value="{{ form.started_at.value|time:'H:i'|default_if_none:'' }}" {% if form.started_at.errors %}aria-invalid="true"{% endif %}></label><span class="bath-time-separator">〜</span><label for="edit_ended_at">終了<input id="edit_ended_at" name="ended_at" type="time" value="{{ form.ended_at.value|time:'H:i'|default_if_none:'' }}" {% if form.ended_at.errors %}aria-invalid="true"{% endif %}></label></div>{% if form.started_at.errors %}<div class="bath-field-errors">{{ form.started_at.errors }}</div>{% endif %}{% if form.ended_at.errors %}<div class="bath-field-errors">{{ form.ended_at.errors }}</div>{% endif %}</section><section class="bath-input-card bath-reason-group" data-bath-not-performed-group {% if form.not_performed_reason.errors %}data-has-errors="true"{% endif %}><div class="bath-input-heading-row"><h3><img src="{% static 'core/staff-bath/icons/not-performed.svg' %}" alt="">未実施理由</h3><div data-bath-voice-slot="not-performed-edit"></div></div><label class="bath-visually-hidden" for="edit_not_performed_reason">未実施理由</label><textarea id="edit_not_performed_reason" name="not_performed_reason" rows="2">{{ form.not_performed_reason.value|default_if_none:'' }}</textarea>{% if form.not_performed_reason.errors %}<div class="bath-field-errors">{{ form.not_performed_reason.errors }}</div>{% endif %}</section></div>
+        <section class="bath-input-card bath-skin-group" {% if form.skin_status.errors %}data-has-errors="true"{% endif %}><h3><img src="{% static 'core/staff-bath/icons/skin.svg' %}" alt="">皮膚状態</h3>{% if form.skin_status.errors %}<div class="bath-field-errors">{{ form.skin_status.errors }}</div>{% endif %}<div class="bath-choice-row bath-skin-choices">{% for value, label in form.skin_status.field.choices %}<label class="bath-choice bath-choice-skin"><input type="radio" name="skin_status" value="{{ value }}" {% if form.skin_status.value == value or not form.skin_status.value and value == '' %}checked{% endif %}><span>{% if value == '異常あり' %}<img src="{% static 'core/staff-bath/icons/abnormal.svg' %}" alt="">{% elif value == '異常なし' %}<img src="{% static 'core/staff-bath/icons/normal.svg' %}" alt="">{% else %}<img src="{% static 'core/staff-bath/icons/info.svg' %}" alt="">{% endif %}{{ label|default:"未選択" }}</span></label>{% endfor %}</div></section>
+        <section class="bath-input-card bath-note-group" {% if form.special_note.errors %}data-has-errors="true"{% endif %}><div class="bath-input-heading-row"><label class="bath-field-heading" for="edit_special_note"><img src="{% static 'core/staff-bath/icons/note.svg' %}" alt=""><span>特記事項</span></label><div data-bath-voice-slot="special-note-edit"></div></div>{% if form.special_note.errors %}<div class="bath-field-errors">{{ form.special_note.errors }}</div>{% endif %}<textarea id="edit_special_note" name="special_note" rows="3">{{ form.special_note.value|default_if_none:'' }}</textarea></section>
+        <label class="bath-confirm-comment-label" for="edit_confirmation_comment">確認コメント（非公開）<textarea id="edit_confirmation_comment" name="confirmation_comment" rows="2">{{ form.confirmation_comment.value|default_if_none:'' }}</textarea></label>
+        <button class="bath-button bath-button-primary bath-save-button" type="submit">訂正を保存</button>
+      </form>
+    </details>
+  </section>
   {% endif %}
-  {% if record and permissions.publish %}
-    <h2>特記事項の公開状態</h2><form method="post">{% csrf_token %}<input type="hidden" name="action" value="publish">{{ publish_form.as_p }}<p>確認コメントは非公開固定です。</p><button type="submit">公開状態を保存</button></form>
+
+  {% if record and permissions.confirm and record.confirmation_status == "未確認" %}<section class="bath-panel bath-operation-panel"><details class="bath-operation-details"><summary>内容を確認・確定</summary><form method="post" class="bath-operation-form">{% csrf_token %}<input type="hidden" name="action" value="confirm"><label>確認コメント（非公開）<textarea name="confirmation_comment" rows="2">{{ record.confirmation_comment }}</textarea></label><button class="bath-button bath-button-primary" type="submit">確認済みにする</button></form></details></section>{% endif %}
+  {% if record and permissions.publish %}<section class="bath-panel bath-operation-panel"><details class="bath-operation-details"><summary>特記事項・確認コメントの公開設定</summary><form method="post" class="bath-operation-form">{% csrf_token %}<input type="hidden" name="action" value="publish">{{ publish_form.as_p }}<p>公開状態は各項目の既存権限と条件に従います。</p><button class="bath-button bath-button-primary" type="submit">公開状態を保存</button></form></details></section>{% endif %}
+  {% if record and permissions.delete %}<section class="bath-panel bath-delete-panel"><details class="bath-operation-details"><summary>誤記録を削除</summary><form method="post" class="bath-operation-form">{% csrf_token %}<input type="hidden" name="action" value="delete">{{ delete_form.as_p }}<button class="bath-button bath-button-danger" type="submit">理由を記録して削除</button></form></details></section>{% endif %}
   {% endif %}
-  {% if record and permissions.delete %}
-    <h2>誤記録の削除</h2><form method="post">{% csrf_token %}<input type="hidden" name="action" value="delete">{{ delete_form.as_p }}<button type="submit">理由を記録して削除</button></form>
-  {% endif %}
-</main><script src="{% static 'core/a1_voice_input.js' %}"></script></body></html>
+
+  <footer class="bath-footer-links"><a href="{% url 'bath-record-list' %}">本日の入浴一覧へ戻る</a></footer>
+</main>
+<script src="{% static 'core/a1_voice_input.js' %}"></script>
+<script src="{% static 'core/staff-bath/staff-bath.js' %}" defer></script>
+</body>
+</html>

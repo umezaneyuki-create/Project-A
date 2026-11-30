@@ -1,8 +1,8 @@
 """Transactional No.16/17 health measurement registration and history."""
 
 from dataclasses import dataclass
-from datetime import date
-from decimal import Decimal
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from uuid import uuid4
 
@@ -155,6 +155,24 @@ def register_health_measurement(request, facility_user_id, target_date, values, 
         raise HealthRecordOperationError("健康測定の重複防止に必要なDB機能を利用できません。")
     if not isinstance(target_date, date) or not any(values.get(name) is not None for name in MEASUREMENT_FIELDS):
         raise HealthRecordOperationError("健康測定内容を確認してください。")
+    for field_name, label, unit in (("weight", "体重", "kg"), ("height", "身長", "cm")):
+        value = values.get(field_name)
+        if value is None:
+            continue
+        try:
+            decimal_value = value if isinstance(value, Decimal) else Decimal(str(value))
+            valid_precision = decimal_value.is_finite() and decimal_value == decimal_value.quantize(Decimal("0.1"))
+        except (InvalidOperation, TypeError, ValueError):
+            valid_precision = False
+        if not valid_precision:
+            raise HealthRecordOperationError(f"{label}は0.1{unit}単位で入力してください。")
+    measured_at = values.get("measured_at")
+    if (
+        not isinstance(measured_at, datetime)
+        or timezone.is_naive(measured_at)
+        or timezone.localtime(measured_at).date() != target_date
+    ):
+        raise HealthRecordOperationError("測定日と対象日が一致していません。対象日を確認してください。")
     systolic, diastolic = values.get("systolic_blood_pressure"), values.get("diastolic_blood_pressure")
     if (systolic is None) != (diastolic is None):
         raise HealthRecordOperationError("血圧を記録する場合は、収縮期・拡張期の両方を入力してください。")

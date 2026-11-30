@@ -43,6 +43,21 @@ RECORD_TYPE_LABELS = {
     "insight_other": "気づき（その他）",
 }
 
+RECORD_SECTION_DEFINITIONS = (
+    ("health", "健康", ("health",)),
+    ("bath", "入浴", ("bath",)),
+    ("meal", "食事", ("meal",)),
+    ("water", "水分", ("water",)),
+    ("activity", "活動記録", ("activity", "observation")),
+    ("insight", "気づき", ("insight_health", "insight_meal", "insight_other")),
+)
+
+RECORD_SECTION_BY_TYPE = {
+    record_type: section_key
+    for section_key, _label, record_types in RECORD_SECTION_DEFINITIONS
+    for record_type in record_types
+}
+
 
 def has_a1_access(request):
     """Use the established A-1 entrance rule: any applicable A-1 operation."""
@@ -81,7 +96,7 @@ def available_record_types(permissions):
 
 
 def _entry(record_type, title, record, *, timestamp=None, timestamp_label="", detail_url="", details=None,
-           sort_time=None):
+           sort_time=None, display_title=None, display_kind=""):
     timestamp_text = ""
     if isinstance(timestamp, datetime):
         timestamp_text = timezone.localtime(timestamp).strftime("%Y-%m-%d %H:%M")
@@ -91,6 +106,9 @@ def _entry(record_type, title, record, *, timestamp=None, timestamp_label="", de
         "record_type": record_type,
         "record_type_label": RECORD_TYPE_LABELS[record_type],
         "title": title,
+        "display_title": display_title if display_title is not None else title,
+        "display_kind": display_kind,
+        "section_key": RECORD_SECTION_BY_TYPE[record_type],
         "record": record,
         "timestamp": timestamp,
         "timestamp_label": timestamp_label,
@@ -127,6 +145,7 @@ def _health_entries(user, target_date):
             "health", "健康記録（No.16 確定値）", health,
             timestamp_label="対象日", details=details,
             detail_url=f"/staff/facility-users/{user.pk}/health/?date={target_date.isoformat()}",
+            display_title="健康記録（確定値）", display_kind="health_confirmed",
         ))
 
     health_record = health
@@ -148,6 +167,7 @@ def _health_entries(user, target_date):
             sort_time=measurement.measured_at,
             details=details,
             detail_url=f"/staff/facility-users/{user.pk}/health/?date={target_date.isoformat()}",
+            display_title="健康測定履歴", display_kind="health_measurement",
         ))
     return rows
 
@@ -179,6 +199,7 @@ def _record_entries(request, user, target_date, permissions, record_type):
                 "bath", "入浴記録（No.18）", record, timestamp=event_time,
                 timestamp_label="実施開始時刻" if event_time else "", sort_time=sort_time,
                 details=details, detail_url=f"/staff/bath-records/{record.pk}/",
+                display_title="入浴記録",
             ))
 
     if permissions["meal"] and want("meal"):
@@ -198,6 +219,7 @@ def _record_entries(request, user, target_date, permissions, record_type):
                     ("確認コメント", record.confirmation_comment or None),
                     ("記録職員", record.recorder.full_name),
                 ],
+                display_title=record.meal_menu.get_meal_type_display(),
             ))
 
     if permissions["water"] and want("water"):
@@ -216,6 +238,7 @@ def _record_entries(request, user, target_date, permissions, record_type):
                     ("特記事項確認状態", record.note_confirmation_status),
                     ("記録職員", record.recorded_by.full_name),
                 ],
+                display_title="水分記録",
             ))
 
     if permissions["activity"] and want("activity"):
@@ -232,9 +255,11 @@ def _record_entries(request, user, target_date, permissions, record_type):
             entries.append(_entry(
                 "activity", f"活動記録（{activity_name}）", record,
                 timestamp=record.created_at, timestamp_label="登録日時", sort_time=record.created_at,
-                details=[("参加状態", record.attendance), ("活動内容補足", record.supplement or None),
+                details=[("活動名", activity_name), ("参加状態", record.attendance),
+                         ("活動内容補足", record.supplement if record.supplement and record.supplement.strip() else None),
                          ("登録職員", record.recorder.full_name)],
                 detail_url=f"/staff/activity-records/?date={target_date.isoformat()}&record_id={record.pk}",
+                display_title="活動記録",
             ))
 
     if permissions["observation"] and want("observation"):
@@ -253,6 +278,7 @@ def _record_entries(request, user, target_date, permissions, record_type):
                 details=[("記録区分", record.record_category), ("記録内容", record.content),
                          ("記録職員", record.recorder.full_name)],
                 detail_url=f"/staff/activity-observations/?date={target_date.isoformat()}&record_id={record.pk}",
+                display_title="活動観察",
             ))
 
     categories = permissions["insight_categories"]
@@ -274,6 +300,7 @@ def _record_entries(request, user, target_date, permissions, record_type):
                 details=[("記録内容", record.content), ("確認状態", record.confirmation_status),
                          ("記録職員", record.recorder.full_name)],
                 detail_url=f"/staff/insights/?date={target_date.isoformat()}&facility_user_id={user.pk}",
+                display_title=f"気づき（{record.record_category}）",
             ))
 
     # Entries with a known time are newest first. Untimed records stay grouped
@@ -282,6 +309,74 @@ def _record_entries(request, user, target_date, permissions, record_type):
                                    item["sort_time"] or datetime.min.replace(tzinfo=timezone.get_current_timezone()),
                                    item["record_type"], item["record"].pk), reverse=True)
     return entries
+
+
+def record_sections_for_display(entries, type_choices, record_type):
+    """Group already-authorized entries for display without querying records again."""
+    available_types = {key for key, _label in type_choices}
+    selected_types = available_types if record_type == "all" else {record_type}
+    sections = []
+    for section_key, label, section_types in RECORD_SECTION_DEFINITIONS:
+        visible_types = set(section_types) & selected_types & available_types
+        if section_key == "activity":
+            activity_visible = "activity" in visible_types
+            observation_visible = "observation" in selected_types & available_types
+            if not activity_visible and not observation_visible:
+                continue
+            activity_rows = [entry for entry in entries
+                             if entry["record_type"] == "activity" and activity_visible]
+            observation_rows = [entry for entry in entries
+                                if entry["record_type"] == "observation" and observation_visible]
+            # The existing queryset order is newest-first. Match only by the
+            # persisted foreign key, never by names, dates, or display text.
+            activity_by_id = {}
+            grouped_rows = []
+            for entry in activity_rows:
+                row = dict(entry)
+                row["observations"] = []
+                activity_by_id[entry["record"].pk] = row
+                grouped_rows.append(row)
+            standalone_observations = []
+            for entry in observation_rows:
+                parent_id = entry["record"].activity_record_id
+                parent = activity_by_id.get(parent_id) if activity_visible else None
+                observation = dict(entry)
+                observation["display_category"] = entry["record"].get_record_category_display()
+                observation["display_details"] = [
+                    (field, value) for field, value in entry["details"] if field != "記録区分"
+                ]
+                if parent is not None:
+                    parent["observations"].append(observation)
+                else:
+                    observation["display_title"] = observation["display_category"]
+                    observation["display_kind"] = "standalone_observation"
+                    observation["observations"] = []
+                    standalone_observations.append(observation)
+            # An observation may be visible while its parent is outside the
+            # selected result set. Keep the observation visible without leaking
+            # any parent fields or identifiers.
+            rows = grouped_rows + standalone_observations
+            section_label = label if activity_visible else "活動観察"
+            sections.append({
+                "key": section_key,
+                "label": section_label,
+                "entries": rows,
+                "has_records": bool(rows),
+            })
+            continue
+        if not visible_types:
+            continue
+        rows = [entry for entry in entries if entry["record_type"] in visible_types]
+        if section_key == "health":
+            # The confirmed No.16 snapshot precedes the already newest-first No.17 history.
+            rows.sort(key=lambda entry: entry.get("display_kind") != "health_confirmed")
+        sections.append({
+            "key": section_key,
+            "label": label,
+            "entries": rows,
+            "has_records": bool(rows),
+        })
+    return sections
 
 
 def a1_user_records_context(request, *, facility_user_id=None, target_date=None, record_type="all"):
@@ -302,6 +397,8 @@ def a1_user_records_context(request, *, facility_user_id=None, target_date=None,
     users = FacilityUser.objects.only("pk", "full_name", "name_kana").order_by("name_kana", "full_name", "pk")
     selected_user = get_object_or_404(users, pk=facility_user_id) if facility_user_id else None
     entries = _record_entries(request, selected_user, target_date, permissions, record_type) if selected_user else []
+    record_sections = (record_sections_for_display(entries, type_choices, record_type)
+                       if selected_user else [])
     return {
         "users": users,
         "selected_user": selected_user,
@@ -309,6 +406,7 @@ def a1_user_records_context(request, *, facility_user_id=None, target_date=None,
         "record_type": record_type,
         "type_choices": type_choices,
         "entries": entries,
+        "record_sections": record_sections,
         "timed_entries": [entry for entry in entries if entry["timestamp"] is not None],
         "untimed_entries": [entry for entry in entries if entry["timestamp"] is None],
         "has_search": bool(selected_user),

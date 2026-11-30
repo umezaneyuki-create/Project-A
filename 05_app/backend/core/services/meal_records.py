@@ -372,9 +372,10 @@ def _require_notebook_impact_clear(record):
     )
 
 
-def list_meal_record_rows(target_date, *, include_records):
+def list_meal_record_rows(target_date, *, include_records, facility_users=None):
     menus = list(MealMenu.objects.filter(target_date=target_date).order_by("meal_type", "pk"))
-    users = list(FacilityUser.objects.all().order_by("name_kana", "full_name", "pk"))
+    users = (list(facility_users) if facility_users is not None
+             else list(FacilityUser.objects.all().order_by("name_kana", "full_name", "pk")))
     users = [u for u in users if derive_facility_user_status(u, target_date) == "利用中"]
     rows = []
     for menu in menus:

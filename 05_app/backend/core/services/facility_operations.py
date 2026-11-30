@@ -112,8 +112,27 @@ def register_weekly_plan(request, facility_user, values, *, initial_only=False):
                            before=None, after={"facility_user_id": facility_user.pk, "effective_date": effective_date.isoformat(), **payload}, actor=actor)
             # No.37 confirmation, affected No.9 transitions, and their No.29 rows
             # share this transaction and the already-held No.4 row lock.
-            from core.services.visit_schedule import recheck_after_weekly_plan_registration
+            from core.services.visit_schedule import (
+                VisitScheduleOperationError,
+                assert_insights_remain_visit_days,
+                recheck_after_weekly_plan_registration,
+            )
             recheck_after_weekly_plan_registration(facility_user, obj)
+            next_weekly = WeeklyPlanVersion.objects.filter(
+                facility_user=facility_user,
+                version_status=WeeklyPlanVersion.VersionStatus.REGISTERED,
+                effective_date__gt=obj.effective_date,
+            ).exclude(pk=obj.pk).order_by("effective_date", "pk").first()
+            affected_insight_dates = {
+                timezone.localdate(record.created_at)
+                for record in OtherRecord.objects.filter(facility_user=facility_user).only("created_at")
+                if timezone.localdate(record.created_at) >= obj.effective_date
+                and (next_weekly is None or timezone.localdate(record.created_at) < next_weekly.effective_date)
+            }
+            try:
+                assert_insights_remain_visit_days(facility_user, affected_insight_dates)
+            except VisitScheduleOperationError as exc:
+                raise FacilityOperationError(str(exc)) from exc
             return obj
     except IntegrityError as exc:
         raise FacilityOperationError("同じ利用者・適用開始日の登録済み設定版が存在します。") from exc

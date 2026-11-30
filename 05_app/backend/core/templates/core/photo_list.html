@@ -1,103 +1,118 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>写真管理 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-photo/staff-photo-theme.css' %}?v=1.1">
+  <script src="{% static 'core/staff-photo/staff-photo.js' %}?v=1.1" defer></script>
 </head>
-<body>
-  <main>
-    <p><a href="{% url 'today-facility-users' %}">本日の利用者一覧へ戻る</a></p>
-    <h1>写真管理</h1>
-    {% if message %}<p role="status">{{ message }}</p>{% endif %}
-    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
+<body class="ph-body" data-candidate-url="{% url 'photo-list' %}">
+  <div class="ph-page">
+    <header class="ph-header">
+      <a class="ph-back" href="{% url 'today-facility-users' %}" aria-label="本日の利用者一覧へ戻る"><img src="{% static 'core/staff-photo/icons/back.svg' %}" alt=""></a>
+      <h1>写真管理</h1>
+    </header>
 
-    {% if permissions.create %}
-      <section aria-labelledby="photo-create-heading">
-        <h2 id="photo-create-heading">一般写真を登録</h2>
-        <p>登録した写真は職員向けの非公開領域に保存されます。</p>
-        <form method="post" enctype="multipart/form-data">
-          {% csrf_token %}
-          <input type="hidden" name="action" value="create">
-          <input type="hidden" name="operation_token" value="{{ create_token }}">
-          {{ create_form.non_field_errors }}
-          {% for field in create_form %}<p>{{ field.label_tag }} {{ field }} {{ field.errors }}</p>{% endfor %}
-          <button type="submit">写真を登録</button>
+    <main class="ph-content">
+      {% if message %}<p class="ph-message" role="status">{{ message }}</p>{% endif %}
+      {% if error %}<p class="ph-error" role="alert">{{ error }}</p>{% endif %}
+
+      {% if fixed_user %}
+        <div class="ph-fixed-note"><img src="{% static 'core/staff-photo/icons/user.svg' %}" alt=""><span>対象利用者：<strong>{{ fixed_user.full_name }}</strong><br>写真の対象日と利用者を確認して登録してください。</span><a class="ph-button ph-button--quiet" href="{% url 'today-facility-users' %}">選び直す</a></div>
+      {% elif bathing_record %}
+        <div class="ph-fixed-note"><img src="{% static 'core/staff-photo/icons/bath.svg' %}" alt=""><span>入浴記録に紐づく写真<br><strong>{{ bathing_record.bath_plan.facility_user.full_name }}・{{ bathing_record.bath_plan.target_date|date:'Y年n月j日' }}</strong></span></div>
+      {% endif %}
+
+      <section class="ph-toolbar" aria-label="写真の絞り込み">
+        <form method="get" class="ph-filters">
+          {% if fixed_user %}<input type="hidden" name="facility_user_id" value="{{ fixed_user.pk }}">{% endif %}
+          {% if bathing_record %}<input type="hidden" name="bathing_record_id" value="{{ bathing_record.pk }}">{% endif %}
+          <label class="ph-filter-field"><span>対象日</span><input type="date" name="date" value="{% if selected_date != 'all' %}{{ selected_date }}{% endif %}" data-photo-date-filter></label>
+          <a class="ph-button ph-button--quiet ph-all-dates" href="{{ all_dates_url }}">全期間</a>
+          <label class="ph-filter-field ph-search"><span>氏名・内部コメント</span><input type="search" name="q" value="{{ search_query }}" placeholder="キーワードで検索"></label>
+          <label class="ph-filter-field"><span>タグ状態</span><select name="tag"><option value="all" {% if tag_filter == 'all' %}selected{% endif %}>すべて</option><option value="tagged" {% if tag_filter == 'tagged' %}selected{% endif %}>タグあり</option><option value="untagged" {% if tag_filter == 'untagged' %}selected{% endif %}>タグなし</option></select></label>
+          <button class="ph-button ph-button--outline" type="submit"><img src="{% static 'core/staff-photo/icons/search.svg' %}" alt="">検索</button>
         </form>
+        <div class="ph-toolbar-bottom"><p class="ph-count">{% if permissions.view %}<strong>{{ visible_count }}</strong> 枚{% else %}写真一覧の閲覧権限がありません{% endif %}</p>
+          {% if permissions.create %}<button class="ph-button ph-button--primary" type="button" data-open-dialog="photo-create-dialog"><img src="{% static 'core/staff-photo/icons/plus.svg' %}" alt="">写真を登録</button>{% endif %}
+        </div>
       </section>
-    {% endif %}
 
-    {% if permissions.view %}
-      <section aria-labelledby="photo-list-heading">
-        <h2 id="photo-list-heading">登録済み写真</h2>
-        {% if photos %}
+      {% if permissions.view %}
+        <section class="ph-gallery" aria-label="写真一覧">
           {% for item in photos %}
-            <article id="photo-{{ item.record.pk }}">
-              <h3>写真 {{ item.record.pk }}（{{ item.record.photo_category }}）</h3>
-              <p>登録職員：{{ item.record.recorder.full_name }}</p>
-              <p>撮影日時：{% if item.record.captured_at %}{{ item.record.captured_at|date:"Y-m-d H:i" }}{% else %}未登録{% endif %}</p>
-              <p>登録日時：{{ item.record.created_at|date:"Y-m-d H:i" }}</p>
-              <img src="{{ item.image_url }}" alt="写真 {{ item.record.pk }}" style="max-width: min(100%, 36rem); height: auto">
-              <p>内部コメント：{{ item.record.comment|default:"（なし）" }}</p>
-              <p>関連利用者：</p>
-              {% if item.tags %}
-                <ul>
-                  {% for tag in item.tags %}
-                    <li>{{ tag.facility_user.full_name }}
-                      {% if permissions.edit %}
-                        <form method="post">
-                          {% csrf_token %}
-                          <input type="hidden" name="action" value="tag_remove">
-                          <input type="hidden" name="photo_id" value="{{ item.record.pk }}">
-                          <input type="hidden" name="tag_id" value="{{ tag.relation.pk }}">
-                          <input type="hidden" name="operation_token" value="{{ tag.token }}">
-                          <button type="submit">この利用者タグを解除</button>
-                        </form>
-                      {% endif %}
-                    </li>
-                  {% endfor %}
-                </ul>
-              {% else %}<p>タグなし</p>{% endif %}
-              {% if permissions.edit %}
-                <form method="post">
-                  {% csrf_token %}
-                  <input type="hidden" name="action" value="comment">
-                  <input type="hidden" name="photo_id" value="{{ item.record.pk }}">
-                  <input type="hidden" name="operation_token" value="{{ item.comment_token }}">
-                  <label>内部コメント {{ item.comment_form.comment }}</label>
-                  <button type="submit">コメントを保存</button>
-                </form>
-                <form method="post">
-                  {% csrf_token %}
-                  <input type="hidden" name="action" value="tag_add">
-                  <input type="hidden" name="photo_id" value="{{ item.record.pk }}">
-                  <input type="hidden" name="operation_token" value="{{ item.tag_add_token }}">
-                  {{ tag_form.facility_user.label_tag }} {{ tag_form.facility_user }}
-                  <button type="submit">利用者タグを追加</button>
-                </form>
-              {% endif %}
-              {% if permissions.delete %}
-                <details>
-                  <summary>この写真を例外削除</summary>
-                  <p>対象写真：{{ item.record.pk }}／関連利用者：{{ item.tags|length }}名</p>
-                  <form method="post">
-                    {% csrf_token %}
-                    <input type="hidden" name="action" value="delete">
-                    <input type="hidden" name="photo_id" value="{{ item.record.pk }}">
-                    <input type="hidden" name="operation_token" value="{{ item.delete_token }}">
-                    {{ delete_form.reason.label_tag }} {{ delete_form.reason }}
-                    {{ delete_form.confirm_delete }} {{ delete_form.confirm_delete.label_tag }}
-                    <button type="submit">写真1件を削除</button>
-                  </form>
-                </details>
-              {% endif %}
+            <article class="ph-card" id="photo-{{ item.record.pk }}">
+              <button class="ph-thumb-button" type="button" data-open-dialog="photo-detail-{{ item.record.pk }}" aria-label="写真{{ item.record.pk }}の詳細を表示">
+                <img class="ph-thumb" src="{{ item.image_url }}" alt="写真{{ item.record.pk }}" loading="lazy" data-fallback-src="{% static 'core/staff-photo/icons/image.svg' %}">
+                <span class="ph-expand"><img src="{% static 'core/staff-photo/icons/expand.svg' %}" alt=""></span>
+              </button>
+              <div class="ph-card-body">
+                <div class="ph-card-heading"><span class="ph-category"><img src="{% if item.record.photo_category == '入浴・皮膚状態写真' %}{% static 'core/staff-photo/icons/bath.svg' %}{% else %}{% static 'core/staff-photo/icons/image.svg' %}{% endif %}" alt="">{{ item.record.photo_category }}</span><span class="ph-tag-state {% if item.related_count %}is-tagged{% endif %}"><img src="{% static 'core/staff-photo/icons/tag.svg' %}" alt="">{% if item.related_count %}{{ item.related_count }}名{% else %}タグなし{% endif %}</span></div>
+                <p class="ph-card-date"><img src="{% static 'core/staff-photo/icons/calendar.svg' %}" alt=""><time datetime="{{ item.target_date|date:'Y-m-d' }}">{{ item.target_date|date:'Y年n月j日' }}</time>{% if item.capture_time_known %}<span>{{ item.record.captured_at|date:'H:i' }}</span>{% else %}<span class="ph-muted">撮影日時未記録</span>{% endif %}</p>
+                <div class="ph-card-tags" aria-label="関連利用者">{% if item.related_count %}{% for tag in item.preview_tags %}<span class="ph-user-tag">{{ tag.user.full_name }}</span>{% endfor %}{% if item.tag_remainder_count %}<span class="ph-user-tag ph-user-tag--more">ほか{{ item.tag_remainder_count }}名</span>{% endif %}{% else %}<span class="ph-muted">未タグ付け</span>{% endif %}</div>
+                {% if item.record.comment %}<p class="ph-card-comment">{{ item.record.comment|truncatechars:70 }}</p>{% endif %}
+                <button type="button" class="ph-button ph-button--quiet ph-detail-button" data-open-dialog="photo-detail-{{ item.record.pk }}">詳細を見る</button>
+              </div>
             </article>
-          {% endfor %}
-        {% else %}<p>参照可能な写真はありません。</p>{% endif %}
-      </section>
-    {% else %}
-      <p>写真一覧の参照権限がないため、登録済み写真は表示されません。</p>
-    {% endif %}
-  </main>
+
+            <dialog class="ph-dialog" id="photo-detail-{{ item.record.pk }}" aria-labelledby="photo-detail-title-{{ item.record.pk }}">
+              <div class="ph-dialog-head"><h2 id="photo-detail-title-{{ item.record.pk }}">写真の詳細</h2><button type="button" class="ph-icon-button" data-close-dialog aria-label="閉じる"><img src="{% static 'core/staff-photo/icons/close.svg' %}" alt=""></button></div>
+              <div class="ph-dialog-body">
+                <img class="ph-original" src="{{ item.image_url }}" alt="写真{{ item.record.pk }}" data-fallback-src="{% static 'core/staff-photo/icons/image.svg' %}">
+                <dl class="ph-meta"><div><dt>写真区分</dt><dd>{{ item.record.photo_category }}</dd></div><div><dt>写真対象日</dt><dd>{{ item.target_date|date:'Y年n月j日' }}{% if item.capture_time_known %} {{ item.record.captured_at|date:'H:i' }}{% else %}（撮影日時未記録）{% endif %}</dd></div><div><dt>登録日時</dt><dd>{{ item.record.created_at|date:'Y年n月j日 H:i' }}</dd></div><div><dt>登録職員</dt><dd>{{ item.record.recorder.full_name }}</dd></div>{% if item.record.bathing_record_id %}<div><dt>入浴記録</dt><dd>No.18 ID {{ item.record.bathing_record_id }}</dd></div>{% endif %}</dl>
+                <section class="ph-detail-section" data-photo-tag-section>
+                  <div class="ph-tag-toolbar"><div><h3>関連利用者</h3><span class="ph-tag-count">{{ item.related_count }}名</span></div>{% if permissions.edit and item.can_remove_tags %}<button type="button" class="ph-button ph-button--danger-quiet" data-start-tag-removal>タグ解除</button>{% endif %}</div>
+                  <p class="ph-tag-instruction" data-tag-instruction hidden>解除する利用者のタグを選択してください。</p>
+                  <p class="ph-unsaved-warning" data-unsaved-comment-warning hidden>内部コメントに未保存の変更があります。先にコメントを保存してください。</p>
+                  {% if item.tags %}<ul class="ph-user-tag-list" data-user-tag-list>{% for tag in item.tags %}<li>
+                    {% if tag.can_remove %}<button type="button" class="ph-user-tag ph-user-tag--selectable" disabled aria-pressed="false" data-tag-select data-photo-id="{{ item.record.pk }}" data-tag-id="{{ tag.relation.pk }}" data-tag-token="{{ tag.token }}" data-tag-name="{{ tag.user.full_name }}"><span>{{ tag.user.full_name }}</span><span class="ph-tag-remove-mark" aria-hidden="true">×</span></button>
+                    {% else %}<span class="ph-user-tag" aria-disabled="true">{{ tag.user.full_name }}</span>{% endif %}
+                  </li>{% endfor %}</ul>{% else %}<p>まだ利用者タグはありません。</p>{% endif %}
+                  {% if permissions.edit and item.has_published_no27 %}<p class="ph-muted">公開中の連絡帳写真があるため、タグ解除はできません。既存の公開操作で非公開にしてください。</p>{% endif %}
+                  {% if permissions.edit and item.can_add_tag %}<form method="post" class="ph-inline-form" action="{{ return_to }}">{% csrf_token %}<input type="hidden" name="action" value="tag_add"><input type="hidden" name="photo_id" value="{{ item.record.pk }}"><input type="hidden" name="operation_token" value="{{ item.tag_add_token }}">{{ item.tag_form.facility_user }}<button class="ph-button ph-button--outline" type="submit">利用者タグを追加</button></form>{% elif permissions.edit %}<p class="ph-muted">この写真の対象日に来所予定の追加候補はいません。</p>{% endif %}
+                </section>
+                {% if permissions.edit %}<section class="ph-detail-section"><h3>施設内部用コメント</h3><form method="post" action="{{ return_to }}" data-comment-form>{% csrf_token %}<input type="hidden" name="action" value="comment"><input type="hidden" name="photo_id" value="{{ item.record.pk }}"><input type="hidden" name="operation_token" value="{{ item.comment_token }}"><label class="ph-field">内部コメント{{ item.comment_form.comment }}</label><button class="ph-button ph-button--primary" type="submit">コメントを保存</button></form></section>{% elif item.record.comment %}<section class="ph-detail-section"><h3>施設内部用コメント</h3><p>{{ item.record.comment }}</p></section>{% endif %}
+                {% if permissions.delete %}<details class="ph-delete"><summary>誤登録として削除</summary><p>写真ID {{ item.record.pk }} と関連利用者{{ item.tags|length }}名への影響を確認してください。No.18・連絡帳やほかの写真は変更されません。</p><form method="post" action="{{ return_to }}">{% csrf_token %}<input type="hidden" name="action" value="delete"><input type="hidden" name="photo_id" value="{{ item.record.pk }}"><input type="hidden" name="operation_token" value="{{ item.delete_token }}">{{ delete_form.reason.label_tag }}{{ delete_form.reason }}<label class="ph-check">{{ delete_form.confirm_delete }}{{ delete_form.confirm_delete.label }}</label><button class="ph-button ph-button--danger" type="submit"><img src="{% static 'core/staff-photo/icons/trash.svg' %}" alt="">写真を削除</button></form></details>{% endif %}
+              </div>
+            </dialog>
+          {% empty %}<div class="ph-empty"><img src="{% static 'core/staff-photo/icons/image.svg' %}" alt=""><h2>写真がありません</h2><p>対象日や検索条件を変えるか、新しい写真を登録してください。</p></div>{% endfor %}
+        </section>
+      {% else %}<div class="ph-empty"><h2>写真一覧を表示できません</h2><p>写真閲覧権限がないため、登録済み写真・タグ・件数・内部コメントは表示していません。</p></div>{% endif %}
+    </main>
+  </div>
+
+  {% if permissions.edit %}
+    <dialog class="ph-dialog ph-confirm-dialog" id="tag-removal-dialog" aria-labelledby="tag-removal-title">
+      <div class="ph-dialog-head"><h2 id="tag-removal-title">タグ解除の確認</h2><button type="button" class="ph-icon-button" data-close-dialog aria-label="閉じる"><img src="{% static 'core/staff-photo/icons/close.svg' %}" alt=""></button></div>
+      <div class="ph-dialog-body"><p class="ph-confirm-target"><strong data-removal-name></strong></p><p>この利用者と写真の関連付けを解除しますか？ 写真本体や他の利用者のタグは削除されません。</p>
+        <form method="post" action="{{ return_to }}" data-tag-remove-form>{% csrf_token %}<input type="hidden" name="action" value="tag_remove"><input type="hidden" name="photo_id" value=""><input type="hidden" name="tag_id" value=""><input type="hidden" name="operation_token" value=""><div class="ph-dialog-actions"><button class="ph-button ph-button--danger" type="submit">解除</button><button class="ph-button ph-button--quiet" type="button" data-close-dialog>キャンセル</button></div></form>
+      </div>
+    </dialog>
+  {% endif %}
+
+  {% if permissions.create %}
+    <dialog class="ph-dialog ph-create-dialog" id="photo-create-dialog" aria-labelledby="photo-create-title" {% if open_create_modal %}open{% endif %}>
+      <div class="ph-dialog-head"><div><p class="ph-eyebrow">撮影後に整理できます</p><h2 id="photo-create-title">写真を登録</h2></div><button type="button" class="ph-icon-button" data-close-dialog aria-label="閉じる"><img src="{% static 'core/staff-photo/icons/close.svg' %}" alt=""></button></div>
+      <div class="ph-dialog-body">
+        <form method="post" enctype="multipart/form-data" action="{{ return_to }}" data-photo-create-form data-candidate-date="{{ photo_target_date|date:'Y-m-d' }}" data-candidate-url="{% url 'photo-list' %}">
+          {% csrf_token %}<input type="hidden" name="action" value="create"><input type="hidden" name="operation_token" value="{{ create_token }}">{% if alternate_token %}<input type="hidden" name="alternate_operation_token" value="{{ alternate_token }}">{% endif %}
+          {% if create_form.non_field_errors %}<div class="ph-form-errors" role="alert">{{ create_form.non_field_errors }}{% if fixed_user %}<p>写真ファイルは再選択してください。</p>{% endif %}</div>{% endif %}
+          {% if fixed_user %}<input type="hidden" name="photo_category" value="一般写真"><input type="hidden" name="facility_users" value="">{% elif bathing_record %}<input type="hidden" name="photo_category" value="入浴・皮膚状態写真"><input type="hidden" name="bathing_record" value="{{ bathing_record.pk }}">{% endif %}
+          <div class="ph-preview-empty" data-preview-empty><img src="{% static 'core/staff-photo/icons/image.svg' %}" alt=""><span>写真を撮影・選択してください</span></div>
+          <div class="ph-file-actions"><button type="button" class="ph-button ph-button--primary" data-pick-camera><img src="{% static 'core/staff-photo/icons/camera.svg' %}" alt="">カメラで撮る</button><button type="button" class="ph-button ph-button--outline" data-pick-file><img src="{% static 'core/staff-photo/icons/image.svg' %}" alt="">写真を選ぶ</button></div>
+          <input class="ph-picker" type="file" accept="image/jpeg,image/png" capture="environment" data-photo-picker="camera" tabindex="-1" aria-hidden="true"><input class="ph-picker" type="file" accept="image/jpeg,image/png" data-photo-picker="file" tabindex="-1" aria-hidden="true">
+          <input class="ph-upload-value" type="file" name="photo_file" id="id_photo_file" accept="image/jpeg,image/png">{{ create_form.photo_file.errors }}
+          <div class="ph-preview" data-photo-preview hidden><img data-preview-image alt="選択した写真のプレビュー"><button type="button" class="ph-button ph-button--quiet" data-clear-preview hidden>選択を取り消す</button></div>
+          <p class="ph-help">JPEGまたはPNG、10MB以下。写真を選んだあと「保存する」を押すまで登録されません。</p>
+          {% if not fixed_user and not bathing_record %}<div class="ph-current-category">写真区分：<strong data-current-category>一般写真</strong></div>{% endif %}
+          {% if fixed_user %}<p class="ph-fixed-target"><img src="{% static 'core/staff-photo/icons/user.svg' %}" alt="">必須タグ：{{ fixed_user.full_name }}</p>{% endif %}
+          {% if not fixed_user %}<details class="ph-optional" data-photo-optional><summary>詳細入力・タグ付け</summary><div class="ph-field"><label for="id_photo_category">写真区分</label>{{ create_form.photo_category }}{{ create_form.photo_category.errors }}</div><div class="ph-field" data-bath-select hidden><label for="id_bathing_record">入浴記録</label>{{ create_form.bathing_record }}{{ create_form.bathing_record.errors }}</div><div class="ph-field"><label for="id_captured_at">撮影日時（任意）</label>{{ create_form.captured_at }}{{ create_form.captured_at.errors }}<small>未入力の場合は写真登録日時を対象日として候補を確認します。</small></div><fieldset class="ph-field"><legend>関連利用者（対象日の来所予定者）</legend><p class="ph-help">候補は写真の対象日（撮影日時の日本時間日付）で絞り込みます。</p><div class="ph-user-choices" data-user-candidates>{{ create_form.facility_users }}</div><p class="ph-help" data-candidate-status aria-live="polite"></p></fieldset><div class="ph-field"><label for="id_comment">施設内部用コメント（任意）</label>{{ create_form.comment }}{{ create_form.comment.errors }}</div></details>{% endif %}
+          <div class="ph-dialog-actions"><button class="ph-button ph-button--primary ph-save" type="submit"><img src="{% static 'core/staff-photo/icons/check.svg' %}" alt="">保存する</button><button class="ph-button ph-button--quiet" type="button" data-close-dialog>キャンセル</button></div>
+        </form>
+      </div>
+    </dialog>
+  {% endif %}
 </body>
 </html>

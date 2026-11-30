@@ -26,6 +26,8 @@ from core.services.notebooks import (
     remove_private_relations_for_photo,
 )
 from core.services.staff_permissions import has_staff_permission
+from core.services.facility_user_management import derive_facility_user_status
+from core.services.visit_schedule import derive_daily_visit
 
 
 PHOTO_ENTITY = "No.24"
@@ -138,9 +140,47 @@ def _nonce_seen(nonce):
     return OperationHistory.objects.filter(change_details__request_nonce=nonce).exists()
 
 
-def issue_photo_create_token(*, actor_id):
-    return signing.dumps({"actor_id": int(actor_id), "operation": "create", "nonce": uuid4().hex},
+def issue_photo_create_token(*, actor_id, mode=None, facility_user_id=None, target_date=None,
+                             bathing_record_id=None):
+    payload = {"actor_id": int(actor_id), "operation": "create", "nonce": uuid4().hex}
+    if mode is not None:
+        if mode not in {"normal", "individual", "bath"}:
+            raise ValueError("Unsupported photo creation mode")
+        payload["mode"] = mode
+        if mode == "individual":
+            if facility_user_id is None or target_date is None:
+                raise ValueError("Individual photo requires a user and date")
+            payload.update(facility_user_id=int(facility_user_id), target_date=target_date.isoformat())
+        elif mode == "bath" and bathing_record_id is not None:
+            if target_date is None:
+                raise ValueError("A fixed bath photo requires a target date")
+            payload.update(bathing_record_id=int(bathing_record_id), target_date=target_date.isoformat())
+    return signing.dumps(payload,
                          salt=PHOTO_TOKEN_SALT)
+
+
+def photo_target_date(*, captured_at=None, created_at=None):
+    """Use the recorded capture time, falling back to the persisted creation time, in local time."""
+    value = captured_at or created_at or timezone.now()
+    return timezone.localdate(value)
+
+
+def photo_tag_candidates(target_date, *, exclude_ids=()):
+    """Return only in-service users whose derived visit status permits that photo day."""
+    excluded = {int(value) for value in exclude_ids}
+    candidates = []
+    users = FacilityUser.objects.order_by("name_kana", "full_name", "pk")
+    for user in users.iterator():
+        if user.pk in excluded or derive_facility_user_status(user, target_date) != "利用中":
+            continue
+        if derive_daily_visit(user, target_date).status in {"基本利用", "追加利用"}:
+            candidates.append(user)
+    return candidates
+
+
+def is_photo_tag_candidate(user, target_date):
+    return (derive_facility_user_status(user, target_date) == "利用中"
+            and derive_daily_visit(user, target_date).status in {"基本利用", "追加利用"})
 
 
 def issue_photo_token(*, actor_id, photo, operation, tag_id=None):
@@ -195,10 +235,28 @@ def _validate_image(uploaded):
 
 
 def create_photo(request, *, token, uploaded, facility_users, comment="", captured_at=None,
-                 photo_category=Photo.Category.GENERAL, bathing_record_id=None):
+                 photo_category=Photo.Category.GENERAL, bathing_record_id=None,
+                 expected_mode=None, expected_facility_user_id=None,
+                 expected_bathing_record_id=None):
     _require_postgres()
     _require(request, "create")
     payload = _decode(request, token, "create")
+    mode = payload.get("mode")
+    if expected_mode is not None and mode != expected_mode:
+        raise PhotoOperationError("写真登録の操作内容を確認できません。対象を選び直してください。")
+    if mode == "individual":
+        if (expected_mode != "individual" or payload.get("target_date") != timezone.localdate().isoformat()
+                or payload.get("facility_user_id") != expected_facility_user_id
+                or bathing_record_id is not None or photo_category != Photo.Category.GENERAL):
+            raise PhotoOperationError("対象利用者または登録条件を確認できません。")
+    elif mode == "normal" and (bathing_record_id is not None or photo_category != Photo.Category.GENERAL):
+        raise PhotoOperationError("写真登録の操作内容を確認できません。")
+    elif mode == "bath" and (bathing_record_id is None or photo_category != Photo.Category.BATHING_SKIN):
+        raise PhotoOperationError("写真登録の操作内容を確認できません。")
+    elif mode == "bath" and payload.get("bathing_record_id") is not None and (
+            payload.get("bathing_record_id") != bathing_record_id
+            or expected_bathing_record_id != bathing_record_id):
+        raise PhotoOperationError("対象の入浴記録が固定条件と異なります。")
     extension = _validate_image(uploaded)
     selected_users = list(facility_users)
     facility_user_ids = sorted({int(user.pk) for user in selected_users})
@@ -212,7 +270,7 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
     photo = None
     try:
         with transaction.atomic():
-            photo_date = timezone.localdate(captured_at) if captured_at is not None else timezone.localdate()
+            photo_date = photo_target_date(captured_at=captured_at)
             lock_notebook_publication_day(photo_date)
             actor = _actor(request, "create")
             _lock("photo-request:" + payload["nonce"])
@@ -236,12 +294,25 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
                 if parent_user_id not in facility_user_ids:
                     facility_user_ids.append(parent_user_id)
                     facility_user_ids.sort()
+                if payload.get("bathing_record_id") is not None and (
+                        payload.get("bathing_record_id") != bathing_record.pk
+                        or payload.get("target_date") != bathing_record.bath_plan.target_date.isoformat()):
+                    raise PhotoOperationError("対象の入浴記録が固定条件と異なります。")
+            if mode == "individual":
+                if payload.get("target_date") != photo_date.isoformat():
+                    raise PhotoOperationError("写真の対象日が固定対象日と異なります。対象を選び直してください。")
+                fixed_user = FacilityUser.objects.select_for_update().filter(pk=payload["facility_user_id"]).first()
+                if fixed_user is None or not is_photo_tag_candidate(fixed_user, photo_date):
+                    raise PhotoOperationError("対象利用者を確認できません。")
+                if fixed_user.pk in facility_user_ids:
+                    raise PhotoOperationError("固定対象は追加利用者に含められません。")
+                facility_user_ids.append(fixed_user.pk)
+                facility_user_ids.sort()
             users = list(FacilityUser.objects.select_for_update().filter(pk__in=facility_user_ids).order_by("pk"))
             if len(users) != len(facility_user_ids):
                 raise PhotoOperationError("関連利用者を確認できません。")
-            if users and photo_date == timezone.localdate() and FacilityCalendar.objects.filter(
-                    target_date=photo_date, day_type=FacilityCalendar.DayType.CLOSED).exists():
-                raise PhotoOperationError("施設が当日休業のため、利用者に関連付けた写真を登録できません。")
+            if any(not is_photo_tag_candidate(user, photo_date) for user in users):
+                raise PhotoOperationError("写真の対象日に来所予定がある利用者だけ関連付けできます。")
             photo = Photo(recorder=actor, bathing_record=bathing_record, photo_category=photo_category,
                           comment=(comment or "").strip(), captured_at=captured_at)
             stored_name = f"photos/{timezone.now():%Y/%m}/{uuid4().hex}{extension}"
@@ -249,6 +320,13 @@ def create_photo(request, *, token, uploaded, facility_users, comment="", captur
             stored_name = photo.file_reference.name
             photo.full_clean()
             photo.save()
+            persisted_photo_date = photo_target_date(captured_at=photo.captured_at, created_at=photo.created_at)
+            if bathing_record is not None and payload.get("bathing_record_id") is not None and (
+                    payload.get("target_date") != persisted_photo_date.isoformat()):
+                raise PhotoOperationError("入浴記録と写真の対象日が一致しません。")
+            if persisted_photo_date != photo_date or any(
+                    not is_photo_tag_candidate(user, persisted_photo_date) for user in users):
+                raise PhotoOperationError("写真の対象日が変わったか、利用者の来所予定を確認できません。")
             tags = [PhotoFacilityUserRelation(photo=photo, facility_user=user) for user in users]
             if tags:
                 PhotoFacilityUserRelation.objects.bulk_create(tags)
@@ -368,10 +446,9 @@ def add_photo_tag(request, *, photo_id, token, facility_user_id):
             _require_published_permissions(request, photo.pk)
             _lock(f"photo-tag:{photo.pk}:{facility_user_id}")
             user = FacilityUser.objects.select_for_update().get(pk=facility_user_id)
-            photo_date = timezone.localdate(photo.captured_at or photo.created_at)
-            if photo_date == timezone.localdate() and FacilityCalendar.objects.filter(
-                    target_date=photo_date, day_type=FacilityCalendar.DayType.CLOSED).exists():
-                raise PhotoOperationError("施設が当日休業のため、写真に利用者タグを追加できません。")
+            photo_date = photo_target_date(captured_at=photo.captured_at, created_at=photo.created_at)
+            if not is_photo_tag_candidate(user, photo_date):
+                raise PhotoOperationError("写真の対象日に来所予定がある利用者だけ関連付けできます。")
             if PhotoFacilityUserRelation.objects.filter(photo=photo, facility_user=user).exists():
                 raise PhotoOperationError("この利用者はすでに関連付けられています。")
             tag = PhotoFacilityUserRelation.objects.create(photo=photo, facility_user=user)

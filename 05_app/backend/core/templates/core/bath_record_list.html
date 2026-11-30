@@ -1,15 +1,62 @@
+{% load static %}
 <!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>本日の入浴 | Project A</title></head>
-<body><main>
-  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a> · <a href="{% url 'today-facility-users' %}">本日の利用者</a></p>
-  <h1>本日の入浴</h1><p>{{ today|date:"Y年n月j日" }}</p>
-  <p>担当職員のみの枠：{{ staff_only_count }}件（<a href="{% url 'bath-plan-calendar' %}">A-3入浴予定管理で確認</a>）</p>
-  <p>利用者のみの枠：{{ user_only_count }}件（実施待ち・担当未設定）</p>
-  {% if rows %}<table><thead><tr><th>予定時刻・枠</th><th>利用者</th><th>担当職員</th><th>実績</th><th>操作</th></tr></thead><tbody>
-  {% for row in rows %}<tr>
-    <td>{{ row.plan.bath_slot.start_time|time:"H:i" }}〜{{ row.plan.bath_slot.end_time|time:"H:i" }} · {{ row.plan.bath_slot.slot_number }}枠</td>
-    <td>{{ row.plan.facility_user.full_name }}</td><td>{{ row.plan.assigned_staff.full_name|default:"未設定" }}</td>
-    <td>{% if row.record %}{{ row.record.implementation_status }} · 確認：{{ row.record.confirmation_status }}{% if row.record.requires_review %} · 要確認{% endif %}{% elif row.has_record %}登録済み{% else %}－{% endif %}</td>
-    <td>{% if row.can_create %}<a href="{% url 'bath-record-create' row.plan.pk %}">実施・未実施を記録</a>{% elif row.record and permissions.view %}<a href="{% url 'bath-record-detail' row.record.pk %}">記録詳細</a>{% elif not row.has_record %}実施待ち{% endif %}</td>
-  </tr>{% endfor %}</tbody></table>{% else %}<p>本日の利用者割当済み入浴予定はありません。</p>{% endif %}
-</main></body></html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本日の入浴 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-notebook/staff-notebook-theme.css' %}">
+  <link rel="stylesheet" href="{% static 'core/staff-bath/staff-bath-theme.css' %}">
+</head>
+<body class="staff-notebook bath-theme">
+<header class="bath-header">
+  <a class="bath-back" href="{% url 'staff-home' %}" aria-label="職員ページへ戻る"><img src="{% static 'core/staff-bath/icons/back.svg' %}" alt=""></a>
+  <h1>本日の入浴</h1>
+  <img class="bath-header-icon" src="{% static 'core/staff-bath/icons/bath.svg' %}" alt="">
+</header>
+<main class="bath-shell bath-list-page">
+  <section class="bath-date-panel" aria-label="対象日と入浴予定">
+    <div class="bath-date"><img src="{% static 'core/staff-bath/icons/calendar.svg' %}" alt=""><span>対象日</span><strong>{{ today|date:"Y年n月j日（D）" }}</strong></div>
+    <div class="bath-summary"><span>利用者の入浴予定</span><strong>{{ rows|length }}名</strong></div>
+    <a class="bath-button bath-button-secondary bath-list-back" href="{% url 'today-facility-users' %}"><img src="{% static 'core/staff-bath/icons/back.svg' %}" alt="">本日の利用者一覧</a>
+  </section>
+
+  <section class="bath-plan-notice" aria-label="入浴予定の補足">
+    {% if staff_only_count %}<p><img src="{% static 'core/staff-bath/icons/info.svg' %}" alt="">担当職員のみの枠：<strong>{{ staff_only_count }}件</strong> <a href="{% url 'bath-plan-calendar' %}">A-3 入浴予定管理で確認</a></p>{% endif %}
+    {% if user_only_count %}<p><img src="{% static 'core/staff-bath/icons/person.svg' %}" alt="">利用者のみの枠：<strong>{{ user_only_count }}件</strong>（担当未設定・実施待ち）</p>{% endif %}
+  </section>
+
+  {% if rows %}
+    <section class="bath-plan-list" aria-label="本日の利用者別入浴予定">
+      {% for row in rows %}
+      <article class="bath-plan-card" data-plan-id="{{ row.plan.pk }}">
+        <div class="bath-plan-time"><img src="{% static 'core/staff-bath/icons/clock.svg' %}" alt=""><span>{{ row.plan.bath_slot.start_time|time:"H:i" }}〜{{ row.plan.bath_slot.end_time|time:"H:i" }}</span><small>{{ row.plan.bath_slot.slot_number }}枠</small></div>
+        <div class="bath-plan-person"><img src="{% static 'core/staff-bath/icons/person.svg' %}" alt=""><strong>{{ row.plan.facility_user.full_name }}</strong></div>
+        <div class="bath-plan-state">
+          {% if row.record %}
+            <span class="bath-state bath-state-recorded"><img src="{% static 'core/staff-bath/icons/bath.svg' %}" alt="">{{ row.record.implementation_status }}</span>
+            <span class="bath-state-detail">確認：{{ row.record.confirmation_status }}</span>
+            {% if row.record.requires_review %}<span class="bath-state bath-state-attention"><img src="{% static 'core/staff-bath/icons/abnormal.svg' %}" alt="">要確認</span>{% endif %}
+          {% elif row.has_record %}
+            <span class="bath-state bath-state-restricted">登録済み</span>
+          {% else %}
+            <span class="bath-state bath-state-waiting">実施待ち</span>
+          {% endif %}
+        </div>
+        <div class="bath-plan-actions">
+          {% if row.can_create %}<a class="bath-button bath-button-primary" href="{% url 'bath-record-create' row.plan.pk %}">記録する</a>
+          {% elif row.record and permissions.view %}<a class="bath-button bath-button-secondary" href="{% url 'bath-record-detail' row.record.pk %}">詳細を見る</a>
+          {% elif row.has_record %}<span class="bath-action-note">記録詳細は閲覧権限者のみ</span>
+          {% else %}<span class="bath-action-note">担当職員による記録</span>{% endif %}
+        </div>
+        <div class="bath-plan-assignee">{% if row.plan.assigned_staff %}担当：{{ row.plan.assigned_staff.full_name }}{% else %}担当未設定{% endif %}</div>
+      </article>
+      {% endfor %}
+    </section>
+  {% else %}
+    <section class="bath-empty-state"><img src="{% static 'core/staff-bath/icons/bath.svg' %}" alt=""><h2>本日の入浴予定はありません</h2><p>本日の利用者割当済み入浴予定はありません。</p></section>
+  {% endif %}
+
+  <footer class="bath-footer-links"><a href="{% url 'today-facility-users' %}">本日の利用者一覧へ戻る</a><a href="{% url 'bath-plan-calendar' %}">A-3 入浴予定管理</a></footer>
+</main>
+</body>
+</html>

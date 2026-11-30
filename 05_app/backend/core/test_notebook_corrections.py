@@ -53,6 +53,20 @@ class NotebookCorrectionTests(TransactionTestCase):
             care_level=FacilityUser.CareLevel.CARE_1, start_date=date(2020, 1, 1),
         )
         self.day = timezone.localdate()
+        from core.models import FacilityOperationVersion, WeeklyPlanVersion
+        FacilityOperationVersion.objects.create(
+            effective_date=date(2000, 1, 1),
+            **{name: FacilityOperationVersion.DayValue.OPEN for name in
+               ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")},
+            holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_OPEN,
+        )
+        WeeklyPlanVersion.objects.create(
+            facility_user=self.user, effective_date=date(2020, 1, 1),
+            **{f"attendance_{day}": WeeklyPlanVersion.DayValue.YES for day in
+               ("sun", "mon", "tue", "wed", "thu", "fri", "sat")},
+            **{f"bathing_{day}": WeeklyPlanVersion.DayValue.NO for day in
+               ("sun", "mon", "tue", "wed", "thu", "fri", "sat")},
+        )
         HealthRecord.objects.create(
             facility_user=self.user, target_date=self.day, confirmed_temperature=Decimal("36.5"),
             confirmed_systolic_blood_pressure=120, confirmed_diastolic_blood_pressure=70,

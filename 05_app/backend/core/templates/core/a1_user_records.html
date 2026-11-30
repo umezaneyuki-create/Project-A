@@ -1,16 +1,20 @@
-<!doctype html>
+{% load static %}<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>利用者ビュー（当日・過去） | Project A</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>利用者別記録（当日・過去） | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-user-records/staff-user-records-theme.css' %}">
 </head>
-<body>
-  <main>
-    <p><a href="{% url 'today-facility-users' %}">本日の利用者へ戻る</a></p>
-    <h1>利用者ビュー（当日・過去）</h1>
-
-    <form method="get" action="{% url 'a1-user-records' %}">
+<body class="user-records">
+  <header class="ur-header">
+    <a href="{% url 'today-facility-users' %}" aria-label="本日の利用者へ戻る">
+      <img src="{% static 'core/notebook/icons/svg/back.svg' %}" alt="">
+    </a>
+    <h1>利用者別記録（当日・過去）</h1>
+  </header>
+  <main class="ur-shell">
+    <form class="ur-search" method="get" action="{% url 'a1-user-records' %}">
       <p>
         <label for="facility-user">利用者</label>
         <select id="facility-user" name="facility_user_id" required>
@@ -29,8 +33,8 @@
       <p>
         <label for="record-type">記録種別</label>
         <select id="record-type" name="record_type">
-          <option value="all"{% if record_type == "all" %} selected{% endif %}>閲覧可能な全種別</option>
-          {% for key, label in type_choices %}
+          <option value="all"{% if record_type == 'all' %} selected{% endif %}>閲覧可能な全種別</option>
+          {% for key,label in type_choices %}
             <option value="{{ key }}"{% if record_type == key %} selected{% endif %}>{{ label }}</option>
           {% endfor %}
         </select>
@@ -39,54 +43,103 @@
     </form>
 
     {% if no_visible_types %}
-      <p>閲覧できる記録種別がありません。</p>
+      <p class="ur-empty">閲覧できる記録種別がありません。</p>
     {% elif has_search %}
-      <h2>{{ selected_user.full_name }}：{{ target_date|date:"Y年n月j日" }}</h2>
-      {% if timed_entries %}
-        <section aria-labelledby="timed-records">
-          <h3 id="timed-records">時刻を確認できる記録</h3>
-          <ol>
-            {% for entry in timed_entries %}
-              <li>
-                <article>
-                  <h4>{{ entry.record_type_label }} — {{ entry.title }}</h4>
-                  <p>{{ entry.timestamp_label }}：{{ entry.timestamp_text }}</p>
-                  <dl>
-                    {% for label, value in entry.details %}
-                      {% if value %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endif %}
-                    {% endfor %}
-                  </dl>
-                  {% if entry.detail_url %}<p><a href="{{ entry.detail_url }}">既存画面で詳細を開く</a></p>{% endif %}
-                </article>
-              </li>
-            {% endfor %}
-          </ol>
-        </section>
-      {% endif %}
+      <section class="ur-selected" aria-label="検索対象">
+        <strong>利用者：{{ selected_user.full_name }}</strong>
+        <strong>対象日：{{ target_date|date:'Y年n月j日' }}（{{ target_date|date:'D' }}）</strong>
+      </section>
 
-      {% if untimed_entries %}
-        <section aria-labelledby="untimed-records">
-          <h3 id="untimed-records">時刻指定なし</h3>
-          <ol>
-            {% for entry in untimed_entries %}
-              <li>
-                <article>
-                  <h4>{{ entry.record_type_label }} — {{ entry.title }}</h4>
-                  {% if entry.timestamp_label %}<p>{{ entry.timestamp_label }}：{{ target_date|date:"Y-m-d" }}</p>{% endif %}
-                  <dl>
-                    {% for label, value in entry.details %}
-                      {% if value %}<dt>{{ label }}</dt><dd>{{ value }}</dd>{% endif %}
-                    {% endfor %}
-                  </dl>
-                  {% if entry.detail_url %}<p><a href="{{ entry.detail_url }}">既存画面で詳細を開く</a></p>{% endif %}
-                </article>
-              </li>
-            {% endfor %}
-          </ol>
-        </section>
-      {% endif %}
+      {% for section in record_sections %}
+        <section class="ur-section ur-section-{{ section.key }}">
+          <h2 class="ur-section-heading">
+            <span class="ur-section-icon" aria-hidden="true">
+              {% if section.key == 'health' %}<img src="{% static 'core/notebook/icons/svg/health.svg' %}" alt="">
+              {% elif section.key == 'bath' %}<img src="{% static 'core/notebook/icons/svg/bath.svg' %}" alt="">
+              {% elif section.key == 'meal' %}<img src="{% static 'core/notebook/icons/svg/meal.svg' %}" alt="">
+              {% elif section.key == 'water' %}<img src="{% static 'core/notebook/icons/svg/water.svg' %}" alt="">
+              {% elif section.key == 'activity' or section.key == 'observation' %}<img src="{% static 'core/notebook/icons/svg/activity.svg' %}" alt="">
+              {% else %}<svg viewBox="0 0 24 24"><path d="M21 10c0 4.4-4 8-9 8-1.5 0-2.9-.3-4.1-.9L3 20l1.4-4.7C3 13.9 2 12 2 10c0-4.4 4.5-8 10-8s9 3.6 9 8Z"></path><path d="M7 9h10M7 12h7"></path></svg>{% endif %}
+            </span>
+            {{ section.label }}
+          </h2>
 
-      {% if not entries %}<p>閲覧可能な記録はありません。</p>{% endif %}
+          {% if section.has_records %}
+            <ol class="ur-list">
+              {% for entry in section.entries %}
+                <li>
+                  <article class="ur-card {{ entry.record_type }}">
+                    <div class="ur-content">
+                      {% if entry.display_kind == 'health_confirmed' or entry.display_kind == 'health_measurement' or entry.record_type == 'meal' or entry.section_key == 'insight' or entry.display_kind == 'standalone_observation' %}
+                        <h3 class="ur-entry-title">{{ entry.display_title }}</h3>
+                      {% endif %}
+                      {% if entry.timestamp_label %}
+                        <p class="ur-time">{{ entry.timestamp_label }}：{% if entry.timestamp %}{{ entry.timestamp_text }}{% else %}{{ target_date|date:'Y-m-d' }}{% endif %}</p>
+                      {% endif %}
+                      <dl class="ur-details">
+                        {% if entry.display_kind == 'standalone_observation' %}
+                          {% for label,value in entry.display_details %}
+                            {% if value is not None and value != '' %}
+                              <div class="ur-field{% if label == '記録内容' %} ur-long{% endif %}"><dt>{{ label }}</dt><dd>{{ value }}</dd></div>
+                            {% endif %}
+                          {% endfor %}
+                        {% else %}
+                          {% for label,value in entry.details %}
+                          {% if value is not None and value != '' %}
+                            {% if label == '主食摂取量' or label == '副食摂取量' %}
+                              <div class="ur-field ur-meal">
+                                <dt>{{ label }}</dt>
+                                <dd>
+                                  {% if value == '完食' or value == '9割' or value == '8割' or value == '7割' or value == '6割' or value == '5割' or value == '4割' or value == '3割' or value == '2割' or value == '1割' or value == '0割' %}
+                                    <span class="ur-bar" role="img" aria-label="{{ value }}">
+                                      <span style="width:{% if value == '完食' %}100{% elif value == '9割' %}90{% elif value == '8割' %}80{% elif value == '7割' %}70{% elif value == '6割' %}60{% elif value == '5割' %}50{% elif value == '4割' %}40{% elif value == '3割' %}30{% elif value == '2割' %}20{% elif value == '1割' %}10{% else %}0{% endif %}%"></span>
+                                    </span>
+                                  {% endif %}
+                                  <strong>{{ value }}</strong>
+                                </dd>
+                              </div>
+                            {% else %}
+                              <div class="ur-field{% if label == '体温' or label == '確定体温' or label == '血圧' or label == '確定血圧' or label == '脈拍' or label == '確定脈拍' or label == 'SpO₂' or label == '確定SpO₂' or label == '体重' or label == '身長' or label == '提供杯数' or label == '1杯換算量' %} ur-number{% elif label == '確認状態' or label == '採用状態' %} ur-meta{% endif %}{% if label == '食事内容' %} ur-meal-content{% elif label == '特記事項' or label == '健康特記事項' or label == '確認コメント' or label == '活動内容補足' or label == '記録内容' %} ur-long{% endif %}">
+                                <dt>{{ label }}</dt>
+                                <dd>{{ value }}{% if label == '体温' or label == '確定体温' %} ℃{% elif label == '血圧' or label == '確定血圧' %} mmHg{% elif label == '脈拍' or label == '確定脈拍' %} 回/分{% elif label == 'SpO₂' or label == '確定SpO₂' %} %{% elif label == '体重' %} kg{% elif label == '身長' %} cm{% elif label == '提供杯数' %} 杯{% elif label == '1杯換算量' %} mL{% endif %}</dd>
+                              </div>
+                            {% endif %}
+                          {% endif %}
+                          {% endfor %}
+                        {% endif %}
+                      </dl>
+                    </div>
+                    {% if entry.detail_url %}
+                      <a class="ur-detail" href="{{ entry.detail_url }}" aria-label="{{ entry.display_title }}の詳細">詳細 ›</a>
+                    {% endif %}
+                    {% if entry.observations %}
+                      <div class="ur-observations">
+                        <h4 class="ur-observations-heading">活動観察</h4>
+                        {% for observation in entry.observations %}
+                          <section class="ur-observation-entry">
+                            <h5>{{ observation.display_category }}</h5>
+                            {% if observation.timestamp_label %}<p class="ur-time">{{ observation.timestamp_label }}：{{ observation.timestamp_text }}</p>{% endif %}
+                            <dl class="ur-observation-details">
+                              {% for label,value in observation.display_details %}
+                                {% if value is not None and value != '' %}<div class="ur-field{% if label == '記録内容' %} ur-long{% endif %}"><dt>{{ label }}</dt><dd>{{ value }}</dd></div>{% endif %}
+                              {% endfor %}
+                            </dl>
+                            {% if observation.detail_url %}<a class="ur-detail" href="{{ observation.detail_url }}" aria-label="{{ observation.display_category }}の詳細">詳細 ›</a>{% endif %}
+                          </section>
+                        {% endfor %}
+                      </div>
+                    {% endif %}
+                  </article>
+                </li>
+              {% endfor %}
+            </ol>
+          {% else %}
+            <p class="ur-empty">記録なし</p>
+          {% endif %}
+        </section>
+      {% endfor %}
+
+      {% if not entries %}<p class="ur-empty ur-no-records">閲覧可能な記録はありません。</p>{% endif %}
     {% endif %}
   </main>
 </body>

@@ -106,6 +106,21 @@ class NotebookFoundationTests(TestCase):
             care_level=FacilityUser.CareLevel.CARE_1, start_date=date(2020, 1, 1),
         )
         self.target_date = timezone.localdate()
+        from core.models import FacilityOperationVersion, WeeklyPlanVersion
+        FacilityOperationVersion.objects.create(
+            effective_date=date(2000, 1, 1),
+            **{name: FacilityOperationVersion.DayValue.OPEN for name in
+               ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")},
+            holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_OPEN,
+        )
+        for user in (self.user_a, self.user_b):
+            WeeklyPlanVersion.objects.create(
+                facility_user=user, effective_date=date(2020, 1, 1),
+                **{f"attendance_{day}": WeeklyPlanVersion.DayValue.YES for day in
+                   ("sun", "mon", "tue", "wed", "thu", "fri", "sat")},
+                **{f"bathing_{day}": WeeklyPlanVersion.DayValue.NO for day in
+                   ("sun", "mon", "tue", "wed", "thu", "fri", "sat")},
+            )
 
     def _photo(self, user, *, captured_at=None):
         if captured_at is not None and timezone.is_naive(captured_at):
@@ -568,15 +583,35 @@ class NotebookFoundationTests(TestCase):
         )]
         self.assertEqual(order, sorted(order))
         self.assertNotIn("本日対象外", html)
-        for count in ("未作成：1件", "下書き：2件", "確認済み：1件", "公開済み：1件"):
+        for count in ("<span>未作成</span><strong><span>1</span><small>件</small></strong>", "<span>下書き</span><strong><span>2</span><small>件</small></strong>", "<span>確認済み</span><strong><span>1</span><small>件</small></strong>", "<span>公開済み</span><strong><span>1</span><small>件</small></strong>"):
             self.assertIn(count, html)
         self.assertIn("data-pending-count", html)
         self.assertEqual(html.count("data-pending-count"), 1)
         self.assertIn("review_from=list", html)
         self.assertIn("下書き利用者A", html[html.index("data-pending-count"):])
         self.assertIn(f"/staff/notebooks/{self.user_a.pk}/?date={self.target_date.isoformat()}", html)
-        self.assertIn("<td>0件</td>", html)
+        self.assertIn('<td data-label="元記録の要確認"></td>', html)
         self.assertNotIn("連絡帳本文を作成", html)
+
+    def test_list_schedule_uses_today_and_preserves_list_on_failure(self):
+        from core.views import notebook_list
+        request = RequestFactory().get("/staff/notebooks/")
+        request.user = self.staff
+        with patch("core.views.derive_facility_user_status", return_value="利用中"), \
+             patch("core.services.visit_schedule.derive_daily_visit", return_value=SimpleNamespace(status="基本利用")), \
+             patch("core.services.notebook_automation.schedule_display") as display:
+            display.return_value = {"today": {"generate": "09:15", "publish": "17:30"},
+                                    "pending": {"generate": "10:45", "publish": "18:30"}}
+            response = notebook_list(request)
+            self.assertContains(response, "09:15")
+            self.assertContains(response, "17:30")
+            self.assertNotContains(response, "10:45")
+            self.assertNotContains(response, "18:30")
+            display.assert_called_once_with(today=self.target_date)
+            display.side_effect = DatabaseError("unavailable")
+            response = notebook_list(request)
+            self.assertContains(response, "取得できません", count=2)
+            self.assertContains(response, self.user_a.full_name)
 
     def test_v2_detail_isolates_daily_records_and_respects_no23_classification_rights(self):
         from core.views import notebook_detail
@@ -902,6 +937,7 @@ class NotebookFoundationTests(TestCase):
         response = self._detail_response()
         self.assertContains(response, "確認時のバイタルとNo.16の現在値に差異があります")
         self.assertContains(response, "未解消の要確認はありません。")
+        self.assertContains(response, 'id="review-panel" class="st-alert" hidden')
         self.assertNotContains(response, "<ul id=\"review-list\"><li>")
         notebook.refresh_from_db()
         self.assertEqual(str(notebook.confirmed_temperature), "36.5")
@@ -1708,7 +1744,27 @@ class NotebookConcurrencyTests(TransactionTestCase):
         self.assertContains(response, "未保存本文確認")
         self.assertContains(response, "publication-preview")
         self.assertContains(response, "data-review-origin")
+        self.assertContains(response, 'class="st-columns"')
+        self.assertContains(response, 'class="st-column st-column-records"')
+        self.assertContains(response, 'class="st-column st-column-content"')
+        self.assertContains(response, 'form="body-action-save" name="action" value="save"')
+        self.assertContains(response, 'form="body-action-confirm" name="action" value="confirm"')
+        self.assertContains(response, 'class="st-actions"')
+        self.assertNotContains(response, "状態に応じた最終操作")
         self.assertEqual(Notebook.objects.get(pk=notebook.pk).notebook_status, Notebook.Status.DRAFT)
+
+    def test_22_3_t15_published_notebook_has_no_empty_final_actions_region(self):
+        confirmed = self._notebook(state=Notebook.Status.CONFIRMED)
+        published = publish_notebook(
+            self.request, notebook_id=confirmed.pk, expected_updated_at=confirmed.updated_at.isoformat(),
+        )
+
+        response = self._detail_response()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Notebook.objects.get(pk=published.pk).notebook_status, Notebook.Status.PUBLISHED)
+        self.assertNotContains(response, 'class="st-actions"')
+        self.assertNotContains(response, "状態に応じた最終操作")
 
     def test_22_3_t14_published_notebook_photo_change_requires_exception_flow(self):
         notebook, _, _, relation = self._published_photo_setup(state=Notebook.Status.PUBLISHED)

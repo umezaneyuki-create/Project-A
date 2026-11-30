@@ -1,0 +1,68 @@
+.user-records{margin:0;color:#4d463f;font:16px/1.55 "Yu Gothic",Meiryo,system-ui,sans-serif;background:url('../staff-notebook/decor/sunlight-green-page.webp') center top/980px auto no-repeat,linear-gradient(145deg,#fffdf6,#faf6ee,#eaf0e3);overflow-wrap:anywhere}.user-records *{box-sizing:border-box}.user-records :focus-visible{outline:3px solid #315f96;outline-offset:3px}.user-records .ur-header{position:relative;isolation:isolate;display:flex;justify-content:center;align-items:center;min-height:80px;padding:10px 55px 23px;color:white;background:url('../staff-notebook/decor/header-wave-green.svg') center/100% 100% no-repeat}.user-records .ur-header:before{content:"";position:absolute;inset:0;background:url('../staff-notebook/decor/leaf-branch.webp') right top/130px auto no-repeat;z-index:-1;pointer-events:none}.user-records .ur-header h1{font-size:clamp(17px,4vw,26px);text-align:center;margin:0}.user-records .ur-header>a{position:absolute;left:8px;top:8px;width:48px;height:48px;display:grid;place-items:center}.user-records .ur-header img{width:24px;height:24px}.user-records .ur-shell{max-width:1400px;margin:auto;padding:12px 14px 30px;display:grid;gap:12px}.user-records .ur-search,.user-records .ur-selected,.user-records .ur-empty,.user-records .ur-card{border:1px solid #fff;border-radius:14px;padding:12px;background:#fffdf8ee;box-shadow:0 4px 12px #66563b20}.user-records .ur-search{display:grid;gap:8px}.user-records .ur-search p{display:grid;gap:4px;margin:0;min-width:0}.user-records .ur-search label{font-weight:700;color:#426b57}.user-records .ur-search select,.user-records .ur-search input{width:100%;min-width:0;min-height:48px;padding:8px;border:1px solid #b7cbbb;border-radius:9px;background:#fffdf9;font:inherit}.user-records .ur-search button,.user-records .ur-detail{display:inline-flex;align-items:center;justify-content:center;min-height:48px;padding:6px 14px;border:1px solid #426b57;border-radius:999px;background:#fffdf7;color:#426b57;font:inherit;font-weight:700;text-decoration:none}.user-records .ur-selected{display:flex;gap:10px;flex-wrap:wrap;background:#edf4e4}.user-records h3{color:#426b57;margin:4px 0 8px}.user-records .ur-list{list-style:none;margin:0;padding:0;display:grid;gap:9px}.user-records .ur-card{display:grid;gap:10px;min-width:0}.user-records .ur-type{display:flex;align-items:center;gap:10px;min-width:0;padding:10px;border-radius:10px;background:var(--wash,#f3e3c5);color:var(--tone,#89602d)}.user-records .ur-type h4{margin:0;font-size:16px}.user-records .ur-icon{display:grid;place-items:center;flex:none;width:38px;height:38px;border-radius:10px;background:#ffffffcf}.user-records .ur-icon img,.user-records .ur-icon svg{width:26px;height:26px}.user-records .ur-icon svg{fill:none;stroke:#89602d;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.user-records .health{--wash:#f5dce5;--tone:#a83f61}.user-records .bath{--wash:#ebe4f4;--tone:#79649f}.user-records .meal{--wash:#f8e5c8;--tone:#89602d}.user-records .water{--wash:#ddeef6;--tone:#356b88}.user-records .activity,.user-records .observation{--wash:#e2eedb;--tone:#426b57}.user-records .ur-time{color:#365d48;font-weight:700;margin:0 0 6px}.user-records .ur-details{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:0}.user-records .ur-field{min-width:0;overflow-wrap:anywhere}.user-records .ur-field dt{font-size:14px;color:#625d50}.user-records .ur-field dd{margin:0}.user-records .ur-number{background:var(--wash,#edf4e4);border-radius:9px;padding:7px}.user-records .ur-number dd{font-weight:700}.user-records .ur-meal{grid-column:1/-1}.user-records .ur-meal dd{display:flex;align-items:center;gap:8px}.user-records .ur-bar{display:block;flex:1;height:10px;background:#e1e1dc;border-radius:999px;overflow:hidden}.user-records .ur-bar>span{display:block;height:100%;background:#d89b2c}.user-records .ur-detail{justify-self:end}.user-records .ur-empty{margin:0}@media(min-width:900px){.user-records .ur-search{grid-template-columns:repeat(3,minmax(0,1fr)) auto;align-items:end}.user-records .ur-card{grid-template-columns:minmax(165px,220px) minmax(0,1fr) auto;align-items:start}.user-records .ur-details{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}.user-records .ur-meal{grid-column:span 2}.user-records .ur-header:before{background-size:220px auto}}
+.user-records .ur-card{position:relative;isolation:isolate;overflow:hidden}.user-records .ur-card:before{content:"";position:absolute;inset:0;background:url('../staff-notebook/decor/sunlight-warm-card.webp') right center/auto 100% no-repeat;opacity:.16;z-index:-1;pointer-events:none}
+
+/* v1.1: group the authorized daily records by business category. */
+.user-records .ur-section{display:grid;gap:8px;min-width:0}
+.user-records .ur-section-heading{display:flex;align-items:center;gap:9px;margin:3px 2px;color:#365d48;font-size:clamp(18px,2.5vw,22px);line-height:1.3}
+.user-records .ur-section-icon{display:grid;place-items:center;flex:none;width:32px;height:32px;border-radius:10px;background:var(--section-wash,#e5efdc);color:var(--section-tone,#426b57)}
+.user-records .ur-section-icon img,.user-records .ur-section-icon svg{display:block;width:23px;height:23px}
+.user-records .ur-section-icon svg{fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.user-records .ur-section-health{--section-wash:#f5dce5;--section-tone:#a83f61}
+.user-records .ur-section-bath{--section-wash:#ebe4f4;--section-tone:#79649f}
+.user-records .ur-section-meal{--section-wash:#f8e5c8;--section-tone:#89602d}
+.user-records .ur-section-water{--section-wash:#ddeef6;--section-tone:#356b88}
+.user-records .ur-section-activity,.user-records .ur-section-observation{--section-wash:#e2eedb;--section-tone:#168b58}
+.user-records .ur-section-insight{--section-wash:#fff0d7;--section-tone:#b87820}
+.user-records .ur-entry-title{margin:0 0 5px;color:var(--tone,#426b57);font-size:17px;line-height:1.4}
+.user-records .ur-card{border-color:#e9e1d3;border-left:4px solid var(--tone,#78936d);padding:12px 14px}
+.user-records .ur-card.insight_health,.user-records .ur-card.insight_meal,.user-records .ur-card.insight_other{--tone:#b87820}
+.user-records .ur-meal{grid-column:1/-1;display:grid;grid-template-columns:minmax(6.5rem,8rem) minmax(0,1fr);align-items:center;gap:8px}
+.user-records .ur-meal dt{font-weight:700;color:#625d50}
+.user-records .ur-meal dd{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;min-width:0}
+.user-records .ur-bar{height:12px}
+.user-records .ur-meal dd strong{min-width:3.2em;text-align:right;color:#365d48}
+.user-records .ur-no-records{color:#6a655b;background:#fffdf8cc}
+@media(max-width:359px){
+  .user-records .ur-shell{padding-inline:9px}
+  .user-records .ur-meal{grid-template-columns:minmax(0,1fr);gap:2px}
+  .user-records .ur-meal dd{grid-template-columns:minmax(0,1fr) auto}
+}
+
+/* v1.2: use the wide card body for desktop details; keep the v1.1 mobile rules intact. */
+@media(min-width:900px){
+  .user-records .ur-card{grid-template-columns:minmax(0,1fr) auto;gap:16px;align-items:start;padding:14px 16px}
+  .user-records .ur-card>.ur-content{grid-column:1;grid-row:1;min-width:0;width:100%}
+  .user-records .ur-card>.ur-detail{grid-column:2;grid-row:1;align-self:start;justify-self:end}
+  .user-records .ur-details{grid-template-columns:repeat(4,minmax(0,1fr));gap:9px 12px;width:100%;min-width:0}
+  .user-records .ur-field{min-width:0}
+  .user-records .ur-long{grid-column:1/-1}
+  .user-records .ur-number{display:grid;align-content:start;gap:3px;min-width:0;text-align:center;padding:9px 10px}
+  .user-records .ur-number dt{color:var(--tone,#426b57);font-weight:700}
+  .user-records .ur-number dd{font-size:clamp(16px,1.55vw,21px);overflow-wrap:anywhere}
+  .user-records .ur-meta{align-self:center;padding:5px 8px;border-radius:9px;background:#edf4e4;color:#365d48;font-weight:700}
+  .user-records .ur-meal{grid-column:1/-1;grid-template-columns:minmax(6.5rem,8rem) minmax(0,1fr);gap:8px}
+  .user-records .ur-meal dd{grid-template-columns:minmax(0,1fr) auto}
+  .user-records .ur-card.meal .ur-details{grid-template-columns:minmax(0,2fr) minmax(0,3fr);align-items:center;gap:10px 16px}
+  .user-records .ur-card.meal .ur-meal-content{grid-column:1;grid-row:1/span 2;align-self:stretch;display:flex;flex-direction:column;justify-content:center;padding:12px;border-radius:10px;background:#f8e5c8;overflow-wrap:anywhere}
+  .user-records .ur-card.meal .ur-meal{grid-column:2;grid-template-columns:minmax(6.25rem,7.5rem) minmax(0,1fr);gap:8px}
+  .user-records .ur-card.meal .ur-meal dd{grid-template-columns:minmax(0,1fr) auto;gap:12px}
+  .user-records .ur-card.meal .ur-meal dd strong{min-width:3.5em}
+  .user-records .ur-card.meal .ur-long{grid-column:1/-1}
+}
+
+/* v1.3: observations belong to their authorized parent activity card. */
+.user-records .ur-observations{display:grid;gap:8px;min-width:0;padding:10px;border:1px solid #d6e5cc;border-radius:11px;background:#f2f7edcc}
+.user-records .ur-observations-heading{margin:0;color:#365d48;font-size:15px;line-height:1.4}
+.user-records .ur-observation-entry{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 12px;min-width:0;padding:9px 10px;border:1px solid #e1ead9;border-radius:9px;background:#fffdf8d9}
+.user-records .ur-observation-entry+.ur-observation-entry{border-top:1px solid #dbe5d3}
+.user-records .ur-observation-entry h5{grid-column:1;margin:0;color:#426b57;font-size:14px;line-height:1.4}
+.user-records .ur-observation-entry>.ur-time,.user-records .ur-observation-details{grid-column:1;min-width:0;margin:0}
+.user-records .ur-observation-details{display:grid;gap:4px}
+.user-records .ur-observation-details .ur-long{grid-column:1/-1;line-height:1.55}
+.user-records .ur-observation-entry>.ur-detail{grid-column:2;grid-row:1/span 3;align-self:start;min-height:48px}
+@media(min-width:900px){
+  .user-records .ur-observations{grid-column:1/-1;width:100%;padding:12px 14px}
+  .user-records .ur-observation-entry{grid-template-columns:minmax(0,1fr) auto;align-items:start}
+  .user-records .ur-observation-details{grid-template-columns:repeat(3,minmax(0,1fr));gap:6px 12px}
+  .user-records .ur-observation-details .ur-long{grid-column:1/-1}
+}

@@ -9,6 +9,7 @@ from django.utils import timezone
 from core.models import (
     FacilityUser,
     BathRecord,
+    OtherRecord,
     OperationHistory,
     SystemLog,
     SystemUser,
@@ -183,7 +184,9 @@ def recheck_target_day(target_date=None):
                 effective_date__lt=today,
                 version_status=WeeklyPlanVersion.VersionStatus.REGISTERED,
             ).order_by("-effective_date", "-pk").first()
-            changed += _recheck_locked(facility_user, today, previous, current)
+            changed_for_user = _recheck_locked(facility_user, today, previous, current)
+            assert_insights_remain_visit_days(facility_user, {today})
+            changed += changed_for_user
     return changed
 
 
@@ -258,6 +261,24 @@ def derive_daily_visit(facility_user, target_date, *, confirmed_holidays=None, h
     )
 
 
+def assert_insights_remain_visit_days(facility_user, target_dates=None):
+    """Refuse schedule changes that would leave a registered No.23 off-visit."""
+    dates = set(target_dates) if target_dates is not None else {
+        timezone.localdate(record.created_at)
+        for record in OtherRecord.objects.filter(facility_user=facility_user).only("created_at")
+    }
+    if target_dates is not None:
+        dates.intersection_update(
+            timezone.localdate(record.created_at)
+            for record in OtherRecord.objects.filter(facility_user=facility_user).only("created_at")
+        )
+    for target_date in sorted(dates):
+        if derive_daily_visit(facility_user, target_date).status not in {"基本利用", "追加利用"}:
+            raise VisitScheduleOperationError(
+                "対象日には気づき記録が登録されています。登録済み記録と利用予定の整合性を維持するため、この変更はできません。"
+            )
+
+
 def create_visit_change(request, *, facility_user_id, target_date, category, applicant_type,
                         applicant_name, reason, supplement="", bathing_preference=None):
     if target_date < timezone.localdate():
@@ -327,6 +348,7 @@ def create_visit_change(request, *, facility_user_id, target_date, category, app
                 bathing_preference=bathing_preference or None, applicant_type=applicant_type,
                 applicant_name=applicant_name.strip(), reason=reason.strip(), supplement=supplement.strip(),
             )
+            assert_insights_remain_visit_days(facility_user, {target_date})
             _write_history(change=change, operation=OperationHistory.OperationType.CREATE,
                            before=None, after=_snapshot(change), actor=actor)
             if target_date == timezone.localdate() and (
@@ -367,6 +389,7 @@ def cancel_visit_change(request, *, change_id, reason=""):
             before = _snapshot(change)
             change.is_active = False
             change.save(update_fields=("is_active", "updated_at"))
+            assert_insights_remain_visit_days(facility_user, {change.target_date})
             _write_history(change=change, operation=OperationHistory.OperationType.STATUS_CHANGE,
                            before=before, after=_snapshot(change), actor=actor, reason=reason.strip())
             return change

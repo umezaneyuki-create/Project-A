@@ -5,6 +5,8 @@ from unittest.mock import patch
 from django.test import TestCase
 from django.utils import timezone
 
+from .services.a1_user_records import record_sections_for_display
+
 from .models import (
     ActivityMaster,
     ActivityObservationRecord,
@@ -86,7 +88,7 @@ class A1UserRecordsTests(TestCase):
         self.assertNotContains(response, "非表示ケア情報")
         self.assertNotContains(response, "0件")
         self.assertNotContains(response, "未記録")
-        self.assertContains(self.client.get("/staff/today/"), '<a href="/staff/user-records/">利用者ビュー（当日・過去）</a>', html=True)
+        self.assertContains(self.client.get("/staff/today/"), '<a href="/staff/user-records/">利用者別記録（当日・過去）</a>', html=True)
 
     def test_past_health_measurements_are_separate_and_not_counted_as_combined_total(self):
         self._permission("HEALTH_RECORD", view="ALLOW")
@@ -109,8 +111,10 @@ class A1UserRecordsTests(TestCase):
             "target_date": target_date.isoformat(),
         })
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "健康記録（No.16 確定値）")
-        self.assertContains(response, "健康測定履歴（No.17）")
+        self.assertContains(response, "健康記録（確定値）")
+        self.assertContains(response, "健康測定履歴")
+        self.assertNotContains(response, "No.16")
+        self.assertNotContains(response, "No.17")
         self.assertContains(response, "現在採用中")
         self.assertNotContains(response, "合計")
         self.assertNotContains(response, "非表示住所")
@@ -145,6 +149,20 @@ class A1UserRecordsTests(TestCase):
         self.assertContains(response, "閲覧可能な観察内容")
         self.assertNotContains(response, "親活動秘密")
         self.assertNotContains(response, "親の補足秘密")
+        section = response.context["record_sections"][0]
+        self.assertEqual(section["key"], "activity")
+        self.assertEqual(section["label"], "活動観察")
+        self.assertEqual([entry["record_type"] for entry in section["entries"]], ["observation"])
+
+        filtered = self.client.get("/staff/user-records/", {
+            "facility_user_id": self.user.pk,
+            "target_date": self.today.isoformat(),
+            "record_type": "observation",
+        })
+        self.assertEqual(filtered.status_code, 200)
+        self.assertContains(filtered, "閲覧可能な観察内容")
+        self.assertNotContains(filtered, "親活動秘密")
+        self.assertNotContains(filtered, "親の補足秘密")
 
     def test_insight_categories_require_their_existing_composite_view_permissions(self):
         self._permission("OTHER_RECORD", view="ALLOW")
@@ -292,6 +310,13 @@ class A1UserRecordsTests(TestCase):
             facility_user=self.user, activity_master=master, recorder=self.staff,
             attendance=ActivityRecord.Attendance.PARTICIPATED, supplement="活動記録の閲覧確認",
         )
+        parent = ActivityRecord.objects.filter(facility_user=self.user).first()
+        ActivityObservationRecord.objects.create(
+            activity_record=parent, recorder=self.staff,
+            record_category=ActivityObservationRecord.RecordCategory.REACTION,
+            content="活動観察権限外の秘密",
+            publish_status=ActivityObservationRecord.PublishStatus.PRIVATE,
+        )
 
         self._permission("ACTIVITY_RECORD", view="ALLOW")
         denied_bath = self.client.get("/staff/user-records/", {
@@ -310,6 +335,8 @@ class A1UserRecordsTests(TestCase):
         })
         self.assertEqual(allowed_activity.status_code, 200)
         self.assertContains(allowed_activity, "活動記録の閲覧確認")
+        self.assertNotContains(allowed_activity, "活動観察権限外の秘密")
+        self.assertNotContains(allowed_activity, "ur-observations")
 
         self._permission("BATH_RECORD", view="ALLOW")
         allowed_bath = self.client.get("/staff/user-records/", {
@@ -402,6 +429,255 @@ class A1UserRecordsTests(TestCase):
         self.assertFalse(any(entry["record"].content == "親予定日から導出する観察"
                              for entry in wrong_day.context["entries"]
                              if isinstance(entry["record"], ActivityObservationRecord)))
+
+    def test_activity_name_is_a_dynamic_display_detail_without_repeating_activity_title(self):
+        self._permission("ACTIVITY_RECORD", view="ALLOW")
+        target_date = self._past_day()
+        master = ActivityMaster.objects.create(
+            activity_name="音楽鑑賞", activity_category=ActivityMaster.Category.MUSIC,
+        )
+        activity = ActivityRecord.objects.create(
+            facility_user=self.user, activity_master=master, recorder=self.staff,
+            attendance=ActivityRecord.Attendance.PARTICIPATED, supplement="一緒に歌われた",
+        )
+        ActivityRecord.objects.filter(pk=activity.pk).update(
+            created_at=timezone.make_aware(datetime.combine(target_date, time(14, 0))),
+        )
+        response = self.client.get("/staff/user-records/", {
+            "facility_user_id": self.user.pk, "target_date": target_date.isoformat(),
+        })
+        self.assertEqual(response.status_code, 200)
+        entry = response.context["record_sections"][0]["entries"][0]
+        self.assertEqual(entry["display_title"], "活動記録")
+        self.assertIn(("活動名", "音楽鑑賞"), entry["details"])
+        self.assertContains(response, "活動名")
+        self.assertContains(response, "音楽鑑賞")
+        self.assertNotContains(response, "活動記録（音楽鑑賞）")
+
+    def test_activities_group_multiple_observations_by_parent_id_and_keep_independent_details(self):
+        self._permission("ACTIVITY_RECORD", view="ALLOW")
+        self._permission("ACTIVITY_OBSERVATION", view="ALLOW")
+        target_date = self._past_day()
+        master = ActivityMaster.objects.create(
+            activity_name="同名の活動", activity_category=ActivityMaster.Category.OTHER,
+        )
+        first = ActivityRecord.objects.create(
+            facility_user=self.user, activity_master=master, recorder=self.staff,
+            attendance=ActivityRecord.Attendance.PARTICIPATED, supplement="  ",
+        )
+        second = ActivityRecord.objects.create(
+            facility_user=self.user, activity_master=master, recorder=self.staff,
+            attendance=ActivityRecord.Attendance.ABSENT, supplement="活動補足あり",
+        )
+        ActivityRecord.objects.filter(pk=first.pk).update(
+            created_at=timezone.make_aware(datetime.combine(target_date, time(14, 0))),
+        )
+        ActivityRecord.objects.filter(pk=second.pk).update(
+            created_at=timezone.make_aware(datetime.combine(target_date, time(13, 0))),
+        )
+        reaction = ActivityObservationRecord.objects.create(
+            activity_record=first, recorder=self.staff,
+            record_category=ActivityObservationRecord.RecordCategory.REACTION,
+            content="反応記録A", publish_status=ActivityObservationRecord.PublishStatus.PRIVATE,
+        )
+        note = ActivityObservationRecord.objects.create(
+            activity_record=first, recorder=self.staff,
+            record_category=ActivityObservationRecord.RecordCategory.SPECIAL,
+            content="特記事項記録B", publish_status=ActivityObservationRecord.PublishStatus.PRIVATE,
+        )
+        second_note = ActivityObservationRecord.objects.create(
+            activity_record=second, recorder=self.staff,
+            record_category=ActivityObservationRecord.RecordCategory.SPECIAL,
+            content="別活動の特記事項", publish_status=ActivityObservationRecord.PublishStatus.PRIVATE,
+        )
+        ActivityObservationRecord.objects.filter(pk=reaction.pk).update(
+            created_at=timezone.make_aware(datetime.combine(target_date, time(15, 0))),
+        )
+        ActivityObservationRecord.objects.filter(pk=note.pk).update(
+            created_at=timezone.make_aware(datetime.combine(target_date, time(14, 30))),
+        )
+        ActivityObservationRecord.objects.filter(pk=second_note.pk).update(
+            created_at=timezone.make_aware(datetime.combine(target_date, time(13, 30))),
+        )
+        other_user = FacilityUser.objects.create(
+            full_name="別の観察対象者", name_kana="ベツノカンサツタイショウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1,
+        )
+        other_user_activity = ActivityRecord.objects.create(
+            facility_user=other_user, activity_master=master, recorder=self.staff,
+            attendance=ActivityRecord.Attendance.PARTICIPATED, supplement="別利用者の親情報",
+        )
+        ActivityRecord.objects.filter(pk=other_user_activity.pk).update(
+            created_at=timezone.make_aware(datetime.combine(target_date, time(12, 0))),
+        )
+        ActivityObservationRecord.objects.create(
+            activity_record=other_user_activity, recorder=self.staff,
+            record_category=ActivityObservationRecord.RecordCategory.REACTION,
+            content="別利用者の観察情報", publish_status=ActivityObservationRecord.PublishStatus.PRIVATE,
+        )
+        other_day = target_date - timedelta(days=1)
+        other_day_activity = ActivityRecord.objects.create(
+            facility_user=self.user, activity_master=master, recorder=self.staff,
+            attendance=ActivityRecord.Attendance.PARTICIPATED, supplement="別日の親情報",
+        )
+        ActivityRecord.objects.filter(pk=other_day_activity.pk).update(
+            created_at=timezone.make_aware(datetime.combine(other_day, time(12, 0))),
+        )
+        ActivityObservationRecord.objects.create(
+            activity_record=other_day_activity, recorder=self.staff,
+            record_category=ActivityObservationRecord.RecordCategory.SPECIAL,
+            content="別日の観察情報", publish_status=ActivityObservationRecord.PublishStatus.PRIVATE,
+        )
+
+        response = self.client.get("/staff/user-records/", {
+            "facility_user_id": self.user.pk, "target_date": target_date.isoformat(),
+        })
+        self.assertEqual(response.status_code, 200)
+        section = response.context["record_sections"][0]
+        self.assertEqual([item["record_type"] for item in section["entries"]], ["activity", "activity"])
+        grouped = section["entries"]
+        self.assertEqual([item["record"].pk for item in grouped], [first.pk, second.pk])
+        self.assertEqual([item["record"].pk for item in grouped[0]["observations"]],
+                         [reaction.pk, note.pk])
+        self.assertEqual([item["record"].pk for item in grouped[1]["observations"]], [second_note.pk])
+        self.assertEqual(grouped[0]["detail_url"],
+                         f"/staff/activity-records/?date={target_date.isoformat()}&record_id={first.pk}")
+        self.assertEqual(grouped[0]["observations"][0]["detail_url"],
+                         f"/staff/activity-observations/?date={target_date.isoformat()}&record_id={reaction.pk}")
+        # The flat, permission-filtered source list remains available to callers unchanged.
+        self.assertEqual(sum(entry["record_type"] == "activity" for entry in response.context["entries"]), 2)
+        self.assertEqual(sum(entry["record_type"] == "observation" for entry in response.context["entries"]), 3)
+        self.assertContains(response, "活動観察")
+        self.assertContains(response, "様子・反応")
+        self.assertContains(response, "特記事項")
+        self.assertContains(response, "反応記録A")
+        self.assertContains(response, "特記事項記録B")
+        self.assertContains(response, "別活動の特記事項")
+        self.assertContains(response, "活動補足あり")
+        self.assertNotContains(response, "別利用者の観察情報")
+        self.assertNotContains(response, "別利用者の親情報")
+        self.assertNotContains(response, "別日の観察情報")
+        self.assertNotContains(response, "別日の親情報")
+        self.assertEqual(response.content.decode().count("活動内容補足"), 1)
+        self.assertEqual(response.content.decode().count("活動観察</h4>"), 2)
+        self.assertEqual(response.content.decode().count("反応記録A"), 1)
+        self.assertEqual(response.content.decode().count("特記事項記録B"), 1)
+
+    def test_activity_without_observations_has_no_empty_observation_area_and_blank_supplement(self):
+        self._permission("ACTIVITY_RECORD", view="ALLOW")
+        self._permission("ACTIVITY_OBSERVATION", view="ALLOW")
+        target_date = self._past_day()
+        master = ActivityMaster.objects.create(
+            activity_name="観察なし活動", activity_category=ActivityMaster.Category.OTHER,
+        )
+        activity = ActivityRecord.objects.create(
+            facility_user=self.user, activity_master=master, recorder=self.staff,
+            attendance=ActivityRecord.Attendance.PARTICIPATED, supplement=" \t ",
+        )
+        ActivityRecord.objects.filter(pk=activity.pk).update(
+            created_at=timezone.make_aware(datetime.combine(target_date, time(10, 0))),
+        )
+        response = self.client.get("/staff/user-records/", {
+            "facility_user_id": self.user.pk, "target_date": target_date.isoformat(),
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "観察なし活動")
+        self.assertNotContains(response, "ur-observations")
+        self.assertNotContains(response, "活動内容補足")
+        self.assertNotContains(response, "記録なし")
+        activity_filter = self.client.get("/staff/user-records/", {
+            "facility_user_id": self.user.pk, "target_date": target_date.isoformat(),
+            "record_type": "activity",
+        })
+        self.assertEqual(activity_filter.status_code, 200)
+        self.assertContains(activity_filter, "観察なし活動")
+        self.assertNotContains(activity_filter, "ur-observations")
+        observation_filter = self.client.get("/staff/user-records/", {
+            "facility_user_id": self.user.pk, "target_date": target_date.isoformat(),
+            "record_type": "observation",
+        })
+        self.assertEqual(observation_filter.status_code, 200)
+        self.assertContains(observation_filter, "記録なし")
+
+    def test_activity_and_observation_filters_keep_independent_query_boundaries(self):
+        self._permission("ACTIVITY_RECORD", view="ALLOW")
+        self._permission("ACTIVITY_OBSERVATION", view="ALLOW")
+        target_date = self._past_day()
+        master = ActivityMaster.objects.create(
+            activity_name="検索境界活動", activity_category=ActivityMaster.Category.OTHER,
+        )
+        activity = ActivityRecord.objects.create(
+            facility_user=self.user, activity_master=master, recorder=self.staff,
+            attendance=ActivityRecord.Attendance.PARTICIPATED, supplement="親だけの内容",
+        )
+        ActivityRecord.objects.filter(pk=activity.pk).update(
+            created_at=timezone.make_aware(datetime.combine(target_date, time(11, 0))),
+        )
+        observation = ActivityObservationRecord.objects.create(
+            activity_record=activity, recorder=self.staff,
+            record_category=ActivityObservationRecord.RecordCategory.REACTION,
+            content="観察のみの内容", publish_status=ActivityObservationRecord.PublishStatus.PRIVATE,
+        )
+        activity_only = self.client.get("/staff/user-records/", {
+            "facility_user_id": self.user.pk, "target_date": target_date.isoformat(),
+            "record_type": "activity",
+        })
+        self.assertEqual(activity_only.status_code, 200)
+        self.assertEqual([entry["record_type"] for entry in activity_only.context["entries"]], ["activity"])
+        self.assertNotContains(activity_only, "観察のみの内容")
+
+        observation_only = self.client.get("/staff/user-records/", {
+            "facility_user_id": self.user.pk, "target_date": target_date.isoformat(),
+            "record_type": "observation",
+        })
+        self.assertEqual(observation_only.status_code, 200)
+        self.assertEqual([entry["record_type"] for entry in observation_only.context["entries"]], ["observation"])
+        self.assertContains(observation_only, "観察のみの内容")
+        self.assertNotContains(observation_only, "検索境界活動")
+        self.assertNotContains(observation_only, "親だけの内容")
+        self.assertEqual(observation_only.content.decode().count('class="ur-section-heading"'), 1)
+
+    def test_authorized_empty_sections_show_empty_state_without_revealing_other_types(self):
+        self._permission("HEALTH_RECORD", view="ALLOW")
+        self._permission("WATER_RECORD", view="ALLOW")
+        response = self.client.get("/staff/user-records/", {
+            "facility_user_id": self.user.pk, "target_date": self._past_day().isoformat(),
+        })
+        self.assertEqual(response.status_code, 200)
+        sections = response.context["record_sections"]
+        self.assertEqual([section["key"] for section in sections], ["health", "water"])
+        self.assertTrue(all(not section["has_records"] for section in sections))
+        self.assertEqual(response.content.decode().count("記録なし"), 2)
+        self.assertContains(response, "閲覧可能な記録はありません。")
+        self.assertNotContains(response, "ur-section-bath")
+        self.assertNotContains(response, "ur-section-meal")
+
+    def test_individual_type_filter_limits_sections_and_preserves_insight_category_boundary(self):
+        self._permission("HEALTH_RECORD", view="ALLOW")
+        self._permission("OTHER_RECORD", view="ALLOW")
+        target_date = self._past_day()
+        health_insight = OtherRecord.objects.create(
+            record_category=OtherRecord.RecordCategory.HEALTH,
+            facility_user=self.user, recorder=self.staff, content="健康分類の閲覧可能記録",
+            publish_status=OtherRecord.PublishStatus.PRIVATE,
+        )
+        other_insight = OtherRecord.objects.create(
+            record_category=OtherRecord.RecordCategory.OTHER,
+            facility_user=self.user, recorder=self.staff, content="その他分類の閲覧可能記録",
+            publish_status=OtherRecord.PublishStatus.PRIVATE,
+        )
+        created_at = timezone.make_aware(datetime.combine(target_date, time(10, 0)))
+        OtherRecord.objects.filter(pk__in=(health_insight.pk, other_insight.pk)).update(created_at=created_at)
+        response = self.client.get("/staff/user-records/", {
+            "facility_user_id": self.user.pk, "target_date": target_date.isoformat(),
+            "record_type": "insight_health",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([section["key"] for section in response.context["record_sections"]], ["insight"])
+        self.assertContains(response, "気づき（健康）")
+        self.assertNotContains(response, "ur-section-health")
+        self.assertContains(response, "健康分類の閲覧可能記録")
+        self.assertNotContains(response, "その他分類の閲覧可能記録")
 
     def test_timed_records_are_newest_first_and_untimed_records_have_no_fake_time(self):
         self._permission("WATER_RECORD", view="ALLOW")
@@ -577,3 +853,133 @@ class A1TodayFacilityUsersTests(TestCase):
                         all_matching.content.index(self.other.full_name.encode()))
         self.assertLess(all_matching.content.index(self.other.full_name.encode()),
                         all_matching.content.index(self.basic.full_name.encode()))
+
+class A1UserRecordsVisualTests(TestCase):
+    def _render(self, timed=(), untimed=(), **overrides):
+        from datetime import date
+        from django.template.loader import render_to_string
+        user = SimpleNamespace(full_name="表示対象")
+        entries = list(timed) + list(untimed)
+        for entry in entries:
+            record_type = entry["record_type"]
+            entry.setdefault("section_key", {
+                "health": "health", "bath": "bath", "meal": "meal", "water": "water",
+                "activity": "activity", "observation": "observation",
+                "insight_health": "insight", "insight_meal": "insight", "insight_other": "insight",
+            }[record_type])
+            entry.setdefault("display_title", entry.get("title", ""))
+            entry.setdefault("display_kind", "")
+        context = {"today": date(2026, 11, 21), "target_date": date(2026, 11, 21),
+                   "selected_user": user, "has_search": True, "entries": entries,
+                   "timed_entries": timed, "untimed_entries": untimed, "users": [], "type_choices": [],
+                   "record_type": "all"}
+        context.update(overrides)
+        if not context["type_choices"] and not context.get("no_visible_types"):
+            context["type_choices"] = [(key, key) for key in (
+                "health", "bath", "meal", "water", "activity", "observation",
+                "insight_health", "insight_meal", "insight_other",
+            )]
+        context["record_sections"] = record_sections_for_display(
+            entries, context["type_choices"], context["record_type"],
+        ) if context.get("has_search") and not context.get("no_visible_types") else []
+        return render_to_string("core/a1_user_records.html", context)
+
+    def test_title_zero_and_empty_values_in_both_groups(self):
+        entry = {"record_type": "health", "record_type_label": "健康", "title": "健康記録（No.16 確定値）",
+                 "display_title": "健康記録（確定値）", "display_kind": "health_confirmed",
+                 "timestamp_label": "対象日", "timestamp": None, "details": [("確定体温", 0),
+                 ("空欄A", None), ("空欄B", "")], "detail_url": "/example/"}
+        timed = dict(entry, title="健康測定履歴（No.17）", display_title="健康測定履歴",
+                     display_kind="health_measurement", timestamp=timezone.now(),
+                     timestamp_text="2026-11-21 10:00")
+        html = self._render([timed], [entry])
+        self.assertIn("<title>利用者別記録（当日・過去） | Project A</title>", html)
+        self.assertIn("<h1>利用者別記録（当日・過去）</h1>", html)
+        self.assertEqual(html.count("0 ℃"), 2)
+        self.assertNotIn("空欄A", html)
+        self.assertNotIn("空欄B", html)
+        self.assertIn("健康記録（確定値）", html)
+        self.assertIn("健康測定履歴", html)
+        self.assertNotIn("No.16", html)
+        self.assertNotIn("No.17", html)
+        self.assertLess(html.index("健康記録（確定値）"), html.index("健康測定履歴"))
+        self.assertEqual(html.count('href="/example/"'), 2)
+
+    def test_meal_portions_preserve_values_and_bar_width(self):
+        for value, width in [("完食",100), ("9割",90), ("8割",80), ("7割",70), ("6割",60),
+                             ("5割",50), ("4割",40), ("3割",30), ("2割",20), ("1割",10), ("0割",0),
+                             ("提供なし",None), ("不明値",None)]:
+            with self.subTest(value=value):
+                entry = {"record_type":"meal", "record_type_label":"食事", "title":"食事記録",
+                         "timestamp_label":"", "timestamp":None,
+                         "details":[("主食摂取量",value),("副食摂取量","8割")], "detail_url":""}
+                html = self._render(untimed=[entry])
+                self.assertIn(f"<strong>{value}</strong>", html)
+                self.assertIn("width:80%", html)
+                if width is None:
+                    self.assertEqual(html.count('class="ur-bar"'), 1)
+                else:
+                    self.assertIn(f"width:{width}%", html)
+                    self.assertEqual(html.count('class="ur-bar"'), 2)
+                self.assertNotIn('class="ur-detail"', html)
+
+    def test_empty_states_are_distinct(self):
+        self.assertNotIn("閲覧可能な記録はありません。", self._render(has_search=False))
+        self.assertIn("閲覧可能な記録はありません。", self._render())
+        self.assertIn("閲覧できる記録種別がありません。", self._render(no_visible_types=True))
+
+    def test_sections_follow_fixed_order_and_keep_same_type_rows_in_input_order(self):
+        rows = [
+            {"record_type": "water", "title": "水分記録（No.20）", "display_title": "水分記録",
+             "timestamp": timezone.now(), "details": [("特記事項", "新しい水分記録")]},
+            {"record_type": "health", "title": "健康測定履歴（No.17）", "display_title": "健康測定履歴",
+             "display_kind": "health_measurement", "timestamp": timezone.now(), "details": []},
+            {"record_type": "activity", "title": "活動記録（季節の制作活動）", "display_title": "活動記録",
+             "record": SimpleNamespace(pk=77), "timestamp": timezone.now(),
+             "details": [("活動名", "季節の制作活動")]},
+            {"record_type": "insight_health", "title": "気づき記録（健康）", "display_title": "気づき（健康）",
+             "timestamp": timezone.now(), "details": [("記録内容", "健康の気づき")]},
+            {"record_type": "health", "title": "健康記録（No.16 確定値）", "display_title": "健康記録（確定値）",
+             "display_kind": "health_confirmed", "timestamp": None, "details": [("確定体温", 36.5)]},
+            {"record_type": "water", "title": "水分記録（No.20）", "display_title": "水分記録",
+             "timestamp": timezone.now() - timedelta(hours=1), "details": [("特記事項", "古い水分記録")]},
+            {"record_type": "bath", "title": "入浴記録（No.18）", "display_title": "入浴記録",
+             "timestamp": None, "details": [("実施状態", "実施")]},
+            {"record_type": "meal", "title": "食事記録（昼食）", "display_title": "昼食",
+             "timestamp": timezone.now(), "details": [("主食摂取量", "完食"), ("副食摂取量", "8割")]},
+            {"record_type": "observation", "title": "活動観察（No.22）", "display_title": "活動観察",
+             "record": SimpleNamespace(activity_record_id=77,
+                 get_record_category_display=lambda: "様子・反応"),
+             "timestamp": timezone.now(), "timestamp_text": "2026-11-21 10:00",
+             "timestamp_label": "記録日時", "detail_url": "/observation/77/",
+             "details": [("記録区分", "様子・反応"), ("記録内容", "活動への反応")]},
+        ]
+        allowed = [(key, key) for key in (
+            "health", "bath", "meal", "water", "activity", "observation", "insight_health",
+        )]
+        html = self._render(timed=rows, type_choices=allowed)
+        section_classes = [
+            "ur-section-health", "ur-section-bath", "ur-section-meal", "ur-section-water",
+            "ur-section-activity", "ur-section-insight",
+        ]
+        positions = [html.index(name) for name in section_classes]
+        self.assertEqual(positions, sorted(positions))
+        self.assertLess(html.index("健康記録（確定値）"), html.index("健康測定履歴"))
+        self.assertLess(html.index("新しい水分記録"), html.index("古い水分記録"))
+        self.assertNotIn("No.16", html)
+        self.assertNotIn("No.17", html)
+        self.assertNotIn("No.18", html)
+        self.assertNotIn("No.20", html)
+        self.assertNotIn("No.22", html)
+        self.assertNotIn("時刻を確認できる記録", html)
+        self.assertNotIn("時刻指定なし", html)
+        self.assertIn("活動への反応", html)
+        self.assertIn('href="/observation/77/"', html)
+
+    def test_meal_rows_stack_vertically_on_all_viewports(self):
+        css_path = __import__("pathlib").Path(__file__).parent / "static/core/staff-user-records/staff-user-records-theme.css"
+        css = css_path.read_text(encoding="utf-8")
+        self.assertIn(".user-records .ur-meal{grid-column:1/-1;display:grid", css)
+        self.assertIn("grid-template-columns:minmax(6.5rem,8rem) minmax(0,1fr)", css)
+        self.assertIn("@media(max-width:359px)", css)
+        self.assertIn("grid-template-columns:minmax(0,1fr)", css)

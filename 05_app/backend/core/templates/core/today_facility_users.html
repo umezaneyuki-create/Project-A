@@ -1,62 +1,12 @@
-<!doctype html>
-<html lang="ja">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>本日の利用者 | Project A</title>
-</head>
-<body>
-  <main>
-    <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-    <h1>本日の利用者</h1>
-    <p>{{ today|date:"Y年n月j日" }}</p>
-    <p><a href="{% url 'a1-user-records' %}">利用者ビュー（当日・過去）</a></p>
-    <p>本日の来所予定者を表示しています。在籍利用者は氏名または氏名カナで検索できます。</p>
-    <form method="get" action="{% url 'today-facility-users' %}">
-      <label for="facility-user-search">在籍利用者を検索</label>
-      <input id="facility-user-search" type="search" name="q" value="{{ search_query }}">
-      <button type="submit">検索</button>
-      {% if is_searching %}<a href="{% url 'today-facility-users' %}">検索を解除</a>{% endif %}
-    </form>
-    {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
-    {% if setting_message %}<p role="status">{{ setting_message }}</p>{% endif %}
-    <nav aria-label="日中業務">
-      <span>健康</span> · <span>水分＋</span> · {% if can_access_insights %}<a href="{% url 'insight-record-list' %}">気づき</a>{% else %}<span>気づき</span>{% endif %} · {% if can_access_photo_create %}<a href="{% url 'photo-list' %}">写真</a>{% else %}<span>写真</span>{% endif %}
-    </nav>
-    {% if can_access_bath_records %}<p><a href="{% url 'bath-record-list' %}">本日の入浴</a></p>{% endif %}
-    {% if can_access_activity_records %}<p><a href="{% url 'activity-record-list' %}">活動記録の登録・参照</a></p>{% endif %}
-    {% if can_access_activity_observations %}<p><a href="{% url 'activity-observation-list' %}">活動観察記録</a></p>{% endif %}
-    {% if is_searching %}
-      <h2>在籍利用者の検索結果（{{ rows|length }}名）</h2>
-    {% else %}
-      <h2>本日の来所予定（{{ rows|length }}名）</h2>
-    {% endif %}
-    {% if rows %}
-      <ul>
-      {% for row in rows %}
-        <li>
-          <h2>{{ row.facility_user.full_name }}</h2>
-          <p>来所予定：{{ row.visit_status }}</p>
-          {% if row.can_access_health %}<p><a href="{% url 'health-measurements' row.facility_user.pk %}">健康測定を記録・参照</a></p>{% endif %}
-          {% if can_view_water %}
-            <p>水分：{{ row.water_summary.cup_count }}杯{% if row.water_summary.last_water %} · 最終 {{ row.water_summary.last_water.created_at|date:"H:i" }}{% endif %}</p>
-            <p>推定量：{{ row.water_summary.estimated_ml }}mL</p>
-            <p><a href="{% url 'water-record-list' row.facility_user.pk %}">水分記録を見る</a></p>
-          {% endif %}
-          {% if can_create_water %}
-            {% if row.water_token %}
-              <form method="post" action="{% url 'water-record-add' row.facility_user.pk %}">
-                {% csrf_token %}
-                <input type="hidden" name="water_token" value="{{ row.water_token }}">
-                <button type="submit">水分＋1杯{% if cup_ml %}（{{ cup_ml }}mL）{% endif %}</button>
-              </form>
-            {% else %}<button type="button" disabled>水分＋1杯（設定確認が必要）</button>{% endif %}
-          {% endif %}
-        </li>
-      {% endfor %}
-      </ul>
-    {% elif is_searching %}<p>条件に一致する在籍利用者はいません。</p>
-    {% else %}<p>本日の来所予定者はいません。氏名または氏名カナで在籍利用者を検索できます。</p>{% endif %}
-  </main>
-</body>
-</html>
+{% load static %}<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>本日の利用者一覧 | Project A</title><link rel="stylesheet" href="{% static 'core/staff-today/staff-today-theme.css' %}"></head>
+<body class="staff-today"><header class="today-header"><a href="{% url 'staff-home' %}" aria-label="職員ページへ戻る"><img src="{% static 'core/notebook/icons/svg/back.svg' %}" alt=""></a><h1>本日の利用者一覧</h1></header><main class="today-shell">
+<div class="today-meta"><div class="today-meta-info"><div class="today-date"><img src="{% static 'core/notebook/icons/svg/calendar.svg' %}" alt=""><div><span class="today-date-label">対象日</span><strong>{{ today|date:"Y年n月j日" }}（{{ today|date:"D" }}）</strong></div></div><strong class="today-count"><img src="{% static 'core/notebook/icons/svg/person.svg' %}" alt="">対象 {{ rows|length }}名</strong></div><a href="{% url 'a1-user-records' %}">利用者別記録（当日・過去）</a></div>
+<div class="today-search-block"><form method="get" action="{% url 'today-facility-users' %}" class="today-search"><label for="facility-user-search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"></circle><path d="m15 15 6 6"></path></svg>在籍利用者を検索</label><input id="facility-user-search" type="search" name="q" value="{{ search_query }}" placeholder="氏名または氏名カナを入力"><button type="submit">検索</button>{% if is_searching %}<a href="{% url 'today-facility-users' %}">検索を解除</a>{% endif %}</form><p>本日の来所予定者を表示しています。在籍利用者は氏名または氏名カナで検索できます。</p></div>
+{% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}{% if setting_message %}<p role="status" class="today-alert">{{ setting_message }}</p>{% endif %}
+<nav class="today-overview" aria-label="日中業務"><div class="today-overview-group"><span class="today-guide health"><img src="{% static 'core/notebook/icons/svg/health.svg' %}" alt="">健康</span><span class="today-guide water"><img src="{% static 'core/notebook/icons/svg/water.svg' %}" alt="">水分＋</span>{% if can_access_insights %}<a class="today-overview-link insight" href="{% url 'insight-record-list' %}"><svg class="today-insight-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 10c0 4.4-4 8-9 8-1.5 0-2.9-.3-4.1-.9L3 20l1.4-4.7C3 13.9 2 12 2 10c0-4.4 4.5-8 10-8s9 3.6 9 8Z"></path><path d="M7 9h10M7 12h7"></path></svg>気づき</a>{% else %}<span class="today-guide insight">気づき</span>{% endif %}{% if can_access_photo_create %}<span class="today-overview-link photo"><img src="{% static 'core/notebook/icons/svg/camera.svg' %}" alt=""><a href="{% url 'photo-list' %}">写真</a></span>{% else %}<span class="today-guide photo">写真</span>{% endif %}</div><div class="today-overview-group today-secondary">{% if can_access_bath_records %}<a class="today-overview-link" href="{% url 'bath-record-list' %}">本日の入浴</a>{% endif %}{% if can_access_activity_records %}<a class="today-overview-link" href="{% url 'activity-record-list' %}">活動記録の登録・参照</a>{% endif %}{% if can_access_activity_observations %}<a class="today-overview-link" href="{% url 'activity-observation-list' %}">活動観察記録</a>{% endif %}</div></nav>
+{% if is_searching %}<h2>在籍利用者の検索結果（{{ rows|length }}名）</h2>{% else %}<h2>本日の来所予定（{{ rows|length }}名）</h2>{% endif %}
+{% if rows %}<ul class="today-list">{% for row in rows %}<li class="today-card"><div class="today-person"><h3><img src="{% static 'core/notebook/icons/svg/person.svg' %}" alt="">{{ row.facility_user.full_name }}</h3><a class="today-detail" href="{% url 'a1-user-records' %}?facility_user_id={{ row.facility_user.pk }}&amp;target_date={{ today|date:'Y-m-d' }}"><span>詳細 ›</span></a><small>来所予定：{{ row.visit_status }}</small></div>
+{% if can_view_water %}<div class="today-water"><img src="{% static 'core/notebook/icons/svg/water.svg' %}" alt=""><strong>本日の水分</strong><span>最終水分 {% if row.water_summary.last_water %}{{ row.water_summary.last_water.created_at|date:'H:i' }}{% else %}－{% endif %}</span><strong>{{ row.water_summary.cup_count }}杯／{{ row.water_summary.estimated_ml }}mL</strong><a href="{% url 'water-record-list' row.facility_user.pk %}">水分記録を見る</a></div>{% endif %}
+<div class="today-actions">{% if row.can_access_health %}<a class="today-action health" href="{% url 'health-measurements' row.facility_user.pk %}"><img src="{% static 'core/notebook/icons/svg/health.svg' %}" alt="">健康</a>{% endif %}
+{% if can_create_water %}{% if row.water_token %}<form method="post" action="{% url 'water-record-add' row.facility_user.pk %}">{% csrf_token %}<input type="hidden" name="water_token" value="{{ row.water_token }}"><button class="today-action water" type="submit"><img src="{% static 'core/notebook/icons/svg/water.svg' %}" alt="">水分＋<span class="sr-only">1杯{% if cup_ml %}（{{ cup_ml }}mL）{% endif %}</span></button></form>{% else %}<button class="today-action water" type="button" disabled>水分＋1杯（設定確認が必要）</button>{% endif %}{% endif %}
+{% if can_create_insights %}<a class="today-action insight" href="{% url 'insight-record-list' %}?facility_user_id={{ row.facility_user.pk }}&amp;date={{ today|date:'Y-m-d' }}"><svg class="today-insight-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 10c0 4.4-4 8-9 8-1.5 0-2.9-.3-4.1-.9L3 20l1.4-4.7C3 13.9 2 12 2 10c0-4.4 4.5-8 10-8s9 3.6 9 8Z"></path><path d="M7 9h10M7 12h7"></path></svg>気づき</a>{% endif %}{% if can_access_photo_create %}<a class="today-action photo" href="{% url 'photo-list' %}?facility_user_id={{ row.facility_user.pk }}"><img src="{% static 'core/notebook/icons/svg/camera.svg' %}" alt="">写真</a>{% endif %}</div></li>{% endfor %}</ul>{% elif is_searching %}<p>条件に一致する在籍利用者はいません。</p>{% else %}<p>本日の来所予定者はいません。氏名または氏名カナで在籍利用者を検索できます。</p>{% endif %}</main></body></html>

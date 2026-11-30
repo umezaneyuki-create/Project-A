@@ -5,57 +5,208 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>水分記録 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-water/staff-water-theme.css' %}?v=1.0">
 </head>
-<body>
-  <main data-a1-voice-page="water">
-    <p><a href="{% url 'today-facility-users' %}">本日の利用者一覧へ戻る</a></p>
-    <h1>{{ facility_user.full_name }}さんの水分記録</h1>
-    <p>{{ today|date:"Y年n月j日" }}{% if can_view_water %} · 1杯換算 {{ cup_ml|default:"未設定" }}{% if cup_ml %}mL{% endif %}{% endif %}</p>
-    {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
-    {% if can_view_water and setting_message %}<p role="status">{{ setting_message }}</p>{% endif %}
+<body class="water-page">
+  <header class="water-header">
+    <a class="water-back" href="{% url 'today-facility-users' %}">
+      <img src="{% static 'core/staff-water/assets/icons/back.svg' %}" alt="">
+      <span>本日の利用者一覧へ戻る</span>
+    </a>
+    <h1><img src="{% static 'core/staff-water/assets/icons/water.svg' %}" alt="">水分記録</h1>
+  </header>
+
+  <main class="water-shell" data-a1-voice-page="water">
+    <section class="water-person water-panel" aria-label="対象利用者">
+      <div class="water-person__identity">
+        <h2><img src="{% static 'core/staff-water/assets/icons/user.svg' %}" alt="">{{ facility_user.full_name }}さん</h2>
+        <p><img src="{% static 'core/staff-water/assets/icons/calendar.svg' %}" alt="">{{ today|date:"Y年n月j日" }}（本日）</p>
+      </div>
+      <p class="water-standard">標準換算量：<strong>{% if cup_ml %}1杯 {{ cup_ml }}mL{% else %}未設定{% endif %}</strong></p>
+    </section>
+
+    {% if result_message %}<p class="water-feedback" role="status">{{ result_message }}</p>{% endif %}
+    {% if setting_message and can_create_water %}<p class="water-setting-message" role="status">{{ setting_message }}</p>{% endif %}
+
     {% if can_view_water %}
-      <p>合計 {{ summary.cup_count }}杯 · 推定 {{ summary.estimated_ml }}mL</p>
-      {% if summary.last_water %}<p>最終水分：{{ summary.last_water.created_at|date:"H:i" }}（{{ summary.last_water.cup_count }}杯）</p>{% else %}<p>最終水分：記録なし</p>{% endif %}
-    {% endif %}
-    {% if can_create_water and water_token %}
-      <form method="post" action="{% url 'water-record-add' facility_user.pk %}">
-        {% csrf_token %}
-        <input type="hidden" name="water_token" value="{{ water_token }}">
-        <button type="submit">水分＋1杯（{{ cup_ml }}mL）</button>
-      </form>
-    {% endif %}
-    {% if can_create_water %}
-      <section aria-labelledby="water-entry-heading">
-        <h2 id="water-entry-heading">水分記録を入力</h2>
-        <form method="post" action="{% url 'water-record-add' facility_user.pk %}">
+    <section class="water-overview water-panel" aria-label="本日の水分集計">
+      <div class="water-totals">
+        <article class="water-total-card">
+          <span>本日の提供杯数</span>
+          <strong>{{ summary.cup_count }}<small>杯</small></strong>
+        </article>
+        <article class="water-total-card">
+          <span>推定水分量</span>
+          <strong>{{ summary.estimated_ml }}<small>mL</small></strong>
+        </article>
+        <p class="water-last"><img src="{% static 'core/staff-water/assets/icons/history.svg' %}" alt="">
+          最終水分：{% if summary.last_water %}{{ summary.last_water.created_at|date:"H:i" }}{% else %}記録なし{% endif %}
+        </p>
+      </div>
+      {% if can_create_water %}
+      <div class="water-actions">
+        {% if water_token %}
+        <form method="post" action="{% url 'water-record-add' facility_user.pk %}" data-water-quick-form>
           {% csrf_token %}
-          <input type="hidden" name="record_action" value="create_entry">
-          <input type="hidden" name="water_entry_token" value="{{ water_entry_token }}">
-          {{ water_entry_form.as_p }}
-          <button type="submit">水分記録を保存</button>
+          <input type="hidden" name="water_token" value="{{ water_token }}">
+          <button class="water-button water-button--primary water-button--quick" type="submit">
+            <img src="{% static 'core/staff-water/assets/icons/water.svg' %}" alt="">水分＋1杯（{{ cup_ml }}mL）
+          </button>
         </form>
-      </section>
+        {% else %}
+        <button class="water-button water-button--primary water-button--quick" type="button" disabled>
+          <img src="{% static 'core/staff-water/assets/icons/water.svg' %}" alt="">水分＋1杯
+        </button>
+        {% endif %}
+        <button class="water-button water-button--secondary" type="button" data-open-water-dialog="water-entry-dialog">水分記録の詳細入力</button>
+      </div>
+      {% endif %}
+    </section>
     {% endif %}
+
+    {% if can_create_water %}
+    <dialog class="water-dialog" id="water-entry-dialog" aria-labelledby="water-entry-title"
+            data-open-on-load="{% if water_entry_form.errors %}true{% else %}false{% endif %}">
+      <form method="post" action="{% url 'water-record-add' facility_user.pk %}" class="water-dialog__form"
+            data-water-entry-form data-cup-ml="{{ cup_ml|default_if_none:'' }}" data-cup-enabled="{% if cup_ml %}true{% else %}false{% endif %}">
+        {% csrf_token %}
+        <input type="hidden" name="record_action" value="create_entry">
+        <input type="hidden" name="water_entry_token" value="{{ water_entry_token }}">
+        <div class="water-dialog__head">
+          <h2 id="water-entry-title"><img src="{% static 'core/staff-water/assets/icons/water.svg' %}" alt="">水分記録の詳細入力</h2>
+          <button class="water-icon-button" type="button" aria-label="閉じる" data-close-water-dialog>
+            <img src="{% static 'core/staff-water/assets/icons/close.svg' %}" alt="">
+          </button>
+        </div>
+        <div class="water-dialog__body">
+          <div class="water-identity">
+            <strong>{{ facility_user.full_name }}さん</strong>
+            <span>{{ today|date:"Y年n月j日" }}（本日）</span>
+            <span>1杯換算量：{% if cup_ml %}{{ cup_ml }}mL{% else %}未設定{% endif %}</span>
+          </div>
+          {{ water_entry_form.non_field_errors }}
+          <fieldset class="water-choice-fieldset">
+            <legend>入力方法</legend>
+            <div class="water-choice-row">
+              {% with selected_type=water_entry_form.entry_type.value %}
+              <label class="water-choice">
+                <input type="radio" name="entry_type" value="note_only" {% if selected_type == 'note_only' or not selected_type or not cup_ml %}checked{% endif %}>
+                <span>特記事項のみ</span>
+              </label>
+              <label class="water-choice">
+                <input type="radio" name="entry_type" value="cups_and_note" {% if selected_type == 'cups_and_note' and cup_ml %}checked{% endif %} {% if not cup_ml %}disabled{% endif %}>
+                <span>杯数＋特記事項</span>
+              </label>
+              {% endwith %}
+            </div>
+            {% for error in water_entry_form.entry_type.errors %}<p class="water-field-error">{{ error }}</p>{% endfor %}
+          </fieldset>
+
+          <div class="water-entry-quantity" data-water-cup-fields {% if water_entry_form.entry_type.value != 'cups_and_note' or not cup_ml %}hidden{% endif %}>
+            <label for="{{ water_entry_form.cup_count.id_for_label }}">提供杯数 <em>必須</em></label>
+            <div class="water-stepper">
+              <button class="water-button water-stepper__button" type="button" data-water-step="down" aria-label="1杯減らす" disabled>
+                <img src="{% static 'core/staff-water/assets/icons/minus.svg' %}" alt="">
+              </button>
+              {{ water_entry_form.cup_count }}<span>杯</span>
+              <button class="water-button water-stepper__button" type="button" data-water-step="up" aria-label="1杯増やす">
+                <img src="{% static 'core/staff-water/assets/icons/plus.svg' %}" alt="">
+              </button>
+            </div>
+            {% for error in water_entry_form.cup_count.errors %}<p class="water-field-error">{{ error }}</p>{% endfor %}
+            <p class="water-estimate">推定水分量 <strong data-water-estimate aria-live="polite">—</strong></p>
+          </div>
+
+          <div class="water-form-field">
+            <label for="{{ water_entry_form.drink_type.id_for_label }}">飲料種別 <small>任意</small></label>
+            {{ water_entry_form.drink_type }}
+            {% for error in water_entry_form.drink_type.errors %}<p class="water-field-error">{{ error }}</p>{% endfor %}
+          </div>
+          <div class="water-form-field">
+            <div class="water-field-heading"><label for="{{ water_entry_form.special_note.id_for_label }}">特記事項 <em>必須</em></label><span data-water-mic-slot></span></div>
+            {{ water_entry_form.special_note }}
+            {% for error in water_entry_form.special_note.errors %}<p class="water-field-error">{{ error }}</p>{% endfor %}
+            <p class="water-field-help">杯数を記録する場合は、提供時の様子も入力してください。</p>
+          </div>
+        </div>
+        <footer class="water-dialog__footer">
+          <button class="water-button water-button--primary" type="submit">水分記録を保存</button>
+          <button class="water-button water-button--secondary" type="button" data-close-water-dialog>閉じる</button>
+        </footer>
+      </form>
+    </dialog>
+    {% endif %}
+
     {% if can_view_water %}
-      <h2>本日の記録</h2>
-      {% if summary.records %}
-        <ol>
-        {% for record in summary.records %}
-          <li>
-            {{ record.created_at|date:"H:i" }} · {% if record.cup_count %}{{ record.cup_count }}杯（{{ record.cup_ml }}mL/杯）{% else %}特記事項のみ{% endif %}
-            {% if record.drink_type %} · {{ record.drink_type }}{% endif %}
-            {% if record.special_note %}<p>特記事項：{{ record.special_note }}</p><p>公開状態：{{ record.note_publish_status }} · 確認状態：{{ record.note_confirmation_status }}{% if record.note_confirmed_at %}（{{ record.note_confirmed_at|date:"Y-m-d H:i" }}）{% endif %}</p>{% endif %}
-            {% if can_delete_water %}
-              <form method="post" action="{% url 'water-record-cancel' facility_user.pk record.pk %}" onsubmit="return confirm('この水分記録1件を取り消しますか？');">
-                {% csrf_token %}<button type="submit">この1件を取り消す</button>
-              </form>
-            {% endif %}
-          </li>
-        {% endfor %}
-        </ol>
-      {% else %}<p>本日の記録はありません。</p>{% endif %}
+    <section class="water-history-section" aria-labelledby="water-history-title">
+      <div class="water-section-heading"><h2 id="water-history-title"><img src="{% static 'core/staff-water/assets/icons/history.svg' %}" alt="">本日の記録履歴</h2><span class="water-badge">{{ summary.records|length }}件</span></div>
+      <div class="water-history water-panel">
+        {% if summary.records %}
+        <table class="water-history-table">
+          <thead><tr><th scope="col">記録時刻</th><th scope="col">提供杯数</th><th scope="col">推定水分量</th><th scope="col">飲料種別・特記事項</th><th scope="col">記録職員</th><th scope="col">操作</th></tr></thead>
+          <tbody>
+          {% for record in summary.records reversed %}
+            <tr>
+              <td data-label="記録時刻"><strong>{{ record.created_at|date:"H:i" }}</strong></td>
+              <td data-label="提供杯数">{% if record.cup_count %}{{ record.cup_count }}杯{% else %}<span class="water-muted">特記事項のみ</span>{% endif %}</td>
+              <td data-label="推定水分量">
+                {% if record.cup_count %}{% widthratio record.cup_count 1 record.cup_ml as record_estimated_ml %}<strong>{{ record_estimated_ml }}mL</strong><small class="water-meta">1杯 {{ record.cup_ml }}mL</small>{% else %}<span class="water-muted">—（集計対象外）</span>{% endif %}
+              </td>
+              <td class="water-history__details" data-label="飲料種別・特記事項">
+                {% if record.drink_type %}<p>{{ record.drink_type }}</p>{% endif %}
+                {% if record.special_note %}<p class="water-note">{{ record.special_note }}</p><div class="water-statuses"><span class="water-badge {% if record.note_confirmation_status == '未確認' %}water-badge--warning{% endif %}">確認：{{ record.note_confirmation_status }}</span><span class="water-badge water-badge--private">公開：{{ record.note_publish_status }}</span>{% if record.note_confirmed_at %}<small>確認日時：{{ record.note_confirmed_at|date:"Y-m-d H:i" }}</small>{% endif %}</div>
+                {% else %}<span class="water-muted">特記事項なし</span>{% endif %}
+              </td>
+              <td data-label="記録職員">{{ record.recorded_by.full_name }}</td>
+              <td class="water-history__actions" data-label="操作">
+                <button class="water-button water-button--secondary" type="button" data-open-water-detail
+                        data-time="{{ record.created_at|date:'H:i' }}" data-cups="{% if record.cup_count %}{{ record.cup_count }}{% endif %}"
+                        data-cup-ml="{% if record.cup_count %}{{ record.cup_ml }}{% endif %}" data-drink="{{ record.drink_type }}"
+                        data-note="{{ record.special_note }}" data-recorder="{{ record.recorded_by.full_name }}"
+                        data-confirmation="{{ record.note_confirmation_status|default:'' }}" data-publish="{{ record.note_publish_status|default:'' }}"
+                        data-confirmed-at="{% if record.note_confirmed_at %}{{ record.note_confirmed_at|date:'Y-m-d H:i' }}{% endif %}">
+                  詳細
+                </button>
+                {% if can_delete_water %}<button class="water-button water-button--danger" type="button" data-open-water-cancel
+                        data-cancel-url="{% url 'water-record-cancel' facility_user.pk record.pk %}"
+                        data-time="{{ record.created_at|date:'H:i' }}" data-cups="{% if record.cup_count %}{{ record.cup_count }}{% endif %}"
+                        data-cup-ml="{% if record.cup_count %}{{ record.cup_ml }}{% endif %}">取消</button>{% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        {% else %}<p class="water-empty">本日の記録はありません。</p>{% endif %}
+      </div>
+    </section>
+
+    <dialog class="water-dialog" id="water-detail-dialog" aria-labelledby="water-detail-title">
+      <div class="water-dialog__head"><h2 id="water-detail-title">水分記録の詳細</h2><button class="water-icon-button" type="button" aria-label="閉じる" data-close-water-dialog><img src="{% static 'core/staff-water/assets/icons/close.svg' %}" alt=""></button></div>
+      <div class="water-dialog__body"><dl class="water-detail-list">
+        <div><dt>対象利用者</dt><dd>{{ facility_user.full_name }}</dd></div><div><dt>記録時刻</dt><dd data-detail-time></dd></div>
+        <div><dt>提供杯数</dt><dd data-detail-cups></dd></div><div><dt>推定水分量</dt><dd data-detail-amount></dd></div>
+        <div><dt>記録時の1杯換算量</dt><dd data-detail-cup-ml></dd></div><div><dt>飲料種別</dt><dd data-detail-drink></dd></div>
+        <div><dt>特記事項</dt><dd data-detail-note></dd></div><div><dt>記録職員</dt><dd data-detail-recorder></dd></div>
+        <div data-detail-status-row><dt>確認状態</dt><dd data-detail-confirmation></dd></div>
+        <div data-detail-publish-row><dt>公開状態</dt><dd data-detail-publish></dd></div>
+        <div data-detail-confirmed-row><dt>確認日時</dt><dd data-detail-confirmed-at></dd></div>
+      </dl></div>
+      <footer class="water-dialog__footer"><button class="water-button water-button--secondary" type="button" data-close-water-dialog>閉じる</button></footer>
+    </dialog>
+
+    {% if can_delete_water %}
+    <dialog class="water-dialog" id="water-cancel-dialog" aria-labelledby="water-cancel-title">
+      <div class="water-dialog__head"><h2 id="water-cancel-title">水分記録の取消</h2><button class="water-icon-button" type="button" aria-label="閉じる" data-close-water-dialog><img src="{% static 'core/staff-water/assets/icons/close.svg' %}" alt=""></button></div>
+      <div class="water-dialog__body"><p class="water-cancel-summary" data-cancel-summary></p><p>対象の記録1件を取り消します。取り消し後、今日の集計は再計算されます。</p></div>
+      <form method="post" action="#" class="water-dialog__footer" data-water-cancel-form>{% csrf_token %}
+        <button class="water-button water-button--danger" type="submit">この記録を取り消す</button>
+        <button class="water-button water-button--secondary" type="button" data-close-water-dialog>戻る</button>
+      </form>
+    </dialog>
+    {% endif %}
     {% endif %}
   </main>
   <script src="{% static 'core/a1_voice_input.js' %}"></script>
+  <script src="{% static 'core/staff-water/staff-water.js' %}?v=1.0"></script>
 </body>
 </html>

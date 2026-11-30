@@ -1,6 +1,7 @@
 """Forms for the staff credential setup flow."""
 
 import json
+from decimal import Decimal
 
 from django import forms
 from django.core.validators import FileExtensionValidator
@@ -624,11 +625,17 @@ class WaterRecordEntryForm(forms.Form):
         label="入力方法",
         choices=((ENTRY_NOTE_ONLY, "特記事項のみ"), (ENTRY_CUPS_AND_NOTE, "杯数＋特記事項")),
     )
-    cup_count = forms.IntegerField(label="提供杯数", required=False, min_value=1)
-    drink_type = forms.CharField(label="飲料種別", required=False, strip=True)
+    cup_count = forms.IntegerField(
+        label="提供杯数", required=False, min_value=1,
+        widget=forms.NumberInput(attrs={"min": "1", "step": "1", "inputmode": "numeric", "disabled": "disabled"}),
+    )
+    drink_type = forms.CharField(
+        label="飲料種別", required=False, strip=True,
+        widget=forms.TextInput(attrs={"placeholder": "例：麦茶"}),
+    )
     special_note = forms.CharField(
         label="特記事項", required=True, strip=True,
-        widget=forms.Textarea(attrs={"rows": 3}),
+        widget=forms.Textarea(attrs={"rows": 3, "placeholder": "水分提供時の様子など"}),
     )
 
     def clean(self):
@@ -756,8 +763,16 @@ class HealthThresholdForm(forms.Form):
 
 
 class HealthMeasurementForm(forms.Form):
+    measured_time = forms.TimeField(
+        label="測定時間",
+        required=False,
+        input_formats=("%H:%M",),
+        widget=forms.TimeInput(format="%H:%M", attrs={"type": "time"}),
+    )
+    # Accept the legacy POST field only so that old clients cannot bypass the
+    # date check. New screens submit measured_time and combine it with target_date.
     measured_at = forms.DateTimeField(
-        label="測定日時",
+        label="測定日時", required=False,
         widget=forms.DateTimeInput(format="%Y-%m-%dT%H:%M", attrs={"type": "datetime-local"}),
     )
     temperature = forms.DecimalField(required=False, max_digits=5, decimal_places=1, label="体温（℃）")
@@ -768,8 +783,37 @@ class HealthMeasurementForm(forms.Form):
     weight = forms.DecimalField(required=False, max_digits=7, decimal_places=2, label="体重（kg）")
     height = forms.DecimalField(required=False, max_digits=7, decimal_places=2, label="身長（cm）")
 
+    def __init__(self, *args, target_date=None, **kwargs):
+        self.target_date = target_date
+        super().__init__(*args, **kwargs)
+
+    def clean_weight(self):
+        value = self.cleaned_data.get("weight")
+        if value is not None and value != value.quantize(Decimal("0.1")):
+            raise forms.ValidationError("体重は0.1kg単位で入力してください。")
+        return value
+
+    def clean_height(self):
+        value = self.cleaned_data.get("height")
+        if value is not None and value != value.quantize(Decimal("0.1")):
+            raise forms.ValidationError("身長は0.1cm単位で入力してください。")
+        return value
+
     def clean(self):
         cleaned = super().clean()
+        measured_time = cleaned.get("measured_time")
+        measured_at = cleaned.get("measured_at")
+        if measured_time is not None and measured_at is not None:
+            raise forms.ValidationError("測定時間を確認してください。")
+        if measured_time is None and measured_at is None:
+            raise forms.ValidationError("測定時間を入力してください。")
+        if measured_at is not None and self.target_date is not None:
+            measured_local_date = timezone.localtime(measured_at).date()
+            if measured_local_date != self.target_date:
+                self.add_error(
+                    "measured_at",
+                    "測定日と対象日が一致していません。対象日を確認してください。",
+                )
         fields = (
             "temperature", "systolic_blood_pressure", "diastolic_blood_pressure",
             "pulse", "oxygen_saturation", "weight", "height",
@@ -1027,20 +1071,32 @@ class MealRecordDeleteForm(forms.Form):
 
 
 class InsightCreateForm(forms.Form):
-    record_category = forms.ChoiceField(label="記録分類", choices=OtherRecord.RecordCategory.choices)
+    record_category = forms.ChoiceField(
+        label="記録分類", choices=[("", "分類を選択") , *OtherRecord.RecordCategory.choices]
+    )
     meal_menu = forms.ModelChoiceField(label="食事メニュー", queryset=MealMenu.objects.none(), required=False)
-    content = forms.CharField(label="気づき内容", strip=True, widget=forms.Textarea(attrs={"rows": 3}))
+    content = forms.CharField(label="気づき内容", strip=True, widget=forms.Textarea(attrs={
+        "rows": 4, "placeholder": "利用者の様子や気づいたことを入力してください",
+        "class": "insight-textarea",
+    }))
 
     def __init__(self, *args, target_date=None, categories=None, **kwargs):
         super().__init__(*args, **kwargs)
         categories = set(categories or OtherRecord.RecordCategory.values)
-        self.fields["record_category"].choices = [
+        self.fields["record_category"].choices = [("", "分類を選択"), *[
             (value, label) for value, label in OtherRecord.RecordCategory.choices if value in categories
-        ]
+        ]]
         menus = MealMenu.objects.none()
         if target_date is not None:
             menus = MealMenu.objects.filter(target_date=target_date).order_by("meal_type", "pk")
         self.fields["meal_menu"].queryset = menus
+        self.fields["meal_menu"].label_from_instance = (
+            lambda menu: f"{menu.get_meal_type_display()}：{menu.menu_content}"
+        )
+        if self["record_category"].value() == OtherRecord.RecordCategory.MEAL:
+            self.fields["meal_menu"].widget.attrs.pop("disabled", None)
+        else:
+            self.fields["meal_menu"].widget.attrs["disabled"] = "disabled"
 
     def clean(self):
         cleaned = super().clean()
@@ -1054,7 +1110,9 @@ class InsightCreateForm(forms.Form):
 
 
 class InsightContentForm(forms.Form):
-    content = forms.CharField(label="気づき内容", strip=True, widget=forms.Textarea(attrs={"rows": 3}))
+    content = forms.CharField(label="気づき内容", strip=True, widget=forms.Textarea(attrs={
+        "rows": 4, "class": "insight-textarea",
+    }))
 
 
 class InsightPublicationForm(forms.Form):
@@ -1062,7 +1120,9 @@ class InsightPublicationForm(forms.Form):
 
 
 class InsightDeleteForm(forms.Form):
-    reason = forms.CharField(label="誤登録理由", strip=True, widget=forms.Textarea(attrs={"rows": 2}))
+    reason = forms.CharField(label="誤登録理由", strip=True, widget=forms.Textarea(attrs={
+        "rows": 2, "class": "insight-textarea",
+    }))
     confirm_delete = forms.BooleanField(label="この1件の誤登録を削除することを確認しました", required=True)
 
 
@@ -1120,22 +1180,38 @@ class ActivityPlanForm(forms.Form):
 
 
 class ActivityRecordCreateForm(forms.Form):
-    activity_type = forms.ChoiceField(label="活動", choices=(("planned", "予定活動"), ("unplanned", "予定外活動")))
+    activity_type = forms.ChoiceField(
+        label="活動区分",
+        choices=(("", "選択してください"), ("planned", "予定活動"), ("unplanned", "予定外活動")),
+        widget=forms.RadioSelect,
+    )
     activity_plan = forms.ModelChoiceField(label="活動予定", queryset=ActivityPlan.objects.none(), required=False)
     activity_master = forms.ModelChoiceField(label="活動マスタ", queryset=ActivityMaster.objects.none(), required=False)
     facility_users = forms.ModelMultipleChoiceField(label="対象利用者", queryset=FacilityUser.objects.none(),
         widget=forms.CheckboxSelectMultiple, required=True)
-    attendance = forms.ChoiceField(label="参加状態", choices=ActivityRecord.Attendance.choices, required=True)
+    attendance = forms.ChoiceField(
+        label="参加状態", choices=(("", "選択してください"), *ActivityRecord.Attendance.choices),
+        required=True, widget=forms.RadioSelect,
+    )
     supplement = forms.CharField(label="活動内容補足", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 2}))
 
-    def __init__(self, *args, eligible_users=None, **kwargs):
+    def __init__(self, *args, eligible_users=None, target_date=None, allow_unplanned=True, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["facility_users"].queryset = eligible_users if eligible_users is not None else FacilityUser.objects.none()
-        self.fields["activity_plan"].queryset = ActivityPlan.objects.select_related("activity_master").order_by("target_date", "pk")
+        self.fields["facility_users"].label_from_instance = lambda row: row.full_name
+        plans = ActivityPlan.objects.select_related("activity_master")
+        self.fields["activity_plan"].queryset = (
+            plans.filter(target_date=target_date).order_by("start_time", "pk")
+            if target_date is not None else plans.none()
+        )
         self.fields["activity_plan"].label_from_instance = lambda row: (
             f"{row.target_date:%Y-%m-%d} {row.activity_master.activity_name} "
             f"{row.start_time:%H:%M}" if row.start_time else f"{row.target_date:%Y-%m-%d} {row.activity_master.activity_name}（時刻未定）"
         )
+        if not allow_unplanned:
+            self.fields["activity_type"].choices = (
+                ("", "選択してください"), ("planned", "予定活動"),
+            )
         self.fields["activity_master"].queryset = ActivityMaster.objects.filter(
             is_active=ActivityMaster.Status.ACTIVE
         ).order_by("sort_order", "pk")
@@ -1168,6 +1244,7 @@ class ActivityObservationSelectionForm(forms.Form):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["facility_user"].queryset = FacilityUser.objects.order_by("name_kana", "full_name", "pk")
+        self.fields["facility_user"].label_from_instance = lambda user: user.full_name
 
 
 class ActivityObservationCreateForm(forms.Form):
@@ -1211,7 +1288,13 @@ class PhotoCreateForm(forms.Form):
     )
 
     def __init__(self, *args, **kwargs):
+        fixed_user = kwargs.pop("fixed_user", None)
+        fixed_bathing_record = kwargs.pop("fixed_bathing_record", None)
+        target_date = kwargs.pop("target_date", None)
         super().__init__(*args, **kwargs)
+        from core.services.photos import photo_tag_candidates
+
+        target_date = target_date or timezone.localdate()
         self.fields["bathing_record"].queryset = BathRecord.objects.select_related(
             "bath_plan__facility_user", "bath_plan__bath_slot"
         ).order_by("-bath_plan__target_date", "-pk")
@@ -1219,7 +1302,18 @@ class PhotoCreateForm(forms.Form):
             f"{row.bath_plan.target_date:%Y-%m-%d} {row.bath_plan.facility_user.full_name} "
             f"{row.bath_plan.bath_slot.slot_number}枠（No.18 ID:{row.pk}）"
         )
-        self.fields["facility_users"].queryset = FacilityUser.objects.order_by("name_kana", "full_name", "pk")
+        candidate_ids = [user.pk for user in photo_tag_candidates(target_date)]
+        self.fields["facility_users"].queryset = FacilityUser.objects.filter(
+            pk__in=candidate_ids
+        ).order_by("name_kana", "full_name", "pk")
+        if fixed_user is not None:
+            self.fields["facility_users"].queryset = self.fields["facility_users"].queryset.exclude(pk=fixed_user.pk)
+            self.fields["photo_category"].choices = [(Photo.Category.GENERAL, Photo.Category.GENERAL.label)]
+            self.fields["bathing_record"].queryset = BathRecord.objects.none()
+        if fixed_bathing_record is not None:
+            self.fields["photo_category"].choices = [(Photo.Category.BATHING_SKIN, Photo.Category.BATHING_SKIN.label)]
+            self.fields["bathing_record"].queryset = BathRecord.objects.filter(pk=fixed_bathing_record.pk)
+            self.fields["bathing_record"].initial = fixed_bathing_record
         self.fields["facility_users"].label_from_instance = lambda user: user.full_name
 
     def clean(self):
@@ -1247,8 +1341,18 @@ class PhotoTagForm(forms.Form):
     facility_user = forms.ModelChoiceField(label="利用者", queryset=FacilityUser.objects.none())
 
     def __init__(self, *args, **kwargs):
+        target_date = kwargs.pop("target_date", None)
+        exclude_ids = kwargs.pop("exclude_ids", ())
+        candidate_users = kwargs.pop("candidate_users", None)
         super().__init__(*args, **kwargs)
-        self.fields["facility_user"].queryset = FacilityUser.objects.order_by("name_kana", "full_name", "pk")
+        from core.services.photos import photo_tag_candidates
+
+        candidates = candidate_users
+        if candidates is None:
+            candidates = photo_tag_candidates(target_date or timezone.localdate(), exclude_ids=exclude_ids)
+        self.fields["facility_user"].queryset = FacilityUser.objects.filter(
+            pk__in=[user.pk for user in candidates]
+        ).order_by("name_kana", "full_name", "pk")
         self.fields["facility_user"].label_from_instance = lambda user: user.full_name
 
 

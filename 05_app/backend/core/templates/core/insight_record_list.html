@@ -5,89 +5,166 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>気づき記録 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-insight/staff-insight-theme.css' %}?v=1.0">
 </head>
 <body>
-  <main data-a1-voice-page="insight">
-    <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-    <h1>気づき記録</h1>
-    <form method="get">
-      <label>対象日 <input type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required></label>
-      {% if selected_user_id %}<input type="hidden" name="facility_user_id" value="{{ selected_user_id }}">{% endif %}
-      <button type="submit">表示</button>
-    </form>
-    <p>{{ target_date|date:"Y年n月j日" }}</p>
-    {% if message %}<p role="status">{{ message }}</p>{% endif %}
-    {% if not rows %}<p>対象日の利用者はいません。</p>{% endif %}
-    {% for row in rows %}
-      <section>
-        <h2>{{ row.facility_user.full_name }}</h2>
-        {% if view_categories %}
-          <p>要確認：{% if row.requires_review %}未確認あり{% else %}－{% endif %} ／ 確認状態：{{ row.summary }}</p>
-          {% if row.records %}
-            <ul>
-            {% for record in row.records %}
-              <li>
-                <article>
-                  <h3>{{ record.item.record_category }} · {{ record.item.created_at|date:"H:i" }}</h3>
-                  {% if record.item.meal_menu %}<p>食事メニュー：{{ record.item.meal_menu.get_meal_type_display }}・{{ record.item.meal_menu.menu_content }}</p>{% endif %}
-                  <p>記録職員：{{ record.item.recorder.full_name }}</p>
-                  <p>{{ record.item.content|linebreaksbr }}</p>
-                  <p>公開状態：{{ record.item.publish_status }} ／ 確認状態：{{ record.item.confirmation_status }}</p>
-                  {% if record.edit_token %}
-                    <details><summary>内容訂正</summary>
-                      <form method="post">{% csrf_token %}
-                        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
-                        <input type="hidden" name="insight_action" value="edit"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.edit_token }}">
-                        <label>気づき内容 <textarea name="content" required>{{ record.item.content }}</textarea></label><button type="submit">訂正を保存</button>
-                      </form>
-                    </details>
-                  {% endif %}
-                  {% if record.confirm_token and record.item.confirmation_status == "未確認" %}
-                    <form method="post">{% csrf_token %}
-                      <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
-                      <input type="hidden" name="insight_action" value="confirm"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.confirm_token }}">
-                      <button type="submit">この記録を確認済みにする</button>
-                    </form>
-                  {% endif %}
-                  {% if record.publish_token %}
-                    <form method="post">{% csrf_token %}
-                      <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
-                      <input type="hidden" name="insight_action" value="publish"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.publish_token }}">
-                      <label>公開状態 <select name="publish_status">{% for value,label in insight_publish_choices %}<option value="{{ value }}"{% if record.item.publish_status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-                      <button type="submit">公開状態を保存</button>
-                    </form>
-                  {% endif %}
-                  {% if record.delete_token %}
-                    <details><summary>誤登録を削除</summary>
-                      <form method="post">{% csrf_token %}
-                        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
-                        <input type="hidden" name="insight_action" value="delete"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.delete_token }}">
-                        <label>誤登録理由 <textarea name="reason" required></textarea></label><label><input type="checkbox" name="confirm_delete" value="yes" required> この1件の誤登録を削除する</label><button type="submit">削除</button>
-                      </form>
-                    </details>
-                  {% endif %}
-                </article>
-              </li>
-            {% endfor %}
-            </ul>
-          {% else %}<p>－</p>{% endif %}
-        {% else %}<p>過去の記録を参照する権限はありません。</p>{% endif %}
-        {% if row.create_token %}
-          <details><summary>気づき入力</summary>
-            <form method="post">{% csrf_token %}
-              <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
-              <input type="hidden" name="insight_action" value="create"><input type="hidden" name="operation_token" value="{{ row.create_token }}">
-              <p><label>記録分類 {{ row.create_form.record_category }}</label></p>
-              <p><label>食事メニュー {{ row.create_form.meal_menu }}</label></p>
-              <p><label>気づき内容 {{ row.create_form.content }}</label></p>
-              <p>公開初期値は施設設定を使用し、この画面から変更できません。確認は登録後に1件ずつ行います。</p>
-              <button type="submit">記録する</button>
-            </form>
-          </details>
-        {% endif %}
+  <main class="insight-page" data-a1-voice-page="insight" data-insight-page data-mic-icon="{% static 'core/staff-insight/icons/mic.svg' %}">
+    <header class="insight-header">
+      <a class="insight-back" href="{% url 'today-facility-users' %}" aria-label="本日の利用者一覧へ戻る">
+        <img src="{% static 'core/staff-insight/icons/back.svg' %}" alt="">
+        <span>本日の利用者一覧へ戻る</span>
+      </a>
+      <h1><img src="{% static 'core/staff-insight/icons/message.svg' %}" alt="">気づき記録</h1>
+      <span class="header-spacer" aria-hidden="true"></span>
+    </header>
+
+    <div class="insight-content">
+      {% if message %}<p class="insight-message" role="status">{{ message }}</p>{% endif %}
+      {% if selected_user_notice %}<p class="insight-message insight-visit-notice" role="status">{{ selected_user_notice }}</p>{% endif %}
+      <form class="insight-toolbar" method="get" action="{% url 'insight-record-list' %}">
+        <div class="insight-date-control">
+          <label for="insight-target-date"><img src="{% static 'core/staff-insight/icons/calendar.svg' %}" alt="">対象日</label>
+          <input id="insight-target-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
+          {% if selected_user_id %}<input type="hidden" name="facility_user_id" value="{{ selected_user_id }}">{% endif %}
+          <button class="insight-button insight-button-secondary" type="submit">表示</button>
+        </div>
+        <label class="insight-search">
+          <img src="{% static 'core/staff-insight/icons/search.svg' %}" alt="">
+          <span class="visually-hidden">表示中の利用者を氏名で絞り込み</span>
+          <input type="search" data-insight-search placeholder="利用者名で絞り込み" autocomplete="off">
+        </label>
+      </form>
+
+      <div class="insight-list-heading">
+        <h2 data-insight-list-title>{{ target_date|date:'Y年n月j日' }}の利用者一覧</h2>
+        <span class="insight-count" data-insight-visible-count>{{ rows|length }}名</span>
+      </div>
+      {% if view_scope_partial %}<p class="insight-scope-note">確認状態・件数は閲覧可能な記録分類の範囲で表示しています。</p>{% else %}<p class="insight-scope-note">確認状態・件数は閲覧可能な記録だけを表示しています。</p>{% endif %}
+
+      <section class="insight-list" aria-label="対象日の利用者一覧">
+        <div class="insight-table-head" aria-hidden="true">
+          <span>利用者名</span><span>要確認</span><span>確認状態</span><span>操作</span>
+        </div>
+        {% for row in rows %}
+          <article class="insight-user-row" data-insight-user-row data-user-id="{{ row.facility_user.pk }}" data-search="{{ row.facility_user.full_name }}">
+            <h3 class="insight-user-name">
+              <img src="{% static 'core/staff-insight/icons/user.svg' %}" alt="">
+              {{ row.facility_user.full_name }}
+            </h3>
+            {% if view_categories %}
+              <span class="insight-review">{% if row.requires_review %}<img src="{% static 'core/staff-insight/icons/health.svg' %}" alt="">要確認{% else %}－{% endif %}</span>
+              <span class="insight-state {% if row.requires_review %}is-warning{% elif row.summary == '確認済み' %}is-confirmed{% else %}is-neutral{% endif %} insight-desktop-state">{{ row.summary }}</span>
+              <span class="insight-state {% if row.requires_review %}is-warning{% elif row.summary == '確認済み' %}is-confirmed{% else %}is-neutral{% endif %} insight-mobile-state">{% if row.summary == '－' %}記録なし{% else %}{{ row.summary }}{% endif %}</span>
+            {% else %}
+              <span class="insight-no-view">過去の記録を参照する権限はありません。</span>
+            {% endif %}
+            <div class="insight-row-actions">
+              {% if row.create_token %}<button class="insight-button insight-button-primary" type="button" data-dialog-open="insight-create-{{ row.facility_user.pk }}"><img src="{% static 'core/staff-insight/icons/plus.svg' %}" alt="">気づき入力</button>{% endif %}
+              {% if view_categories %}<button class="insight-button insight-button-secondary" type="button" data-dialog-open="insight-history-{{ row.facility_user.pk }}"><img src="{% static 'core/staff-insight/icons/history.svg' %}" alt="">履歴（{{ row.records|length }}件）</button>{% endif %}
+            </div>
+          </article>
+
+          {% if row.create_token %}
+            <dialog id="insight-create-{{ row.facility_user.pk }}" class="insight-dialog" data-user-id="{{ row.facility_user.pk }}" aria-labelledby="insight-create-title-{{ row.facility_user.pk }}" data-insight-dialog {% if modal_error.action == 'create' and modal_error.user_id == row.facility_user.pk %}data-open-on-load="true"{% endif %}>
+              <form method="post" class="insight-dialog-form" data-insight-submit>
+                {% csrf_token %}
+                <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+                <input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}">
+                <input type="hidden" name="insight_action" value="create">
+                <input type="hidden" name="operation_token" value="{{ row.create_token }}">
+                <header class="insight-dialog-header">
+                  <h2 id="insight-create-title-{{ row.facility_user.pk }}"><img src="{% static 'core/staff-insight/icons/message.svg' %}" alt="">気づきを記録する</h2>
+                  <button class="insight-close" type="button" data-dialog-close aria-label="閉じる"><img src="{% static 'core/staff-insight/icons/close.svg' %}" alt=""></button>
+                </header>
+                <div class="insight-dialog-body">
+                  <div class="insight-person-card"><strong>{{ row.facility_user.full_name }}</strong><span>{{ target_date|date:'Y年n月j日' }}</span></div>
+                  {% if modal_error.action == 'create' and modal_error.user_id == row.facility_user.pk and message %}<p class="insight-form-error" role="alert">{{ message }}</p>{% endif %}
+                  <div class="insight-field">
+                    <div class="insight-field-heading"><span>記録分類</span><span class="insight-required">必須</span></div>
+                    <div class="insight-category-options">
+                      {% for value,label in row.create_form.fields.record_category.choices %}
+                        {% if value %}
+                          <div class="insight-category-option">
+                            <input type="radio" name="record_category" id="insight-category-{{ row.facility_user.pk }}-{{ forloop.counter }}" value="{{ value }}" {% if row.create_form.record_category.value == value %}checked{% endif %} required>
+                            <label class="category-{% if value == '健康' %}health{% elif value == '食事' %}meal{% else %}other{% endif %}" for="insight-category-{{ row.facility_user.pk }}-{{ forloop.counter }}">
+                              {% if value == '健康' %}<img src="{% static 'core/staff-insight/icons/health.svg' %}" alt="">{% elif value == '食事' %}<img src="{% static 'core/staff-insight/icons/meal.svg' %}" alt="">{% else %}<img src="{% static 'core/staff-insight/icons/message.svg' %}" alt="">{% endif %}{{ label }}
+                            </label>
+                          </div>
+                        {% endif %}
+                      {% endfor %}
+                    </div>
+                    {% if row.create_form.record_category.errors %}<ul class="insight-field-errors">{% for error in row.create_form.record_category.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+                  </div>
+                  <div class="insight-field" data-meal-field {% if row.create_form.record_category.value != '食事' %}hidden{% endif %}>
+                    <label class="insight-field-heading" for="{{ row.create_form.meal_menu.id_for_label }}">対象日の食事メニュー <span class="insight-required">必須</span></label>
+                    {{ row.create_form.meal_menu }}
+                    {% if not row.create_form.meal_menu.field.queryset %}<p class="insight-field-hint">対象日の登録済み食事メニューがありません。食事分類では登録できません。</p>{% endif %}
+                    {% if row.create_form.meal_menu.errors %}<ul class="insight-field-errors">{% for error in row.create_form.meal_menu.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+                  </div>
+                  <div class="insight-field">
+                    <div class="insight-field-heading"><label for="{{ row.create_form.content.id_for_label }}">気づき内容</label><span class="insight-required">必須</span><span class="insight-mic-slot" data-mic-for="{{ row.create_form.content.id_for_label }}"></span></div>
+                    {{ row.create_form.content }}
+                    {% if row.create_form.content.errors %}<ul class="insight-field-errors">{% for error in row.create_form.content.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}
+                  </div>
+                  <div class="insight-state-summary">
+                    <div><span>確認状態</span><span class="insight-state is-warning">未確認</span></div>
+                  </div>
+                </div>
+                <footer class="insight-dialog-footer">
+                  <button class="insight-button insight-button-primary" type="submit">記録する</button>
+                  <button class="insight-button insight-button-secondary" type="button" data-dialog-close>閉じる</button>
+                </footer>
+              </form>
+            </dialog>
+          {% endif %}
+
+          {% if view_categories %}
+            <dialog id="insight-history-{{ row.facility_user.pk }}" class="insight-dialog" data-user-id="{{ row.facility_user.pk }}" aria-labelledby="insight-history-title-{{ row.facility_user.pk }}" data-insight-dialog {% if modal_error.action != 'create' and modal_error.record_id and row.records %}{% for rec in row.records %}{% if rec.item.pk == modal_error.record_id %}data-open-on-load="true"{% endif %}{% endfor %}{% endif %}>
+              <header class="insight-dialog-header">
+                <h2 id="insight-history-title-{{ row.facility_user.pk }}"><img src="{% static 'core/staff-insight/icons/history.svg' %}" alt="">気づき記録履歴</h2>
+                <button class="insight-close" type="button" data-dialog-close aria-label="閉じる"><img src="{% static 'core/staff-insight/icons/close.svg' %}" alt=""></button>
+              </header>
+              <div class="insight-dialog-body">
+                <div class="insight-person-card"><strong>{{ row.facility_user.full_name }}</strong><span>{{ target_date|date:'Y年n月j日' }}</span></div>
+                {% if modal_error.action != 'create' and modal_error.record_id and row.records %}{% for rec in row.records %}{% if rec.item.pk == modal_error.record_id and message %}<p class="insight-form-error" role="alert">{{ message }}</p>{% endif %}{% endfor %}{% endif %}
+                {% if row.records %}
+                  {% for record in row.records %}
+                    <article class="insight-record-card">
+                      <div class="insight-record-heading">
+                        <span class="insight-category-tag category-{% if record.item.record_category == '健康' %}health{% elif record.item.record_category == '食事' %}meal{% else %}other{% endif %}">{{ record.item.get_record_category_display }}</span>
+                        <time datetime="{{ record.item.created_at|date:'c' }}">{{ record.item.created_at|date:'H:i' }}</time>
+                      </div>
+                      {% if record.item.meal_menu %}<p class="insight-meal-name">{{ record.item.meal_menu.get_meal_type_display }}：{{ record.item.meal_menu.menu_content }}</p>{% endif %}
+                      <p class="insight-record-content">{{ record.item.content|linebreaksbr }}</p>
+                      <div class="insight-record-meta"><span>記録職員：{{ record.item.recorder.full_name }}</span><span>確認状態：<b class="insight-state {% if record.item.confirmation_status == '確認済み' %}is-confirmed{% else %}is-warning{% endif %}">{{ record.item.get_confirmation_status_display }}</b></span><span>公開状態：<b class="insight-state {% if record.item.publish_status == '公開' %}is-public{% else %}is-neutral{% endif %}">{{ record.item.get_publish_status_display }}</b></span></div>
+                      {% if record.item.confirmation_status == '確認済み' and record.item.confirmer %}<p class="insight-confirmed-meta">確認者：{{ record.item.confirmer.full_name }}{% if record.item.confirmed_at %}・{{ record.item.confirmed_at|date:'Y/m/d H:i' }}{% endif %}</p>{% endif %}
+                      <div class="insight-record-actions">
+                        {% if record.confirm_token and record.item.confirmation_status == '未確認' %}
+                          <form method="post" data-insight-submit>{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}"><input type="hidden" name="insight_action" value="confirm"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.confirm_token }}"><button class="insight-button insight-button-primary" type="submit">この記録を確認済みにする</button></form>
+                        {% endif %}
+                        {% if record.edit_token %}
+                          <details class="insight-operation"><summary>内容を訂正</summary><form method="post" data-insight-submit>{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}"><input type="hidden" name="insight_action" value="edit"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.edit_token }}"><div class="insight-field"><div class="insight-field-heading"><label for="{{ record.edit_form.content.id_for_label }}">気づき内容</label><span class="insight-required">必須</span><span class="insight-mic-slot" data-mic-for="{{ record.edit_form.content.id_for_label }}"></span></div>{{ record.edit_form.content }}{% if record.edit_form.content.errors %}<ul class="insight-field-errors">{% for error in record.edit_form.content.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}</div><p class="insight-field-hint">内容を変更すると未確認・非公開になります。</p><button class="insight-button insight-button-secondary" type="submit">訂正を保存</button></form></details>
+                        {% endif %}
+                        {% if record.publish_token %}
+                          <details class="insight-operation"><summary>公開設定</summary><form method="post" data-insight-submit>{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}"><input type="hidden" name="insight_action" value="publish"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.publish_token }}"><div class="insight-field"><label class="insight-field-heading" for="{{ record.publish_form.publish_status.id_for_label }}">公開状態</label>{{ record.publish_form.publish_status }}{% if record.publish_form.publish_status.errors %}<ul class="insight-field-errors">{% for error in record.publish_form.publish_status.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}</div><p class="insight-field-hint">公開状態は確認状態と独立して管理されます。</p><button class="insight-button insight-button-secondary" type="submit">公開状態を保存</button></form></details>
+                        {% endif %}
+                        {% if record.delete_token %}
+                          <details class="insight-operation insight-delete-operation"><summary>誤登録として削除</summary><form method="post" data-insight-submit>{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="facility_user_id" value="{{ row.facility_user.pk }}"><input type="hidden" name="insight_action" value="delete"><input type="hidden" name="record_id" value="{{ record.item.pk }}"><input type="hidden" name="operation_token" value="{{ record.delete_token }}"><div class="insight-field"><label class="insight-field-heading" for="{{ record.delete_form.reason.id_for_label }}">誤登録理由 <span class="insight-required">必須</span></label>{{ record.delete_form.reason }}{% if record.delete_form.reason.errors %}<ul class="insight-field-errors">{% for error in record.delete_form.reason.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}</div><label class="insight-delete-confirm"><input type="checkbox" name="confirm_delete" value="yes" {% if record.delete_form.confirm_delete.value %}checked{% endif %} required>この1件の誤登録を削除する</label>{% if record.delete_form.confirm_delete.errors %}<ul class="insight-field-errors">{% for error in record.delete_form.confirm_delete.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}<p class="insight-field-hint">既存ルールで連絡帳への影響と削除可否を確認します。</p><button class="insight-button insight-button-danger" type="submit">削除する</button></form></details>
+                        {% endif %}
+                      </div>
+                    </article>
+                  {% endfor %}
+                {% else %}<p class="insight-empty-records">この日の記録はありません。</p>{% endif %}
+              </div>
+              <footer class="insight-dialog-footer"><button class="insight-button insight-button-secondary" type="button" data-dialog-close>閉じる</button></footer>
+            </dialog>
+          {% endif %}
+        {% empty %}<p class="insight-empty-users">対象日の来所予定者はいません。</p>{% endfor %}
+        <p class="insight-search-empty" data-insight-search-empty hidden>該当する利用者がいません。</p>
       </section>
-    {% endfor %}
+    </div>
   </main>
   <script src="{% static 'core/a1_voice_input.js' %}"></script>
+  <script src="{% static 'core/staff-insight/staff-insight.js' %}?v=1.2"></script>
 </body>
 </html>

@@ -5,106 +5,96 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>活動記録 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0">
 </head>
-<body>
-  <main data-a1-voice-page="activity">
-    <p><a href="{% url 'today-facility-users' %}">本日の利用者へ戻る</a></p>
-    <h1>活動記録</h1>
-    <form method="get">
-      <label for="date">対象日</label>
-      <input id="date" name="date" type="date" value="{{ target_date|date:'Y-m-d' }}">
-      <button type="submit">表示</button>
-    </form>
-    {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
-    {% if form_error %}<p role="alert">{{ form_error }}</p>{% endif %}
+<body class="activity-page">
+  <header class="activity-header">
+    <a class="activity-back" href="{% url 'today-facility-users' %}"><img src="{% static 'core/staff-activity/icons/back.svg' %}" alt="">本日の利用者へ戻る</a>
+    <h1><img src="{% static 'core/staff-activity/icons/activity.svg' %}" alt="">活動記録</h1>
+  </header>
+  <main class="activity-shell" data-a1-voice-page="activity">
+    <section class="activity-toolbar">
+      <form method="get" class="activity-date-form">
+        <label for="date"><img src="{% static 'core/staff-activity/icons/calendar.svg' %}" alt="">対象日</label>
+        <input id="date" name="date" type="date" value="{{ target_date|date:'Y-m-d' }}">
+        <button class="activity-button activity-button--secondary" type="submit">表示</button>
+      </form>
+      {% if permissions.create %}<button class="activity-button activity-button--primary" type="button" data-open-modal="create-modal"><img src="{% static 'core/staff-activity/icons/plus.svg' %}" alt="">活動を記録する</button>{% endif %}
+    </section>
+    {% if result_message %}<p class="activity-notice" role="status">{{ result_message }}</p>{% endif %}
+    {% if form_error %}<p class="activity-alert" role="alert">{{ form_error }}</p>{% endif %}
 
     {% if permissions.create and not confirmation and modal != 'edit' and modal != 'delete' %}
-    <section aria-labelledby="create-title">
-      <h2 id="create-title">活動実績を登録</h2>
-      <p>対象日 {{ target_date|date:"Y年n月j日" }}。参加状態を選び、対象者を確認してから登録します。</p>
-      <form method="post">
-        {% csrf_token %}
-        <input type="hidden" name="action" value="prepare_batch">
-        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-        {{ form.as_p }}
-        <p>全員一括または複数選択で対象者を指定できます。初期状態では誰も選択されず、選択していない利用者には作成されません。</p>
-        <button type="button" id="select-all-users">対象者全員を選択</button>
-        <button type="button" id="clear-users">選択を解除</button>
-        <button type="submit">対象を確認する</button>
-      </form>
+    <section class="activity-dialog" id="create-modal" aria-labelledby="create-title" data-open-on-load="{% if modal == 'create' %}true{% else %}false{% endif %}" hidden>
+      <div class="activity-dialog__backdrop" data-close-modal></div>
+      <div class="activity-dialog__panel" role="dialog" aria-modal="true" aria-labelledby="create-title">
+        <button class="activity-dialog__close" type="button" aria-label="閉じる" data-close-modal><img src="{% static 'core/staff-activity/icons/close.svg' %}" alt=""></button>
+        <h2 id="create-title"><img src="{% static 'core/staff-activity/icons/plus.svg' %}" alt="">活動実績を登録</h2>
+        <p class="activity-muted">対象日 {{ target_date|date:"Y年n月j日" }}。活動・参加状態・対象者を選んでから登録します。</p>
+        <form method="post" class="activity-form" id="batch-create-form">
+          {% csrf_token %}
+          <input type="hidden" name="action" value="prepare_batch">
+          <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
+          {{ form.non_field_errors }}
+          <div class="activity-field activity-field--choices"><label>{{ form.activity_type.label }}</label>{{ form.activity_type.errors }}{{ form.activity_type }}</div>
+          <div class="activity-field" data-activity-field="planned"><label for="{{ form.activity_plan.id_for_label }}">{{ form.activity_plan.label }}</label>{{ form.activity_plan.errors }}{{ form.activity_plan }}</div>
+          <div class="activity-field" data-activity-field="unplanned"><label for="{{ form.activity_master.id_for_label }}">{{ form.activity_master.label }}</label>{{ form.activity_master.errors }}{{ form.activity_master }}</div>
+          <div class="activity-field"><label>{{ form.attendance.label }}</label>{{ form.attendance.errors }}{{ form.attendance }}</div>
+          <div class="activity-field activity-field--users">
+            <div class="activity-field__heading"><label>{{ form.facility_users.label }}</label><span class="activity-count"><b id="selected-user-count">0</b>名選択</span></div>
+            {{ form.facility_users.errors }}
+            <div class="activity-user-tools"><button class="activity-button activity-button--small activity-button--secondary" type="button" id="select-all-users">対象者全員を選択</button><button class="activity-button activity-button--small activity-button--secondary" type="button" id="clear-users">選択を解除</button></div>
+            <div class="activity-user-list">{{ form.facility_users }}</div>
+            {% if not eligible_users %}<p class="activity-muted">対象日に来所予定の利用者はいません。</p>{% endif %}
+          </div>
+          <div class="activity-field activity-field--voice"><div class="activity-field__heading"><label for="{{ form.supplement.id_for_label }}">{{ form.supplement.label }}（任意）</label><span class="activity-voice-slot"></span></div>{{ form.supplement.errors }}{{ form.supplement }}</div>
+          <p class="activity-help">初期状態では対象者は選択されていません。選択した利用者に同じ参加状態・補足を適用します。</p>
+          <div class="activity-actions"><button class="activity-button activity-button--primary" type="submit">対象を確認する</button><button class="activity-button activity-button--secondary" type="button" data-close-modal>閉じる</button></div>
+        </form>
+      </div>
     </section>
     {% endif %}
 
     {% if confirmation %}
-    <section aria-labelledby="confirm-title">
-      <h2 id="confirm-title">登録前の確認</h2>
-      <p>活動：{% if confirmation.planned %}予定活動 · {{ confirmation.activity.activity_master.activity_name }}{% else %}予定外活動 · {{ confirmation.activity.activity_name }}{% endif %}</p>
-      <p>参加状態：{{ confirmation.attendance }} · 登録件数：{{ confirmation.count }}件</p>
-      <ul>{% for user in confirmation.users %}<li>{{ user.full_name }}</li>{% endfor %}</ul>
-      {% if confirmation.supplement %}<p>活動内容補足：{{ confirmation.supplement }}</p>{% endif %}
-      <form method="post">
-        {% csrf_token %}
-        <input type="hidden" name="action" value="confirm_batch">
-        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-        <input type="hidden" name="batch_token" value="{{ confirmation.token }}">
-        <button type="submit">この内容で登録する</button>
-      </form>
-      <p><a href="{% url 'activity-record-list' %}?date={{ target_date|date:'Y-m-d' }}">戻って内容を変更する</a></p>
+    <section class="activity-dialog activity-dialog--open" aria-labelledby="confirm-title">
+      <div class="activity-dialog__backdrop"></div>
+      <div class="activity-dialog__panel" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+        <h2 id="confirm-title"><img src="{% static 'core/staff-activity/icons/activity.svg' %}" alt="">登録前の確認</h2>
+        <dl class="activity-summary"><div><dt>対象日</dt><dd>{{ confirmation.target_date|date:"Y年n月j日" }}</dd></div><div><dt>活動</dt><dd>{% if confirmation.planned %}予定活動 · {{ confirmation.activity.activity_master.activity_name }}{% else %}予定外活動 · {{ confirmation.activity.activity_name }}{% endif %}</dd></div><div><dt>参加状態</dt><dd>{{ confirmation.attendance }}</dd></div><div><dt>対象者</dt><dd>{{ confirmation.count }}名</dd></div>{% if confirmation.supplement %}<div><dt>活動内容補足</dt><dd>{{ confirmation.supplement }}</dd></div>{% endif %}</dl>
+        <ul class="activity-confirm-users">{% for user in confirmation.users %}<li>{{ user.full_name }}</li>{% endfor %}</ul>
+        <form method="post" class="activity-actions">{% csrf_token %}<input type="hidden" name="action" value="confirm_batch"><input type="hidden" name="target_date" value="{{ confirmation.target_date|date:'Y-m-d' }}"><input type="hidden" name="batch_token" value="{{ confirmation.token }}"><button class="activity-button activity-button--primary" type="submit">この内容で登録する</button><a class="activity-button activity-button--secondary" href="{% url 'activity-record-list' %}?date={{ target_date|date:'Y-m-d' }}">戻って内容を変更</a></form>
+      </div>
     </section>
     {% endif %}
 
     {% if permissions.view %}
-    <section aria-labelledby="records-title">
-      <h2 id="records-title">{{ target_date|date:"Y年n月j日" }}の活動記録</h2>
-      {% if records %}<ul>
-      {% for record in records %}
-        <li>
-          <strong>{{ record.facility_user.full_name }}</strong> ·
-          {% if record.activity_plan %}予定活動：{{ record.activity_plan.activity_master.activity_name }}{% else %}予定外活動：{{ record.activity_master.activity_name }}{% endif %} ·
-          {{ record.attendance }}{% if record.supplement %} · {{ record.supplement }}{% endif %} ·
-          登録 {{ record.recorder.full_name }} / {{ record.created_at|date:"Y-m-d H:i" }}
-          {% if permissions.edit %}<a href="?date={{ target_date|date:'Y-m-d' }}&record_id={{ record.pk }}&edit=1">編集</a>{% endif %}
-          {% if permissions.delete %}<a href="?date={{ target_date|date:'Y-m-d' }}&record_id={{ record.pk }}&delete=1">誤登録を削除</a>{% endif %}
-          {% if can_add_observation %}<a href="{% url 'activity-observation-list' %}?activity_record_id={{ record.pk }}">観察記録を追加</a>{% endif %}
-        </li>
-      {% endfor %}</ul>{% else %}<p>この日の活動記録はありません。</p>{% endif %}
+    <section class="activity-record-section" aria-labelledby="records-title">
+      <div class="activity-section-heading"><h2 id="records-title">{{ target_date|date:"Y年n月j日" }}の活動記録</h2><span>{{ records|length }}活動</span></div>
+      {% if records %}
+      {% for group in records %}
+      <article class="activity-group">
+        <header class="activity-group__header"><img src="{% static 'core/staff-activity/icons/activity.svg' %}" alt=""><div><h3>{{ group.activity.activity_name }}</h3><p>{% if group.planned %}予定活動{% else %}予定外活動{% endif %} · 記録 {{ group.records|length }}件</p></div></header>
+        <div class="activity-table-wrap"><table class="activity-table"><thead><tr><th>利用者</th><th>参加状態</th><th>活動内容補足</th><th>記録職員・登録日時</th><th>操作</th></tr></thead><tbody>
+          {% for record in group.records %}<tr><td data-label="利用者">{{ record.facility_user.full_name }}</td><td data-label="参加状態"><span class="activity-status">{{ record.attendance }}</span></td><td data-label="活動内容補足">{% if record.supplement %}<details><summary>{{ record.supplement|truncatechars:48 }}</summary><p>{{ record.supplement }}</p></details>{% else %}<span class="activity-muted">補足なし</span>{% endif %}</td><td data-label="記録職員・登録日時">{{ record.recorder.full_name }}<small>{{ record.created_at|date:'Y-m-d H:i' }}</small></td><td data-label="操作" class="activity-row-actions">
+            {% if permissions.edit %}<a class="activity-button activity-button--tiny activity-button--secondary" href="?date={{ target_date|date:'Y-m-d' }}&record_id={{ record.pk }}&edit=1">編集</a>{% endif %}
+            {% if permissions.delete %}<a class="activity-button activity-button--tiny activity-button--danger" href="?date={{ target_date|date:'Y-m-d' }}&record_id={{ record.pk }}&delete=1">誤登録を削除</a>{% endif %}
+            {% if can_add_observation %}<a class="activity-button activity-button--tiny activity-button--secondary" href="{% url 'activity-observation-list' %}?activity_record_id={{ record.pk }}&date={{ target_date|date:'Y-m-d' }}">観察記録を追加</a>{% endif %}
+          </td></tr>{% endfor %}
+        </tbody></table></div>
+      </article>
+      {% endfor %}
+      {% else %}<div class="activity-empty">この日の活動記録はありません。</div>{% endif %}
     </section>
     {% endif %}
 
     {% if selected_record and modal == 'edit' and permissions.edit %}
-    <section aria-labelledby="edit-title">
-      <h2 id="edit-title">活動記録を編集</h2>
-      <p>{{ selected_record.facility_user.full_name }} · {% if selected_record.activity_plan %}{{ selected_record.activity_plan.activity_master.activity_name }}{% else %}{{ selected_record.activity_master.activity_name }}{% endif %}</p>
-      <form method="post">
-        {% csrf_token %}<input type="hidden" name="action" value="edit">
-        <input type="hidden" name="record_id" value="{{ selected_record.pk }}">
-        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-        <input type="hidden" name="operation_token" value="{{ edit_token }}">
-        {{ form.as_p }}<button type="submit">変更を保存</button>
-      </form>
-    </section>
+    <section class="activity-dialog activity-dialog--open"><div class="activity-dialog__backdrop"></div><div class="activity-dialog__panel" role="dialog" aria-modal="true"><h2>活動記録を編集</h2><p>{{ selected_record.facility_user.full_name }} · {% if selected_record.activity_plan %}{{ selected_record.activity_plan.activity_master.activity_name }}{% else %}{{ selected_record.activity_master.activity_name }}{% endif %}</p>{% if form_error %}<p class="activity-alert" role="alert">{{ form_error }}</p>{% endif %}<form method="post" class="activity-form">{% csrf_token %}<input type="hidden" name="action" value="edit"><input type="hidden" name="record_id" value="{{ selected_record.pk }}"><input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="operation_token" value="{{ edit_token }}">{{ form.as_p }}<div class="activity-actions"><button class="activity-button activity-button--primary">変更を保存</button><a class="activity-button activity-button--secondary" href="?date={{ target_date|date:'Y-m-d' }}">閉じる</a></div></form></div></section>
     {% endif %}
-
     {% if selected_record and modal == 'delete' and permissions.delete %}
-    <section aria-labelledby="delete-title">
-      <h2 id="delete-title">誤登録の個別削除</h2>
-      <p>{{ selected_record.facility_user.full_name }} · {% if selected_record.activity_plan %}{{ selected_record.activity_plan.activity_master.activity_name }}{% else %}{{ selected_record.activity_master.activity_name }}{% endif %} · {{ selected_record.attendance }}</p>
-      {% if delete_warning %}<p role="alert">{{ delete_warning }}</p>{% endif %}
-      <form method="post">
-        {% csrf_token %}<input type="hidden" name="action" value="delete">
-        <input type="hidden" name="record_id" value="{{ selected_record.pk }}">
-        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-        <input type="hidden" name="operation_token" value="{{ delete_token }}">
-        {{ form.as_p }}<button type="submit">この1件を削除する</button>
-      </form>
-    </section>
+    <section class="activity-dialog activity-dialog--open"><div class="activity-dialog__backdrop"></div><div class="activity-dialog__panel" role="dialog" aria-modal="true"><h2>誤登録の個別削除</h2><p>{{ selected_record.facility_user.full_name }} · {{ selected_record.attendance }}</p>{% if delete_warning %}<p class="activity-alert" role="alert">{{ delete_warning }}</p>{% endif %}{% if form_error %}<p class="activity-alert" role="alert">{{ form_error }}</p>{% endif %}<form method="post" class="activity-form">{% csrf_token %}<input type="hidden" name="action" value="delete"><input type="hidden" name="record_id" value="{{ selected_record.pk }}"><input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="operation_token" value="{{ delete_token }}">{{ form.as_p }}<div class="activity-actions"><button class="activity-button activity-button--danger">この1件を削除する</button><a class="activity-button activity-button--secondary" href="?date={{ target_date|date:'Y-m-d' }}">戻る</a></div></form></div></section>
     {% endif %}
   </main>
-  <script>
-    const userChoices = document.querySelectorAll('input[name="facility_users"]');
-    document.getElementById("select-all-users")?.addEventListener("click", () => userChoices.forEach(choice => { choice.checked = true; }));
-    document.getElementById("clear-users")?.addEventListener("click", () => userChoices.forEach(choice => { choice.checked = false; }));
-  </script>
   <script src="{% static 'core/a1_voice_input.js' %}"></script>
+  <script src="{% static 'core/staff-activity/staff-activity.js' %}?v=1.0" defer></script>
 </body>
 </html>

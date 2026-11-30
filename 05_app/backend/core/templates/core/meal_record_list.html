@@ -5,68 +5,134 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>食事記録 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-meal/staff-meal-theme.css' %}?v=1.3">
 </head>
-<body>
-  <main data-a1-voice-page="meal">
-    <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
+<body class="staff-meal">
+  <header class="meal-header">
+    <a class="meal-back" href="{% url 'staff-home' %}" aria-label="職員ページへ戻る"><img src="{% static 'core/staff-meal/icons/back.svg' %}" alt=""></a>
     <h1>食事記録</h1>
-    <form method="get">
-      <label for="record-date">対象日</label>
-      <input id="record-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
-      <button type="submit">この日の食事を見る</button>
-    </form>
-    <p>{{ target_date|date:"Y年n月j日" }}</p>
-    {% if message %}<p role="status">{{ message }}</p>{% endif %}
-    {% if can_add_meal_menu %}<p><a href="{% url 'meal-menu-list' %}?date={{ target_date|date:'Y-m-d' }}">食事を追加（食事メニュー登録）</a></p>{% endif %}
-    {% if not rows %}
-      <p>この日の食事メニューはありません。食事メニューが登録されると記録できます。</p>
-    {% else %}
-      {% regroup rows by menu as menu_groups %}
-      {% for group in menu_groups %}
-        <section>
-          <h2>今日の{{ group.grouper.get_meal_type_display }}記録</h2>
-          <p>{{ group.grouper.menu_content }}</p>
-          <table>
-            <thead><tr><th>利用者名</th><th>主食量</th><th>副食量</th><th>要確認</th><th>確認状態</th><th>操作</th></tr></thead>
-            <tbody>
-            {% for row in group.list %}
-              <tr>
-                <td>{{ row.user.full_name }}{% if can_create_meal_insight %}<br><a href="{% url 'insight-record-list' %}?date={{ target_date|date:'Y-m-d' }}&facility_user_id={{ row.user.pk }}&category=食事&meal_menu_id={{ group.grouper.pk }}">気づき入力</a>{% endif %}</td>
-                {% if permissions.view %}
-                  {% if row.record %}
-                    <td>{{ row.record.main_portion }}</td><td>{% if group.grouper.meal_type == "おやつ" %}－{% else %}{{ row.record.side_portion }}{% endif %}</td>
-                    <td>{% if row.record.requires_review %}<strong>要確認</strong>{% else %}－{% endif %}</td>
-                    <td>{{ row.record.confirmation_status }}</td>
-                    <td>
-                      <details><summary>記録内容</summary><p>特記事項：{{ row.record.special_note|default:"－" }}</p><p>特記事項公開状態：{{ row.record.note_publish_status }}</p><p>確認コメント：{{ row.record.confirmation_comment|default:"－" }}</p><p>確認コメント公開状態：{{ row.record.comment_publish_status }}</p></details>
-                      {% if permissions.edit %}
-                        <details><summary>編集</summary><form method="post">{% csrf_token %}
-                          <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_action" value="edit"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.edit_token }}">
-                          <label>主食摂取量<select name="main_portion">{% for value,label in input_form.fields.main_portion.choices %}<option value="{{ value }}"{% if row.record.main_portion == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-                          {% if group.grouper.meal_type == "おやつ" %}<input type="hidden" name="side_portion" value="提供なし">{% else %}<label>副食摂取量<select name="side_portion">{% for value,label in input_form.fields.side_portion.choices %}<option value="{{ value }}"{% if row.record.side_portion == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>{% endif %}
-                          <label>特記事項<textarea name="special_note">{{ row.record.special_note }}</textarea></label><label>確認コメント<textarea name="confirmation_comment">{{ row.record.confirmation_comment }}</textarea></label><button type="submit">変更を保存</button>
-                        </form></details>
-                      {% endif %}
-                      {% if permissions.confirm and row.record.confirmation_status == "未確認" %}
-                        <form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_action" value="confirm"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.confirm_token }}"><label>確認コメント<input name="confirmation_comment"></label><button type="submit">個別確認</button></form>
-                        {% if not row.record.requires_review %}<label><input form="bulk-confirm" type="checkbox" name="bulk_record_ids" value="{{ row.record.pk }}"> 一括確認対象</label><input form="bulk-confirm" type="hidden" name="confirm_token_{{ row.record.pk }}" value="{{ row.confirm_token }}">{% endif %}
-                      {% endif %}
-                      {% if permissions.publish %}<details><summary>公開状態</summary><form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_action" value="publish"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.publish_token }}"><label>特記事項<select name="note_publish_status">{% for value,label in publication_form.fields.note_publish_status.choices %}<option value="{{ value }}"{% if row.record.note_publish_status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label><label>確認コメント<select name="comment_publish_status">{% for value,label in publication_form.fields.comment_publish_status.choices %}<option value="{{ value }}"{% if row.record.comment_publish_status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label><button type="submit">公開状態を保存</button></form></details>{% endif %}
-                      {% if permissions.delete %}<details><summary>誤登録を削除</summary><form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_action" value="delete"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.delete_token }}"><label>誤登録理由<textarea name="reason" required></textarea></label><label><input type="checkbox" name="confirm_delete" value="yes" required> この1件の誤登録を削除する</label><button type="submit">削除</button></form></details>{% endif %}
-                    </td>
-                  {% else %}<td>－</td><td>－</td><td>－</td><td>－</td><td>{% if permissions.create %}{% include "core/meal_record_create_form.html" with row=row target_date=target_date input_form=input_form %}{% endif %}</td>{% endif %}
-                {% else %}
-                  <td colspan="4">{% if permissions.create %}{% include "core/meal_record_create_form.html" with row=row target_date=target_date input_form=input_form %}{% else %}記録内容を表示する権限がありません。{% endif %}</td><td>－</td>
-                {% endif %}
-              </tr>
+    <img class="meal-header-icon" src="{% static 'core/staff-meal/icons/meal.svg' %}" alt="">
+  </header>
+  <main class="meal-shell" data-meal-page data-target-date="{{ target_date|date:'Y-m-d' }}">
+    <section class="meal-top card" aria-label="対象日と食事メニュー">
+      <div class="meal-date-row">
+        <img src="{% static 'core/staff-meal/icons/calendar.svg' %}" alt="">
+        <div><span>対象日</span><strong>{{ target_date|date:"Y年n月j日" }}（{{ target_date|date:"D" }}）</strong></div>
+        <form method="get" class="meal-date-form">
+          {% if selected_menu_id %}<input type="hidden" name="menu_id" value="{{ selected_menu_id }}">{% endif %}
+          <label for="meal-date">日付を選択</label><input id="meal-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
+          <button type="submit" class="meal-button secondary">表示</button>
+        </form>
+      </div>
+      <div class="meal-tab-area">
+        {% if menus %}
+          <div class="meal-tabs" role="tablist" aria-label="食事区分">
+            {% for menu in menus %}
+              <button type="button" role="tab" id="meal-tab-{{ menu.pk }}" aria-controls="meal-panel-{{ menu.pk }}" aria-selected="{% if selected_menu_id == menu.pk %}true{% else %}false{% endif %}" tabindex="{% if selected_menu_id == menu.pk %}0{% else %}-1{% endif %}" data-meal-tab="{{ menu.pk }}">
+                <img src="{% if menu.meal_type == '朝食' %}{% static 'core/staff-meal/icons/breakfast.svg' %}{% elif menu.meal_type == '夕食' %}{% static 'core/staff-meal/icons/dinner.svg' %}{% elif menu.meal_type == 'おやつ' %}{% static 'core/staff-meal/icons/snack.svg' %}{% else %}{% static 'core/staff-meal/icons/meal.svg' %}{% endif %}" alt="">
+                <span>{{ menu.get_meal_type_display }}</span>
+              </button>
             {% endfor %}
-            </tbody>
-          </table>
+          </div>
+          {% if can_add_meal_menu %}<a class="meal-add" href="{% url 'meal-menu-list' %}?date={{ target_date|date:'Y-m-d' }}"><img src="{% static 'core/staff-meal/icons/plus.svg' %}" alt="">食事を追加</a>{% endif %}
+        {% elif can_add_meal_menu %}
+          <p class="meal-empty-menu">この日の食事メニューは登録されていません。<a href="{% url 'meal-menu-list' %}?date={{ target_date|date:'Y-m-d' }}">食事を追加</a></p>
+        {% else %}
+          <p class="meal-empty-menu">この日の食事メニューは登録されていません。</p>
+        {% endif %}
+      </div>
+      {% if message %}<p class="meal-message" role="status">{{ message }}</p>{% endif %}
+    </section>
+
+    {% if menus %}
+      {% for menu in menus %}
+        <section class="meal-panel" id="meal-panel-{{ menu.pk }}" role="tabpanel" aria-labelledby="meal-tab-{{ menu.pk }}" data-meal-panel="{{ menu.pk }}" {% if selected_menu_id != menu.pk %}hidden{% endif %}>
+          <div class="meal-menu-card card">
+            <div><span class="meal-menu-kicker">{{ menu.get_meal_type_display }}の献立</span><h2>{{ menu.menu_content }}</h2></div>
+            {% if menu.notes %}<details class="meal-menu-notes"><summary>献立の補足</summary><p>{{ menu.notes|linebreaksbr }}</p></details>{% endif %}
+          </div>
+          {% if rows %}
+            <div class="meal-table card" role="table" aria-label="{{ menu.get_meal_type_display }}の食事記録">
+              <div class="meal-table-head" role="row"><span role="columnheader">利用者名</span><span role="columnheader">主食量</span><span role="columnheader">副食量</span><span role="columnheader">要確認</span><span role="columnheader">確認状態</span><span role="columnheader">操作</span></div>
+              {% for row in rows %}
+                {% if row.menu.pk == menu.pk %}
+                  <article class="meal-person-row {% if row.record and row.record.requires_review %}is-review{% endif %}" role="row" data-meal-user="{{ row.user.pk }}" data-menu-id="{{ menu.pk }}">
+                    <div class="meal-person" role="cell"><img src="{% static 'core/staff-meal/icons/person.svg' %}" alt=""><strong>{{ row.user.full_name }}</strong><span class="meal-status {% if row.record %}{% if row.record.confirmation_status == '確認済み' %}is-confirmed{% else %}is-unconfirmed{% endif %}{% elif permissions.view %}is-empty{% else %}is-private{% endif %}">{% if permissions.view %}{% if row.record %}{{ row.record.confirmation_status }}{% else %}未記録{% endif %}{% elif permissions.create %}入力{% else %}権限内の操作{% endif %}</span></div>
+                    {% if permissions.view %}
+                      {% if row.record %}
+                        <div class="meal-portion-display main" role="cell"><span>主食</span><strong>{{ row.record.main_portion }}</strong></div>
+                        <div class="meal-portion-display side" role="cell"><span>副食</span><strong>{% if menu.meal_type == 'おやつ' %}提供なし{% else %}{{ row.record.side_portion }}{% endif %}</strong></div>
+                        <div class="meal-review-cell" role="cell">{% if row.record.requires_review %}<span class="meal-review-badge"><img src="{% static 'core/staff-meal/icons/abnormal.svg' %}" alt="">要確認</span>{% else %}<span class="meal-dash">－</span>{% endif %}</div>
+                        <div class="meal-confirm-cell{% if permissions.confirm and row.record.confirmation_status == '未確認' and not row.record.requires_review %} has-bulk-choice{% endif %}" role="cell"><span class="meal-status {% if row.record.confirmation_status == '確認済み' %}is-confirmed{% else %}is-unconfirmed{% endif %}">{{ row.record.confirmation_status }}</span>{% if permissions.confirm and row.record.confirmation_status == '未確認' and not row.record.requires_review %}<label class="meal-bulk-choice"><input form="bulk-confirm-{{ menu.pk }}" type="checkbox" name="bulk_record_ids" value="{{ row.record.pk }}"><span>一括対象</span></label><input form="bulk-confirm-{{ menu.pk }}" type="hidden" name="confirm_token_{{ row.record.pk }}" value="{{ row.confirm_token }}">{% endif %}</div>
+                        <div class="meal-actions" role="cell">
+                          {% if permissions.edit %}<button class="meal-button secondary" type="button" data-open-editor="meal-editor-{{ menu.pk }}-{{ row.user.pk }}">編集・詳細</button>{% else %}<button class="meal-button secondary" type="button" data-open-editor="meal-editor-{{ menu.pk }}-{{ row.user.pk }}">詳細を見る</button>{% endif %}
+                          {% if can_create_meal_insight %}<a class="meal-icon-action" href="{% url 'insight-record-list' %}?date={{ target_date|date:'Y-m-d' }}&amp;facility_user_id={{ row.user.pk }}&amp;category=食事&amp;meal_menu_id={{ menu.pk }}"><img src="{% static 'core/staff-meal/icons/note.svg' %}" alt="">気づき</a>{% endif %}
+                          {% if can_create_photo and target_date == today %}<a class="meal-icon-action" href="{% url 'photo-list' %}?facility_user_id={{ row.user.pk }}"><img src="{% static 'core/staff-meal/icons/camera.svg' %}" alt="">写真</a>{% endif %}
+                        </div>
+                        <dialog class="meal-editor" id="meal-editor-{{ menu.pk }}-{{ row.user.pk }}" aria-labelledby="meal-editor-title-{{ menu.pk }}-{{ row.user.pk }}" {% if row.submitted_values %}data-open-on-load="true"{% endif %}>
+                          <div class="meal-editor-head"><div><span>{{ target_date|date:"Y年n月j日" }}・{{ menu.get_meal_type_display }}</span><h2 id="meal-editor-title-{{ menu.pk }}-{{ row.user.pk }}">{{ row.user.full_name }}の食事記録</h2></div><button type="button" class="meal-close" data-close-editor aria-label="閉じる"><img src="{% static 'core/staff-meal/icons/close.svg' %}" alt=""></button></div>
+                          <div class="meal-editor-body">
+                            {% if permissions.edit %}
+                              <form method="post" class="meal-edit-form" data-meal-edit-form>{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_menu_id" value="{{ menu.pk }}"><input type="hidden" name="facility_user_id" value="{{ row.user.pk }}"><input type="hidden" name="meal_action" value="edit"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.edit_token }}">
+                                <div class="meal-record-meta"><div><span>記録日時</span><strong>{{ row.record.recorded_at|date:'Y-m-d H:i' }}</strong></div><div><span>確認状態</span><strong class="meal-status {% if row.record.confirmation_status == '確認済み' %}is-confirmed{% else %}is-unconfirmed{% endif %}">{{ row.record.confirmation_status }}</strong></div></div>
+                                <div class="meal-input-pair">
+                                  <label class="meal-input main">主食摂取量<select name="main_portion" required>{% for value,label in input_form.fields.main_portion.choices %}<option value="{{ value }}"{% if row.submitted_values %}{% if row.submitted_values.main_portion == value %} selected{% endif %}{% elif row.record.main_portion == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+                                  {% if menu.meal_type != 'おやつ' %}<label class="meal-input side">副食摂取量<select name="side_portion" required>{% for value,label in input_form.fields.side_portion.choices %}<option value="{{ value }}"{% if row.submitted_values %}{% if row.submitted_values.side_portion == value %} selected{% endif %}{% elif row.record.side_portion == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>{% else %}<input type="hidden" name="side_portion" value="提供なし"><p class="meal-snack-side">副食：提供なし</p>{% endif %}
+                                </div>
+                                <div class="meal-field"><div class="meal-field-head"><div class="meal-field-label"><label for="meal-note-{{ menu.pk }}-{{ row.user.pk }}">特記事項</label><span class="meal-public-status {% if row.record.note_publish_status == '公開' %}is-published{% else %}is-private{% endif %}">{{ row.record.note_publish_status }}</span></div><button class="meal-voice-focus" type="button" data-focus-target="meal-note-{{ menu.pk }}-{{ row.user.pk }}"><img src="{% static 'core/staff-meal/icons/microphone.svg' %}" alt="">入力欄へ</button></div><textarea id="meal-note-{{ menu.pk }}-{{ row.user.pk }}" name="special_note" rows="3">{% if row.submitted_values %}{{ row.submitted_values.special_note }}{% else %}{{ row.record.special_note }}{% endif %}</textarea></div>
+                                <div class="meal-field"><div class="meal-field-head"><div class="meal-field-label"><label for="meal-comment-{{ menu.pk }}-{{ row.user.pk }}">確認コメント</label><span class="meal-public-status {% if row.record.comment_publish_status == '公開' %}is-published{% else %}is-private{% endif %}">{{ row.record.comment_publish_status }}</span></div><button class="meal-voice-focus" type="button" data-focus-target="meal-comment-{{ menu.pk }}-{{ row.user.pk }}"><img src="{% static 'core/staff-meal/icons/microphone.svg' %}" alt="">入力欄へ</button></div><textarea id="meal-comment-{{ menu.pk }}-{{ row.user.pk }}" name="confirmation_comment" rows="2">{% if row.submitted_values %}{{ row.submitted_values.confirmation_comment }}{% else %}{{ row.record.confirmation_comment }}{% endif %}</textarea></div>
+                                <button class="meal-button primary" type="submit">変更を保存</button>
+                              </form>
+                            {% else %}
+                              <div class="meal-read-only">
+                                <div class="meal-record-meta"><div><span>記録日時</span><strong>{{ row.record.recorded_at|date:'Y-m-d H:i' }}</strong></div><div><span>確認状態</span><strong class="meal-status {% if row.record.confirmation_status == '確認済み' %}is-confirmed{% else %}is-unconfirmed{% endif %}">{{ row.record.confirmation_status }}</strong></div></div>
+                                <div class="meal-input-pair meal-read-only-portions"><div class="meal-input main"><span>主食摂取量</span><strong>{{ row.record.main_portion }}</strong></div><div class="meal-input side"><span>副食摂取量</span><strong>{% if menu.meal_type == 'おやつ' %}提供なし{% else %}{{ row.record.side_portion }}{% endif %}</strong></div></div>
+                                <div class="meal-read-only-field"><div class="meal-field-head"><strong>特記事項</strong><span class="meal-public-status {% if row.record.note_publish_status == '公開' %}is-published{% else %}is-private{% endif %}">{{ row.record.note_publish_status }}</span></div><p>{{ row.record.special_note|default:'－' }}</p></div>
+                                <div class="meal-read-only-field"><div class="meal-field-head"><strong>確認コメント</strong><span class="meal-public-status {% if row.record.comment_publish_status == '公開' %}is-published{% else %}is-private{% endif %}">{{ row.record.comment_publish_status }}</span></div><p>{{ row.record.confirmation_comment|default:'－' }}</p></div>
+                              </div>
+                            {% endif %}
+                            {% if permissions.confirm and row.record.confirmation_status == '未確認' %}<form method="post" class="meal-inline-form">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_menu_id" value="{{ menu.pk }}"><input type="hidden" name="facility_user_id" value="{{ row.user.pk }}"><input type="hidden" name="meal_action" value="confirm"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.confirm_token }}"><label>確認コメント<input name="confirmation_comment"></label><button type="submit" class="meal-button secondary">個別確認</button></form>{% endif %}
+                            {% if permissions.publish %}<details class="meal-operation"><summary>公開状態の変更</summary><form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_menu_id" value="{{ menu.pk }}"><input type="hidden" name="facility_user_id" value="{{ row.user.pk }}"><input type="hidden" name="meal_action" value="publish"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.publish_token }}"><label>特記事項<select name="note_publish_status">{% for value,label in publication_form.fields.note_publish_status.choices %}<option value="{{ value }}"{% if row.record.note_publish_status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label><label>確認コメント<select name="comment_publish_status">{% for value,label in publication_form.fields.comment_publish_status.choices %}<option value="{{ value }}"{% if row.record.comment_publish_status == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label><button type="submit" class="meal-button secondary">公開状態を保存</button></form></details>{% endif %}
+                            {% if permissions.delete %}<details class="meal-operation"><summary>誤登録を削除</summary><form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_menu_id" value="{{ menu.pk }}"><input type="hidden" name="facility_user_id" value="{{ row.user.pk }}"><input type="hidden" name="meal_action" value="delete"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.delete_token }}"><label>誤登録理由<textarea name="reason" required></textarea></label><label><input type="checkbox" name="confirm_delete" value="yes" required> この1件の誤登録を削除する</label><button type="submit" class="meal-button danger">削除</button></form></details>{% endif %}
+                          </div>
+                        </dialog>
+                      {% else %}
+                        <div class="meal-portion-display main" role="cell"><span>主食</span><strong>－</strong></div><div class="meal-portion-display side" role="cell"><span>副食</span><strong>{% if menu.meal_type == 'おやつ' %}提供なし{% else %}－{% endif %}</strong></div><div class="meal-review-cell" role="cell"><span class="meal-dash">－</span></div><div class="meal-confirm-cell" role="cell"><span class="meal-status is-empty">未記録</span></div>
+                        <div class="meal-actions" role="cell">
+                          {% if permissions.create %}<button class="meal-button primary" type="button" data-open-editor="meal-editor-{{ menu.pk }}-{{ row.user.pk }}">記録する</button>{% elif not permissions.view %}<span class="meal-private-label">記録入力</span>{% endif %}
+                          {% if can_create_meal_insight %}<a class="meal-icon-action" href="{% url 'insight-record-list' %}?date={{ target_date|date:'Y-m-d' }}&amp;facility_user_id={{ row.user.pk }}&amp;category=食事&amp;meal_menu_id={{ menu.pk }}"><img src="{% static 'core/staff-meal/icons/note.svg' %}" alt="">気づき</a>{% endif %}
+                          {% if can_create_photo and target_date == today %}<a class="meal-icon-action" href="{% url 'photo-list' %}?facility_user_id={{ row.user.pk }}"><img src="{% static 'core/staff-meal/icons/camera.svg' %}" alt="">写真</a>{% endif %}
+                        </div>
+                        {% if permissions.create %}
+                          <dialog class="meal-editor" id="meal-editor-{{ menu.pk }}-{{ row.user.pk }}" aria-labelledby="meal-editor-title-{{ menu.pk }}-{{ row.user.pk }}">
+                            <div class="meal-editor-head"><div><span>{{ target_date|date:"Y年n月j日" }}・{{ menu.get_meal_type_display }}</span><h2 id="meal-editor-title-{{ menu.pk }}-{{ row.user.pk }}">{{ row.user.full_name }}の食事を記録</h2></div><button type="button" class="meal-close" data-close-editor aria-label="閉じる"><img src="{% static 'core/staff-meal/icons/close.svg' %}" alt=""></button></div>
+                            <div class="meal-editor-body"><form method="post" class="meal-create-form" data-meal-create-form {% if row.submitted_values %}data-open-on-load="true"{% endif %}>{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_menu_id" value="{{ menu.pk }}"><input type="hidden" name="facility_user_id" value="{{ row.user.pk }}"><input type="hidden" name="meal_action" value="create"><input type="hidden" name="operation_token" value="{{ row.create_token }}">
+                              <div class="meal-person-summary"><img src="{% static 'core/staff-meal/icons/person.svg' %}" alt=""><strong>{{ row.user.full_name }}</strong><span>{{ target_date|date:"Y年n月j日" }}・{{ menu.get_meal_type_display }}</span></div>
+                              <div class="meal-input-pair">
+                                <label class="meal-input main">主食摂取量<select name="main_portion" required><option value="">選択してください</option>{% for value,label in input_form.fields.main_portion.choices %}{% if value %}<option value="{{ value }}"{% if row.submitted_values and row.submitted_values.main_portion == value %} selected{% endif %}>{{ label }}</option>{% endif %}{% endfor %}</select></label>
+                                {% if menu.meal_type == 'おやつ' %}<input type="hidden" name="side_portion" value="提供なし"><div class="meal-input side is-snack"><span>副食</span><strong>提供なし</strong></div>{% else %}<label class="meal-input side">副食摂取量<select name="side_portion" required><option value="">選択してください</option>{% for value,label in input_form.fields.side_portion.choices %}{% if value %}<option value="{{ value }}"{% if row.submitted_values and row.submitted_values.side_portion == value %} selected{% endif %}>{{ label }}</option>{% endif %}{% endfor %}</select></label>{% endif %}
+                              </div>
+                              <div class="meal-field"><div class="meal-field-head"><label for="meal-new-note-{{ menu.pk }}-{{ row.user.pk }}">特記事項（任意）</label><button class="meal-voice-focus" type="button" data-focus-target="meal-new-note-{{ menu.pk }}-{{ row.user.pk }}"><img src="{% static 'core/staff-meal/icons/microphone.svg' %}" alt="">入力欄へ</button></div><textarea id="meal-new-note-{{ menu.pk }}-{{ row.user.pk }}" name="special_note" rows="3">{% if row.submitted_values %}{{ row.submitted_values.special_note }}{% endif %}</textarea></div>
+                              <p class="meal-private-note"><img src="{% static 'core/staff-meal/icons/info.svg' %}" alt="">保存後は未確認の非公開記録になります。</p>
+                              <button class="meal-button primary" type="submit" data-save-meal disabled>記録する</button>
+                            </form></div>
+                          </dialog>
+                        {% endif %}
+                      {% endif %}
+                    {% else %}
+                      <div class="meal-create-only" role="cell">{% if permissions.create %}<button class="meal-button primary" type="button" data-open-editor="meal-editor-{{ menu.pk }}-{{ row.user.pk }}">記録する</button>{% else %}記録内容を表示する権限がありません。{% endif %}{% if can_create_photo and target_date == today %}<a class="meal-icon-action" href="{% url 'photo-list' %}?facility_user_id={{ row.user.pk }}"><img src="{% static 'core/staff-meal/icons/camera.svg' %}" alt="">写真</a>{% endif %}</div>
+                      {% if permissions.create %}<dialog class="meal-editor" id="meal-editor-{{ menu.pk }}-{{ row.user.pk }}" aria-labelledby="meal-editor-title-{{ menu.pk }}-{{ row.user.pk }}" {% if row.submitted_values %}data-open-on-load="true"{% endif %}><div class="meal-editor-head"><div><span>{{ target_date|date:"Y年n月j日" }}・{{ menu.get_meal_type_display }}</span><h2 id="meal-editor-title-{{ menu.pk }}-{{ row.user.pk }}">{{ row.user.full_name }}の食事を記録</h2></div><button type="button" class="meal-close" data-close-editor aria-label="閉じる"><img src="{% static 'core/staff-meal/icons/close.svg' %}" alt=""></button></div><div class="meal-editor-body"><form method="post" class="meal-create-form" data-meal-create-form {% if row.submitted_values %}data-open-on-load="true"{% endif %}>{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_menu_id" value="{{ menu.pk }}"><input type="hidden" name="facility_user_id" value="{{ row.user.pk }}"><input type="hidden" name="meal_action" value="create"><input type="hidden" name="operation_token" value="{{ row.create_token }}"><div class="meal-person-summary"><img src="{% static 'core/staff-meal/icons/person.svg' %}" alt=""><strong>{{ row.user.full_name }}</strong><span>{{ target_date|date:"Y年n月j日" }}・{{ menu.get_meal_type_display }}</span></div><div class="meal-input-pair"><label class="meal-input main">主食摂取量<select name="main_portion" required><option value="">選択してください</option>{% for value,label in input_form.fields.main_portion.choices %}{% if value %}<option value="{{ value }}"{% if row.submitted_values and row.submitted_values.main_portion == value %} selected{% endif %}>{{ label }}</option>{% endif %}{% endfor %}</select></label>{% if menu.meal_type == 'おやつ' %}<input type="hidden" name="side_portion" value="提供なし"><div class="meal-input side is-snack"><span>副食</span><strong>提供なし</strong></div>{% else %}<label class="meal-input side">副食摂取量<select name="side_portion" required><option value="">選択してください</option>{% for value,label in input_form.fields.side_portion.choices %}{% if value %}<option value="{{ value }}"{% if row.submitted_values and row.submitted_values.side_portion == value %} selected{% endif %}>{{ label }}</option>{% endif %}{% endfor %}</select></label>{% endif %}</div><div class="meal-field"><div class="meal-field-head"><label for="meal-new-note-{{ menu.pk }}-{{ row.user.pk }}">特記事項（任意）</label><button class="meal-voice-focus" type="button" data-focus-target="meal-new-note-{{ menu.pk }}-{{ row.user.pk }}"><img src="{% static 'core/staff-meal/icons/microphone.svg' %}" alt="">入力欄へ</button></div><textarea id="meal-new-note-{{ menu.pk }}-{{ row.user.pk }}" name="special_note" rows="3">{% if row.submitted_values %}{{ row.submitted_values.special_note }}{% endif %}</textarea></div><p class="meal-private-note"><img src="{% static 'core/staff-meal/icons/info.svg' %}" alt="">保存後は未確認の非公開記録になります。</p><button class="meal-button primary" type="submit" data-save-meal disabled>記録する</button></form></div></dialog>{% endif %}
+                    {% endif %}
+                  </article>
+                {% endif %}
+              {% endfor %}
+            </div>
+            {% if permissions.confirm and permissions.view %}<form id="bulk-confirm-{{ menu.pk }}" class="meal-bulk-form" method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_menu_id" value="{{ menu.pk }}"><input type="hidden" name="meal_action" value="bulk_confirm"><p>要確認を除く未確認記録を選択できます。</p><button class="meal-button secondary" type="submit">選択した記録を一括確認</button></form>{% endif %}
+          {% else %}<p class="meal-empty-users card">この日の食事記録対象者はいません。</p>{% endif %}
         </section>
       {% endfor %}
-      {% if permissions.view and permissions.confirm %}<form id="bulk-confirm" method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="meal_action" value="bulk_confirm"><button type="submit">選択した記録を一括確認</button></form>{% endif %}
     {% endif %}
   </main>
-  <script src="{% static 'core/a1_voice_input.js' %}"></script>
+  <script src="{% static 'core/staff-meal/staff-meal.js' %}?v=1.0"></script>
 </body>
 </html>

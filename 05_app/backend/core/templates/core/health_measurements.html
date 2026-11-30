@@ -5,173 +5,114 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>健康測定 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-health/staff-health-theme.css' %}">
 </head>
 <body>
-  <main data-a1-voice-page="health">
-    <p><a href="{% url 'today-facility-users' %}">本日の利用者一覧へ戻る</a></p>
-    <h1>{{ facility_user.full_name }}さんの健康測定</h1>
-    <p>{{ target_date|date:"Y年n月j日" }}{% if is_past_day %}（過去日）{% else %}（当日）{% endif %}</p>
-    <nav aria-label="測定対象日">
-      <a href="?date={{ previous_date|date:'Y-m-d' }}">前日</a>
-      {% if next_date <= today %}<a href="?date={{ next_date|date:'Y-m-d' }}">翌日</a>{% endif %}
-    </nav>
-    {% if message %}<p role="status">{{ message }}</p>{% endif %}
+<main class="hl-page" data-a1-voice-page="health">
+  <header class="hl-header">
+    <a class="hl-back" href="{% url 'today-facility-users' %}" aria-label="本日の利用者一覧へ戻る"><img src="{% static 'core/staff-health/icons/back.svg' %}" alt=""></a>
+    <h1>健康測定</h1>
+    <img src="{% static 'core/staff-notebook/decor/leaf-branch.webp' %}" alt="" class="hl-header-leaf">
+  </header>
+  <div class="hl-content">
+    <section class="hl-person-bar" aria-label="測定対象">
+      <div class="hl-person"><img src="{% static 'core/staff-health/icons/person.svg' %}" alt=""><strong>{{ facility_user.full_name }}さん</strong></div>
+      <div class="hl-date"><img src="{% static 'core/staff-health/icons/calendar.svg' %}" alt=""><time datetime="{{ target_date|date:'Y-m-d' }}">{{ target_date|date:"Y年n月j日（l）" }}</time></div>
+      <nav class="hl-date-nav" aria-label="対象日を移動">
+        {% if target_date == today %}<span class="hl-date-current" aria-current="date">当日</span>{% else %}<a href="?date={{ today|date:'Y-m-d' }}">当日</a>{% endif %}
+        <a href="?date={{ previous_date|date:'Y-m-d' }}">前日</a>
+        {% if next_date <= today and next_date != today %}<a href="?date={{ next_date|date:'Y-m-d' }}">翌日</a>{% endif %}
+      </nav>
+    </section>
+
+    {% if can_save_health_note and not can_view_health %}
+      <details class="hl-panel"><summary>健康特記事項を入力</summary><form method="post" class="hl-note-form">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="health_action" value="save_special_note"><input type="hidden" name="health_note_token" value="{{ health_note_token }}">{{ health_note_form.as_p }}<button class="hl-save-button" type="submit">特記事項を保存</button></form></details>
+    {% endif %}
+    {% if message %}<p class="hl-message" role="status">{{ message }}</p>{% endif %}
+    {% if can_create_health %}<p class="hl-guidance"><span aria-hidden="true">ⓘ</span>各項目をタップして個別に記録します（項目ごとにその場で保存されます）</p>{% endif %}
+
+    <section aria-labelledby="hl-measurements-title">
+      <h2 class="hl-section-title" id="hl-measurements-title"><span aria-hidden="true">▌</span>測定項目</h2>
+      <div class="hl-primary-grid">
+        {% for card in measurement_cards %}
+          {% if card.group == 'primary' %}
+          {% if can_create_health %}
+          <button class="hl-measure-card hl-{{ card.key }}" type="button" data-open-dialog="measurement-{{ card.key }}" aria-haspopup="dialog">
+          {% else %}
+          <article class="hl-measure-card hl-{{ card.key }}">
+          {% endif %}
+            <div class="hl-card-top"><img src="{% static card.icon %}" alt="" class="hl-icon"><div class="hl-card-name">{{ card.label }}</div><span class="hl-chevron" aria-hidden="true"><img src="{% static 'core/staff-health/icons/chevron-right.svg' %}" alt=""></span></div>
+            <div class="hl-card-value">{{ card.display_value }}{% if card.is_measured %}<small>{{ card.unit }}</small>{% endif %}</div>
+            {% if can_view_health and card.needs_review %}<span class="hl-review">要確認</span>{% elif can_create_health %}<span class="hl-card-hint">タップして記録</span>{% endif %}
+          {% if can_create_health %}</button>{% else %}</article>{% endif %}
+          {% endif %}
+        {% endfor %}
+      </div>
+      <div class="hl-section-heading"><h2 class="hl-section-title"><span aria-hidden="true">▌</span>補助項目</h2><p>必要な場合に記録できます</p></div>
+      <div class="hl-secondary-grid">
+        {% for card in measurement_cards %}{% if card.group == 'secondary' %}
+          {% if can_create_health %}<button class="hl-measure-card hl-{{ card.key }} hl-aux" type="button" data-open-dialog="measurement-{{ card.key }}" aria-haspopup="dialog">{% else %}<article class="hl-measure-card hl-{{ card.key }} hl-aux">{% endif %}
+            <div class="hl-card-top"><img src="{% static card.icon %}" alt="" class="hl-icon"><div class="hl-card-name">{{ card.label }}</div><span class="hl-chevron" aria-hidden="true"><img src="{% static 'core/staff-health/icons/chevron-right.svg' %}" alt=""></span></div>
+            <div class="hl-card-value">{{ card.display_value }}{% if card.is_measured %}<small>{{ card.unit }}</small>{% endif %}</div>
+            {% if can_create_health %}<span class="hl-card-hint">入力</span>{% endif %}
+          {% if can_create_health %}</button>{% else %}</article>{% endif %}
+        {% endif %}{% endfor %}
+      </div>
+    </section>
+
     {% if can_create_health %}
-      <h2>測定値を登録</h2>
-      <form method="post">
-        {% csrf_token %}
-        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-        <input type="hidden" name="health_token" value="{{ health_token }}">
-        {{ form.as_p }}
-        <button type="submit">記録する</button>
-      </form>
-    {% endif %}
-    {% if can_view_health and health_record %}
-      <h2>No.16 特記事項</h2>
-      <p>{{ health_record.special_note|default:"－" }}</p>
-    {% endif %}
-    {% if can_save_health_note %}
-      <h2>No.16 特記事項を入力</h2>
-      <form method="post">
-        {% csrf_token %}
-        <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-        <input type="hidden" name="health_action" value="save_special_note">
-        <input type="hidden" name="health_note_token" value="{{ health_note_token }}">
-        {{ health_note_form.as_p }}
-        <button type="submit">特記事項を保存</button>
-      </form>
-    {% endif %}
-    {% if can_view_health %}
-      <h2>No.16 確定値</h2>
-      {% if health_record %}
-        <p>全体の確認状態：{{ adoption_state.confirmation_status }}（最終確認：{% if health_record.confirmed_by %}{{ health_record.confirmed_by.full_name }} {{ health_record.confirmed_at|date:"Y-m-d H:i" }}{% else %}未確認{% endif %}）</p>
-        <ul>
-          <li>体温：{{ health_record.confirmed_temperature|default:"－" }}{% if health_record.confirmed_temperature_source_id %}（No.17 #{{ health_record.confirmed_temperature_source_id }}）{% endif %}</li>
-          <li>血圧：{% if health_record.confirmed_systolic_blood_pressure is not None %}{{ health_record.confirmed_systolic_blood_pressure }}/{{ health_record.confirmed_diastolic_blood_pressure }}{% else %}－{% endif %}{% if health_record.confirmed_blood_pressure_source_id %}（No.17 #{{ health_record.confirmed_blood_pressure_source_id }}）{% endif %}</li>
-          <li>脈拍：{{ health_record.confirmed_pulse|default:"－" }}{% if health_record.confirmed_pulse_source_id %}（No.17 #{{ health_record.confirmed_pulse_source_id }}）{% endif %}</li>
-          <li>SpO₂：{{ health_record.confirmed_oxygen_saturation|default:"－" }}{% if health_record.confirmed_oxygen_saturation_source_id %}（No.17 #{{ health_record.confirmed_oxygen_saturation_source_id }}）{% endif %}</li>
-        </ul>
-        {% if can_delete_health and not measurements %}
-          <form method="post">
-            {% csrf_token %}
-            <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-            <input type="hidden" name="health_action" value="delete_health_record">
-            <input type="hidden" name="operation_token" value="{{ delete_health_record_token }}">
-            <label>誤登録理由 <input name="reason" required maxlength="500"></label>
-            <label><input type="checkbox" name="confirm_action" value="yes" required> 確定値・測定記録・関連情報がないことを確認してNo.16を削除します</label>
-            <button type="submit">No.16誤登録を削除</button>
-          </form>
-        {% endif %}
-      {% else %}<p>No.16確定値はまだありません。</p>{% endif %}
-      <h2>測定履歴</h2>
-      {% if measurements %}
-        <ol>
-        {% for row in measurements %}{% with item=row.item %}
-          <li>
-            {{ item.measured_at|date:"Y-m-d H:i" }} · {{ item.measured_by.full_name }}
-            · 採用状態：{{ row.adoption_label }}
-            {% if row.review_flags %}<strong>要確認（{{ row.review_reasons|join:'、' }}）</strong>{% endif %}
-            {% if item.temperature is not None %} · 体温 {{ item.temperature }}℃{% endif %}
-            {% if item.systolic_blood_pressure is not None %} · 血圧 {{ item.systolic_blood_pressure }}/{{ item.diastolic_blood_pressure }}mmHg{% endif %}
-            {% if item.pulse is not None %} · 脈拍 {{ item.pulse }}回/分{% endif %}
-            {% if item.oxygen_saturation is not None %} · SpO₂ {{ item.oxygen_saturation }}％{% endif %}
-            {% if item.weight is not None %} · 体重 {{ item.weight }}kg{% endif %}
-            {% if item.height is not None %} · 身長 {{ item.height }}cm{% endif %}
-            {% if can_edit_health and row.operation_tokens.correct %}
-              <details><summary>No.17を訂正</summary>
-                <form method="post">
-                  {% csrf_token %}
-                  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-                  <input type="hidden" name="health_action" value="correct_measurement">
-                  <input type="hidden" name="measurement_id" value="{{ item.pk }}">
-                  <input type="hidden" name="operation_token" value="{{ row.operation_tokens.correct }}">
-                  <label>体温 <input name="temperature" value="{{ item.temperature|default_if_none:'' }}"></label>
-                  <label>収縮期血圧 <input name="systolic_blood_pressure" value="{{ item.systolic_blood_pressure|default_if_none:'' }}"></label>
-                  <label>拡張期血圧 <input name="diastolic_blood_pressure" value="{{ item.diastolic_blood_pressure|default_if_none:'' }}"></label>
-                  <label>脈拍 <input name="pulse" value="{{ item.pulse|default_if_none:'' }}"></label>
-                  <label>SpO₂ <input name="oxygen_saturation" value="{{ item.oxygen_saturation|default_if_none:'' }}"></label>
-                  <label>体重 <input name="weight" value="{{ item.weight|default_if_none:'' }}"></label>
-                  <label>身長 <input name="height" value="{{ item.height|default_if_none:'' }}"></label>
-                  <label>訂正理由 <textarea name="reason"></textarea></label>
-                  <button type="submit">訂正を保存</button>
-                </form>
-              </details>
-            {% endif %}
-            {% for source_op in row.source_operations %}
-              <details><summary>{{ source_op.label }}の採用元を置換・解除</summary>
-                {% if source_op.replacements %}
-                  <form method="post">
-                    {% csrf_token %}
-                    <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-                    <input type="hidden" name="health_action" value="replace_source">
-                    <input type="hidden" name="measurement_id" value="{{ item.pk }}">
-                    <input type="hidden" name="group" value="{{ source_op.group }}">
-                    <input type="hidden" name="operation_token" value="{{ source_op.replace_token }}">
-                    <label>置換先No.17 <select name="replacement_id" required>
-                      {% for candidate in source_op.replacements %}<option value="{{ candidate.pk }}">No.17 #{{ candidate.pk }} {{ candidate.measured_at|date:'Y-m-d H:i' }}</option>{% endfor %}
-                    </select></label>
-                    <button type="submit">採用元を置換</button>
-                  </form>
-                {% endif %}
-                <form method="post">
-                  {% csrf_token %}
-                  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-                  <input type="hidden" name="health_action" value="release_source">
-                  <input type="hidden" name="measurement_id" value="{{ item.pk }}">
-                  <input type="hidden" name="group" value="{{ source_op.group }}">
-                  <input type="hidden" name="operation_token" value="{{ source_op.release_token }}">
-                  <label>解除理由 <input name="reason" required></label>
-                  <label><input type="checkbox" name="confirm_action" value="yes" required> {{ source_op.label }}の確定値と採用元を解除します</label>
-                  <button type="submit">採用元を解除</button>
-                </form>
-              </details>
-            {% endfor %}
-            {% if can_delete_health and row.operation_tokens.delete_measurement and not item.adopted_history and row.adoption_label == '未採用' %}
-              <details><summary>No.17誤登録を削除</summary>
-                <form method="post">
-                  {% csrf_token %}
-                  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-                  <input type="hidden" name="health_action" value="delete_measurement">
-                  <input type="hidden" name="measurement_id" value="{{ item.pk }}">
-                  <input type="hidden" name="operation_token" value="{{ row.operation_tokens.delete_measurement }}">
-                  <label>削除理由 <input name="reason" required></label>
-                  <label><input type="checkbox" name="confirm_action" value="yes" required> 採用元参照がない誤登録記録を削除します</label>
-                  <button type="submit">No.17を削除</button>
-                </form>
-              </details>
-            {% endif %}
-            {% if can_confirm_health and health_record %}
-              {% for group, token in row.adoption_tokens.items %}
-                <form method="post" style="display:inline">
-                  {% csrf_token %}
-                  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-                  <input type="hidden" name="health_action" value="adopt">
-                  <input type="hidden" name="group" value="{{ group }}">
-                  <input type="hidden" name="measurement_id" value="{{ item.pk }}">
-                  <input type="hidden" name="adoption_token" value="{{ token }}">
-                  <label>確認コメント（任意）<textarea name="confirmation_comment" rows="2">{{ health_record.confirmation_comment }}</textarea></label>
-                  <button type="submit">{% if group == 'temperature' %}体温{% elif group == 'blood_pressure' %}血圧{% elif group == 'pulse' %}脈拍{% else %}SpO₂{% endif %}を採用・再確認</button>
-                </form>
-              {% endfor %}
-            {% endif %}
-          </li>
-        {% endwith %}{% endfor %}
-        </ol>
-      {% else %}<p>この日の測定記録はありません。</p>{% endif %}
-      {% if can_confirm_health and bulk_candidates %}
-        <h3>要確認ではない測定値を一括採用</h3>
-        <p>要確認値と採用済みグループは対象外です。選択した項目だけをまとめて確定します。</p>
-        <form method="post">
-          {% csrf_token %}
-          <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-          <input type="hidden" name="health_action" value="bulk_adopt">
-          {% for option in bulk_candidates %}<p><label><input type="checkbox" name="bulk_item" value="{{ option.value }}">{{ option.label }}</label></p>{% endfor %}
-          <button type="submit">選択した項目を一括確認</button>
+      {% for card in measurement_cards %}
+      <dialog class="hl-dialog" id="measurement-{{ card.key }}" aria-labelledby="title-{{ card.key }}" {% if active_measurement_item == card.key %}data-open-on-load="true"{% endif %}>
+        <div class="hl-dialog-head"><img src="{% static card.icon %}" alt=""><h2 id="title-{{ card.key }}">{{ card.label }}を記録</h2><button class="hl-icon-button" type="button" data-close-dialog aria-label="閉じる">×</button></div>
+        <div class="hl-dialog-summary"><strong><img src="{% static 'core/staff-health/icons/person.svg' %}" alt="">{{ facility_user.full_name }}さん</strong><span><img src="{% static 'core/staff-health/icons/calendar.svg' %}" alt="">{{ target_date|date:"Y年n月j日（l）" }}</span></div>
+        <form method="post" class="hl-measure-form" data-measurement-dial-form novalidate>
+          {% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="health_action" value="register_measurement"><input type="hidden" name="measurement_item" value="{{ card.key }}"><input type="hidden" name="health_token" value="{{ card.token }}">
+          <div class="hl-form-body">
+          {% if active_measurement_item == card.key and form %}{% for error in form.non_field_errors %}<p class="hl-form-error" role="alert">{{ error }}</p>{% endfor %}{% for field in form %}{% for error in field.errors %}<p class="hl-form-error" role="alert">{{ error }}</p>{% endfor %}{% endfor %}{% endif %}
+          <label class="hl-field"><span>測定時間</span><input type="time" name="measured_time" required value="{% if active_measurement_item == card.key and form %}{{ form.measured_time.value|default:'' }}{% elif target_date == today %}{{ now|date:'H:i' }}{% endif %}"></label>
+          {% if card.key == 'temperature' %}
+            <div class="hl-value-block"><span class="hl-value-label">体温（℃）</span><div class="hl-dial" data-health-dial data-field-name="temperature" data-initial="36.5" data-step="0.1" data-scale="10" data-unit="℃"><div class="hl-dial-window"><span data-dial-previous aria-hidden="true">36.4</span><button class="hl-dial-center" type="button" data-dial-center role="spinbutton" tabindex="0" aria-label="体温の値を選択">36.5</button><span data-dial-next aria-hidden="true">36.6</span></div><div class="hl-dial-steps"><button type="button" data-dial-step="-1" aria-label="体温を0.1℃下げる">−</button><button type="button" data-dial-step="1" aria-label="体温を0.1℃上げる">＋</button></div><p data-dial-status>値を選択</p><label class="hl-direct-entry">正確な数値を入力<input name="temperature" type="number" inputmode="decimal" step="0.1" data-dial-input value="{% if active_measurement_item == card.key and form %}{{ form.temperature.value|default:'' }}{% endif %}"></label><input type="hidden" name="selected_fields" value="temperature" data-dial-selected-marker {% if 'temperature' not in active_selected_fields %}disabled{% endif %}></div></div>
+          {% elif card.key == 'blood_pressure' %}<div class="hl-bp-fields"><div class="hl-value-block"><span class="hl-value-label">収縮期血圧（mmHg）</span><div class="hl-dial" data-health-dial data-field-name="systolic_blood_pressure" data-initial="120" data-step="1" data-scale="1" data-unit="mmHg"><div class="hl-dial-window"><span data-dial-previous aria-hidden="true">119</span><button class="hl-dial-center" type="button" data-dial-center role="spinbutton" tabindex="0" aria-label="収縮期血圧の値を選択">120</button><span data-dial-next aria-hidden="true">121</span></div><div class="hl-dial-steps"><button type="button" data-dial-step="-1" aria-label="収縮期血圧を1mmHg下げる">−</button><button type="button" data-dial-step="1" aria-label="収縮期血圧を1mmHg上げる">＋</button></div><p data-dial-status>値を選択</p><label class="hl-direct-entry">正確な数値を入力<input name="systolic_blood_pressure" type="number" inputmode="numeric" min="0" step="1" data-dial-input value="{% if active_measurement_item == card.key and form %}{{ form.systolic_blood_pressure.value|default:'' }}{% endif %}"></label><input type="hidden" name="selected_fields" value="systolic_blood_pressure" data-dial-selected-marker {% if 'systolic_blood_pressure' not in active_selected_fields %}disabled{% endif %}></div></div><div class="hl-value-block"><span class="hl-value-label">拡張期血圧（mmHg）</span><div class="hl-dial" data-health-dial data-field-name="diastolic_blood_pressure" data-initial="80" data-step="1" data-scale="1" data-unit="mmHg"><div class="hl-dial-window"><span data-dial-previous aria-hidden="true">79</span><button class="hl-dial-center" type="button" data-dial-center role="spinbutton" tabindex="0" aria-label="拡張期血圧の値を選択">80</button><span data-dial-next aria-hidden="true">81</span></div><div class="hl-dial-steps"><button type="button" data-dial-step="-1" aria-label="拡張期血圧を1mmHg下げる">−</button><button type="button" data-dial-step="1" aria-label="拡張期血圧を1mmHg上げる">＋</button></div><p data-dial-status>値を選択</p><label class="hl-direct-entry">正確な数値を入力<input name="diastolic_blood_pressure" type="number" inputmode="numeric" min="0" step="1" data-dial-input value="{% if active_measurement_item == card.key and form %}{{ form.diastolic_blood_pressure.value|default:'' }}{% endif %}"></label><input type="hidden" name="selected_fields" value="diastolic_blood_pressure" data-dial-selected-marker {% if 'diastolic_blood_pressure' not in active_selected_fields %}disabled{% endif %}></div></div></div>
+          {% elif card.key == 'pulse' %}<div class="hl-value-block"><span class="hl-value-label">脈拍（回/分）</span><div class="hl-dial" data-health-dial data-field-name="pulse" data-initial="70" data-step="1" data-scale="1" data-unit="回/分"><div class="hl-dial-window"><span data-dial-previous aria-hidden="true">69</span><button class="hl-dial-center" type="button" data-dial-center role="spinbutton" tabindex="0" aria-label="脈拍の値を選択">70</button><span data-dial-next aria-hidden="true">71</span></div><div class="hl-dial-steps"><button type="button" data-dial-step="-1" aria-label="脈拍を1回下げる">−</button><button type="button" data-dial-step="1" aria-label="脈拍を1回上げる">＋</button></div><p data-dial-status>値を選択</p><label class="hl-direct-entry">正確な数値を入力<input name="pulse" type="number" inputmode="numeric" min="0" step="1" data-dial-input value="{% if active_measurement_item == card.key and form %}{{ form.pulse.value|default:'' }}{% endif %}"></label><input type="hidden" name="selected_fields" value="pulse" data-dial-selected-marker {% if 'pulse' not in active_selected_fields %}disabled{% endif %}></div></div>
+          {% elif card.key == 'oxygen_saturation' %}<div class="hl-value-block"><span class="hl-value-label">酸素飽和度（%）</span><div class="hl-dial" data-health-dial data-field-name="oxygen_saturation" data-initial="95" data-step="1" data-scale="1" data-unit="%"><div class="hl-dial-window"><span data-dial-previous aria-hidden="true">94</span><button class="hl-dial-center" type="button" data-dial-center role="spinbutton" tabindex="0" aria-label="酸素飽和度の値を選択">95</button><span data-dial-next aria-hidden="true">96</span></div><div class="hl-dial-steps"><button type="button" data-dial-step="-1" aria-label="酸素飽和度を1%下げる">−</button><button type="button" data-dial-step="1" aria-label="酸素飽和度を1%上げる">＋</button></div><p data-dial-status>値を選択</p><label class="hl-direct-entry">正確な数値を入力<input name="oxygen_saturation" type="number" inputmode="numeric" min="0" max="100" step="1" data-dial-input value="{% if active_measurement_item == card.key and form %}{{ form.oxygen_saturation.value|default:'' }}{% endif %}"></label><input type="hidden" name="selected_fields" value="oxygen_saturation" data-dial-selected-marker {% if 'oxygen_saturation' not in active_selected_fields %}disabled{% endif %}></div></div>
+          {% elif card.key == 'weight' %}<div class="hl-value-block"><span class="hl-value-label">体重（kg）</span><div class="hl-dial" data-health-dial data-field-name="weight" data-initial="65.0" data-step="0.1" data-scale="10" data-unit="kg"><div class="hl-dial-window"><span data-dial-previous aria-hidden="true">64.9</span><button class="hl-dial-center" type="button" data-dial-center role="spinbutton" tabindex="0" aria-label="体重の値を選択">65.0</button><span data-dial-next aria-hidden="true">65.1</span></div><div class="hl-dial-steps"><button type="button" data-dial-step="-1" aria-label="体重を0.1kg下げる">−</button><button type="button" data-dial-step="1" aria-label="体重を0.1kg上げる">＋</button></div><p data-dial-status>値を選択</p><label class="hl-direct-entry">正確な数値を入力<input name="weight" type="number" inputmode="decimal" step="0.1" data-dial-input value="{% if active_measurement_item == card.key and form %}{{ form.weight.value|default:'' }}{% endif %}"></label><input type="hidden" name="selected_fields" value="weight" data-dial-selected-marker {% if 'weight' not in active_selected_fields %}disabled{% endif %}></div></div>
+          {% elif card.key == 'height' %}<div class="hl-value-block"><span class="hl-value-label">身長（cm）</span><div class="hl-dial" data-health-dial data-field-name="height" data-initial="155.0" data-step="0.1" data-scale="10" data-unit="cm"><div class="hl-dial-window"><span data-dial-previous aria-hidden="true">154.9</span><button class="hl-dial-center" type="button" data-dial-center role="spinbutton" tabindex="0" aria-label="身長の値を選択">155.0</button><span data-dial-next aria-hidden="true">155.1</span></div><div class="hl-dial-steps"><button type="button" data-dial-step="-1" aria-label="身長を0.1cm下げる">−</button><button type="button" data-dial-step="1" aria-label="身長を0.1cm上げる">＋</button></div><p data-dial-status>値を選択</p><label class="hl-direct-entry">正確な数値を入力<input name="height" type="number" inputmode="decimal" step="0.1" data-dial-input value="{% if active_measurement_item == card.key and form %}{{ form.height.value|default:'' }}{% endif %}"></label><input type="hidden" name="selected_fields" value="height" data-dial-selected-marker {% if 'height' not in active_selected_fields %}disabled{% endif %}></div></div>{% endif %}
+          </div>
+          <div class="hl-dialog-actions"><p class="hl-modal-note"><img src="{% static 'core/staff-health/icons/info.svg' %}" alt="">この項目のみ保存されます</p><button class="hl-save-button" type="submit" data-save-measurement disabled>記録する</button><button class="hl-cancel-button" type="button" data-close-dialog>閉じる</button></div>
         </form>
-      {% endif %}
-      {% if can_confirm_health and bulk_ineligible_reasons %}<p>一括確認の対象外：{{ bulk_ineligible_reasons|join:'、' }}</p>{% endif %}
+      </dialog>
+      {% endfor %}
     {% endif %}
-  </main>
-  <script src="{% static 'core/a1_voice_input.js' %}"></script>
+
+    {% if can_view_health %}
+      <details class="hl-panel" {% if can_save_health_note %}open{% endif %}>
+        <summary>健康特記事項 <span>{% if health_record and health_record.special_note %}記載あり{% else %}記録なし{% endif %}</span></summary>
+        {% if health_record %}<p class="hl-note-view">{{ health_record.special_note|default:"記録なし" }}</p>{% endif %}
+        {% if can_save_health_note %}<form method="post" class="hl-note-form">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="health_action" value="save_special_note"><input type="hidden" name="health_note_token" value="{{ health_note_token }}">{{ health_note_form.as_p }}<button class="hl-save-button" type="submit">特記事項を保存</button></form>{% endif %}
+      </details>
+      <details class="hl-panel">
+        <summary>健康記録（確定値） <span>{% if adoption_state %}{{ adoption_state.confirmation_status }}{% else %}未登録{% endif %}</span></summary>
+        {% if health_record %}<p>全体の確認状態：{{ adoption_state.confirmation_status }}（最終確認：{% if health_record.confirmed_by %}{{ health_record.confirmed_by.full_name }} {{ health_record.confirmed_at|date:"Y-m-d H:i" }}{% else %}未確認{% endif %}）</p>
+        <div class="hl-confirmed-grid"><div><b>体温</b><span>{{ health_record.confirmed_temperature|default_if_none:"－" }}{% if health_record.confirmed_temperature_source_id %}<small>測定元 #{{ health_record.confirmed_temperature_source_id }}</small>{% endif %}</span></div><div><b>血圧</b><span>{% if health_record.confirmed_systolic_blood_pressure is not None %}{{ health_record.confirmed_systolic_blood_pressure }}/{{ health_record.confirmed_diastolic_blood_pressure }}{% else %}－{% endif %}{% if health_record.confirmed_blood_pressure_source_id %}<small>測定元 #{{ health_record.confirmed_blood_pressure_source_id }}</small>{% endif %}</span></div><div><b>脈拍</b><span>{{ health_record.confirmed_pulse|default_if_none:"－" }}</span></div><div><b>SpO₂</b><span>{{ health_record.confirmed_oxygen_saturation|default_if_none:"－" }}</span></div></div>
+        {% if can_delete_health and not measurements %}<form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="health_action" value="delete_health_record"><input type="hidden" name="operation_token" value="{{ delete_health_record_token }}"><label>誤登録理由 <input name="reason" required maxlength="500"></label><label><input type="checkbox" name="confirm_action" value="yes" required>確定値・測定記録・関連情報がないことを確認してNo.16を削除します</label><button type="submit">誤登録を削除</button></form>{% endif %}
+        {% else %}<p>確定値はまだありません。</p>{% endif %}
+      </details>
+      <details class="hl-panel hl-history-panel" open>
+        <summary>本日の測定履歴 <span>{{ measurements|length }}件</span></summary>
+        {% if measurements %}<ol class="hl-history-list">{% for row in measurements %}{% with item=row.item %}<li class="hl-history-item"><div class="hl-history-meta"><time>{{ item.measured_at|date:"Y-m-d H:i" }}</time><span>{{ item.measured_by.full_name }}</span><span class="hl-status">{{ row.adoption_label }}</span>{% if row.review_flags %}<strong class="hl-review">要確認（{{ row.review_reasons|join:'、' }}）</strong>{% endif %}</div>
+          <div class="hl-history-values">{% if item.temperature is not None %}<span>体温 {{ item.temperature }}℃</span>{% endif %}{% if item.systolic_blood_pressure is not None %}<span>血圧 {{ item.systolic_blood_pressure }}/{{ item.diastolic_blood_pressure }}mmHg</span>{% endif %}{% if item.pulse is not None %}<span>脈拍 {{ item.pulse }}回/分</span>{% endif %}{% if item.oxygen_saturation is not None %}<span>SpO₂ {{ item.oxygen_saturation }}%</span>{% endif %}{% if item.weight is not None %}<span>体重 {{ item.weight }}kg</span>{% endif %}{% if item.height is not None %}<span>身長 {{ item.height }}cm</span>{% endif %}</div>
+          {% if can_edit_health and row.operation_tokens.correct %}<details><summary>測定値を訂正</summary><form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="health_action" value="correct_measurement"><input type="hidden" name="measurement_id" value="{{ item.pk }}"><input type="hidden" name="operation_token" value="{{ row.operation_tokens.correct }}"><label>体温<input name="temperature" value="{{ item.temperature|default_if_none:'' }}"></label><label>収縮期血圧<input name="systolic_blood_pressure" value="{{ item.systolic_blood_pressure|default_if_none:'' }}"></label><label>拡張期血圧<input name="diastolic_blood_pressure" value="{{ item.diastolic_blood_pressure|default_if_none:'' }}"></label><label>脈拍<input name="pulse" value="{{ item.pulse|default_if_none:'' }}"></label><label>SpO₂<input name="oxygen_saturation" value="{{ item.oxygen_saturation|default_if_none:'' }}"></label><label>体重<input name="weight" value="{{ item.weight|default_if_none:'' }}"></label><label>身長<input name="height" value="{{ item.height|default_if_none:'' }}"></label><label>訂正理由<textarea name="reason"></textarea></label><button type="submit">訂正を保存</button></form></details>{% endif %}
+          {% for source_op in row.source_operations %}<details><summary>{{ source_op.label }}の採用元を置換・解除</summary>{% if source_op.replacements %}<form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="health_action" value="replace_source"><input type="hidden" name="measurement_id" value="{{ item.pk }}"><input type="hidden" name="group" value="{{ source_op.group }}"><input type="hidden" name="operation_token" value="{{ source_op.replace_token }}"><label>置換先<select name="replacement_id" required>{% for candidate in source_op.replacements %}<option value="{{ candidate.pk }}">{{ candidate.measured_at|date:'Y-m-d H:i' }}</option>{% endfor %}</select></label><button type="submit">採用元を置換</button></form>{% endif %}<form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="health_action" value="release_source"><input type="hidden" name="measurement_id" value="{{ item.pk }}"><input type="hidden" name="group" value="{{ source_op.group }}"><input type="hidden" name="operation_token" value="{{ source_op.release_token }}"><label>解除理由<input name="reason" required></label><label><input type="checkbox" name="confirm_action" value="yes" required>確定値と採用元を解除します</label><button type="submit">採用元を解除</button></form></details>{% endfor %}
+          {% if can_delete_health and row.operation_tokens.delete_measurement and not item.adopted_history and row.adoption_label == '未採用' %}<details><summary>誤登録を削除</summary><form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="health_action" value="delete_measurement"><input type="hidden" name="measurement_id" value="{{ item.pk }}"><input type="hidden" name="operation_token" value="{{ row.operation_tokens.delete_measurement }}"><label>削除理由<input name="reason" required></label><label><input type="checkbox" name="confirm_action" value="yes" required>採用元参照がない誤登録記録を削除します</label><button type="submit">測定記録を削除</button></form></details>{% endif %}
+          {% if can_confirm_health and health_record %}{% for group, token in row.adoption_tokens.items %}<form method="post" class="hl-inline-action">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="health_action" value="adopt"><input type="hidden" name="group" value="{{ group }}"><input type="hidden" name="measurement_id" value="{{ item.pk }}"><input type="hidden" name="adoption_token" value="{{ token }}"><label>確認コメント（任意）<textarea name="confirmation_comment" rows="2">{{ health_record.confirmation_comment }}</textarea></label><button type="submit">{{ group }}を採用・再確認</button></form>{% endfor %}{% endif %}</li>{% endwith %}{% endfor %}</ol>
+        {% else %}<p>この日の測定記録はありません。</p>{% endif %}
+        {% if can_confirm_health and bulk_candidates %}<h3>要確認ではない測定値を一括採用</h3><p>要確認値と採用済みグループは対象外です。</p><form method="post">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="health_action" value="bulk_adopt">{% for option in bulk_candidates %}<p><label><input type="checkbox" name="bulk_item" value="{{ option.value }}">{{ option.label }}</label></p>{% endfor %}<button type="submit">選択した項目を一括確認</button></form>{% endif %}
+        {% if can_confirm_health and bulk_ineligible_reasons %}<p>一括確認の対象外：{{ bulk_ineligible_reasons|join:'、' }}</p>{% endif %}
+      </details>
+    {% endif %}
+  </div>
+</main>
+<script src="{% static 'core/staff-health/staff-health.js' %}" defer></script>
+<script src="{% static 'core/a1_voice_input.js' %}" defer></script>
 </body>
 </html>

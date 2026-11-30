@@ -1,6 +1,7 @@
 """Transactional No.21 activity-record operations."""
 
 from hashlib import sha256
+from datetime import date
 from uuid import uuid4
 
 from django.apps import apps
@@ -12,6 +13,7 @@ from core.models import ActivityMaster, ActivityPlan, ActivityRecord, FacilityCa
 from core.services.facility_user_management import derive_facility_user_status
 from core.services.notebooks import lock_notebook_publication_day, require_notebook_delete_allowed
 from core.services.staff_permissions import has_staff_permission
+from core.services.visit_schedule import derive_daily_visit
 
 
 TOKEN_SALT = "project-a.activity-record-operation"
@@ -47,13 +49,17 @@ def _decode(request, token, operation, record_id=None):
         raise ActivityRecordOperationError("画面が古いか、送信内容を確認できません。再読み込みしてください。") from exc
 
 
-def issue_batch_token(*, actor_id, facility_user_ids, planned, activity_id, attendance, supplement):
-    return signing.dumps({
+def issue_batch_token(*, actor_id, facility_user_ids, planned, activity_id, attendance, supplement,
+                      target_date=None):
+    payload = {
         "actor_id": int(actor_id), "operation": "create", "nonce": uuid4().hex,
         "facility_user_ids": sorted({int(value) for value in facility_user_ids}),
         "planned": bool(planned), "activity_id": int(activity_id),
         "attendance": attendance, "supplement": supplement.strip(),
-    }, salt=TOKEN_SALT)
+    }
+    if target_date is not None:
+        payload["target_date"] = target_date.isoformat() if hasattr(target_date, "isoformat") else str(target_date)
+    return signing.dumps(payload, salt=TOKEN_SALT)
 
 
 def issue_record_token(*, actor_id, record, operation):
@@ -154,11 +160,23 @@ def create_activity_records(request, *, token):
                 if not payload["planned"] else ActivityPlan.objects.get(pk=payload["activity_id"]).target_date,
             )
             target_date = plan.target_date if plan else today
+            if "target_date" in payload:
+                try:
+                    signed_target_date = date.fromisoformat(payload["target_date"])
+                except (TypeError, ValueError) as exc:
+                    raise ActivityRecordOperationError("確認対象日を確認できません。再読み込みしてください。") from exc
+                if signed_target_date != target_date:
+                    raise ActivityRecordOperationError("活動予定日と確認対象日が一致しません。再読み込みしてください。")
             users = list(FacilityUser.objects.select_for_update().filter(pk__in=ids).order_by("pk"))
             if len(users) != len(set(ids)):
                 raise ActivityRecordOperationError("対象利用者を確認できません。再読み込みしてください。")
-            if any(derive_facility_user_status(user, target_date) != "利用中" for user in users):
-                raise ActivityRecordOperationError("対象日に利用可能期間外となる利用者が含まれています。")
+            # The No.4/No.9 daily visit decision is re-derived while the facility-user
+            # rows are locked, immediately before any No.21 row is written.
+            for user in users:
+                if derive_facility_user_status(user, target_date) != "利用中":
+                    raise ActivityRecordOperationError("対象日に利用可能期間外となる利用者が含まれています。")
+                if derive_daily_visit(user, target_date).status not in {"基本利用", "追加利用"}:
+                    raise ActivityRecordOperationError("対象日に来所予定がない利用者は新規候補にできません。")
             if (target_date == timezone.localdate() and FacilityCalendar.objects.filter(
                     target_date=target_date, day_type=FacilityCalendar.DayType.CLOSED).exists()):
                 raise ActivityRecordOperationError("施設が当日休業のため、活動記録を登録できません。")

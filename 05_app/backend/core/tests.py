@@ -5566,6 +5566,87 @@ class WaterRecordViewTests(TestCase):
             {"water_token": token},
         )
 
+    def test_water_page_uses_scoped_assets_and_dynamic_identity_and_totals(self):
+        page = self.client.get(f"/staff/water-records/{self.facility_user.pk}/")
+
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "core/staff-water/staff-water-theme.css?v=1.0")
+        self.assertContains(page, "core/staff-water/staff-water.js?v=1.0")
+        self.assertContains(page, "core/staff-water/assets/icons/water.svg")
+        self.assertContains(page, self.facility_user.full_name)
+        self.assertContains(page, "本日の提供杯数")
+        self.assertContains(page, "推定水分量")
+        self.assertContains(page, "0")
+        self.assertContains(page, "最終水分：記録なし")
+        self.assertContains(page, "水分＋1杯（200mL）")
+        self.assertNotContains(page, "西川 デモ子")
+        self.assertNotContains(page, "13:30")
+
+    def test_detail_entry_uses_existing_post_contract_and_preserves_form_values_on_error(self):
+        page = self.client.get(f"/staff/water-records/{self.facility_user.pk}/")
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, 'name="record_action" value="create_entry"')
+        self.assertContains(page, 'name="water_entry_token"')
+        self.assertContains(page, 'name="entry_type" value="note_only"')
+        self.assertContains(page, 'name="entry_type" value="cups_and_note"')
+        self.assertContains(page, "data-water-estimate")
+
+        response = self.client.post(f"/staff/water-records/{self.facility_user.pk}/add/", {
+            "record_action": "create_entry",
+            "water_entry_token": "",
+            "entry_type": "cups_and_note",
+            "cup_count": "0",
+            "drink_type": "麦茶",
+            "special_note": "ゆっくり飲まれました",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'data-open-on-load="true"')
+        self.assertContains(response, "ゆっくり飲まれました")
+        self.assertContains(response, "麦茶")
+        self.assertContains(response, 'id="id_cup_count"')
+        self.assertContains(response, 'value="0"')
+        self.assertContains(response, 'class="water-field-error"')
+
+    def test_water_history_shows_record_time_conversion_snapshot_and_note_states(self):
+        record = WaterRecord.objects.create(
+            facility_user=self.facility_user, recorded_by=self.staff, cup_count=2, cup_ml=250,
+            drink_type="麦茶", special_note="声かけで少しずつ飲まれました。",
+            note_publish_status=WaterRecord.NotePublishStatus.PRIVATE,
+            note_confirmation_status=WaterRecord.NoteConfirmationStatus.UNCONFIRMED,
+        )
+        note_only = WaterRecord.objects.create(
+            facility_user=self.facility_user, recorded_by=self.staff, cup_count=None, cup_ml=None,
+            drink_type="白湯", special_note="特記事項のみの記録です。",
+            note_publish_status=WaterRecord.NotePublishStatus.PRIVATE,
+            note_confirmation_status=WaterRecord.NoteConfirmationStatus.UNCONFIRMED,
+        )
+
+        page = self.client.get(f"/staff/water-records/{self.facility_user.pk}/")
+
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "500mL")
+        self.assertContains(page, "1杯 250mL")
+        self.assertContains(page, record.special_note)
+        self.assertContains(page, note_only.special_note)
+        self.assertContains(page, "特記事項のみ")
+        self.assertContains(page, "—（集計対象外）")
+        self.assertContains(page, "確認：未確認")
+        self.assertContains(page, "公開：非公開")
+
+    def test_inactive_conversion_setting_disables_cup_mode_but_keeps_note_entry(self):
+        self.setting.is_active = False
+        self.setting.save(update_fields=("is_active",))
+
+        page = self.client.get(f"/staff/water-records/{self.facility_user.pk}/")
+
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "水分1杯の換算量が未設定または無効")
+        html = page.content.decode("utf-8")
+        self.assertRegex(html, r'name="entry_type" value="cups_and_note"[^>]*disabled')
+        self.assertRegex(html, r'name="entry_type" value="note_only"[^>]*checked')
+        self.assertContains(page, "特記事項のみ")
+        self.assertNotContains(page, 'name="water_token"')
+
     def test_single_tap_creates_one_record_with_setting_snapshot_and_audit(self):
         response = self._add()
         self.assertEqual(response.status_code, 302)
@@ -5638,8 +5719,9 @@ class WaterRecordViewTests(TestCase):
         self.assertEqual(history.change_details["before"]["cup_ml"], 200)
         self.assertIsNone(history.change_details["after"])
         summary = self.client.get(f"/staff/water-records/{self.facility_user.pk}/")
-        self.assertContains(summary, "合計 1杯")
-        self.assertContains(summary, "推定 200mL")
+        self.assertContains(summary, "本日の提供杯数")
+        self.assertContains(summary, "推定水分量")
+        self.assertContains(summary, "200mL")
 
     def test_record_insert_failure_does_not_leave_history(self):
         from django.db import DatabaseError
@@ -5688,7 +5770,7 @@ class WaterRecordViewTests(TestCase):
         self.assertEqual(WaterRecord.objects.count(), 1)
         page = self.client.get(f"/staff/water-records/{self.facility_user.pk}/")
         self.assertEqual(page.status_code, 200)
-        self.assertContains(page, "水分記録を入力")
+        self.assertContains(page, "水分記録の詳細入力")
         self.assertNotContains(page, "合計")
         self.assertNotContains(page, "最終水分")
         self.assertNotContains(page, "1杯（200mL/杯）")
@@ -5913,25 +5995,348 @@ class HealthMeasurementTests(TestCase):
     def url(self):
         return f"/staff/facility-users/{self.facility_user.pk}/health/"
 
-    def _page_token(self, target_date=None):
+    def _page_token(self, target_date=None, item="temperature"):
         target_date = target_date or self.target_date
         response = self.client.get(self.url, {"date": target_date.isoformat()})
         self.assertEqual(response.status_code, 200)
-        match = re.search(rb'name="health_token" value="([^"]+)"', response.content)
+        pattern = rf'id="measurement-{re.escape(item)}"[\s\S]*?name="health_token" value="([^"]+)"'.encode("ascii")
+        match = re.search(pattern, response.content)
         self.assertIsNotNone(match)
         return match.group(1).decode("ascii")
 
-    def _post(self, *, token=None, target_date=None, fields=None):
+    def _post(self, *, token=None, target_date=None, fields=None, item=None, measured_time=None, measured_at=None):
         target_date = target_date or self.target_date
-        token = token or self._page_token(target_date)
+        fields = dict(fields or {})
+        item_by_field = {
+            "temperature": "temperature",
+            "systolic_blood_pressure": "blood_pressure",
+            "diastolic_blood_pressure": "blood_pressure",
+            "pulse": "pulse", "oxygen_saturation": "oxygen_saturation",
+            "weight": "weight", "height": "height",
+        }
+        groups = {item_by_field[name] for name in fields if name in item_by_field}
+        item = item or (next(iter(groups)) if len(groups) == 1 else "temperature")
+        if not fields:
+            fields = {"temperature": "36.5"}
+        token = token or self._page_token(target_date, item=item)
         payload = {
             "target_date": target_date.isoformat(),
             "health_token": token,
-            "measured_at": django_timezone.localtime().replace(second=0, microsecond=0).strftime("%Y-%m-%dT%H:%M"),
-            "temperature": "36.5",
+            "health_action": "register_measurement",
+            "measurement_item": item,
+            "measured_time": (
+                django_timezone.localtime().strftime("%H:%M")
+                if measured_time is None else measured_time
+            ),
+            "selected_fields": [
+                field for field, item_name in item_by_field.items() if item_name == item
+            ],
         }
+        if measured_at is not None:
+            payload.pop("measured_time")
+            payload["measured_at"] = measured_at
         payload.update(fields or {})
         return self.client.post(self.url, payload)
+
+    def test_v11_renders_six_unique_cards_and_unselected_dial_initial_positions(self):
+        from pathlib import Path
+
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        rendered = response.content.decode("utf-8")
+        self.assertEqual(len(response.context["measurement_cards"]), 6)
+        self.assertEqual(rendered.count('data-open-dialog="measurement-'), 6)
+        self.assertEqual(rendered.count('<dialog class="hl-dialog"'), 6)
+        self.assertNotIn("<sub>SpO₂</sub>", rendered)
+        theme_css = Path(__file__).parent / "static" / "core" / "staff-health" / "staff-health-theme.css"
+        self.assertIn(
+            '../staff-health/decor/header-wave-health.svg',
+            theme_css.read_text(encoding="utf-8"),
+        )
+        expected_icons = {
+            "temperature": "temperature.svg", "blood_pressure": "blood-pressure.svg",
+            "pulse": "pulse.svg", "oxygen_saturation": "spo2.svg",
+            "weight": "weight.svg", "height": "height.svg",
+        }
+        for card in response.context["measurement_cards"]:
+            self.assertTrue(card["icon"].endswith(expected_icons[card["key"]]))
+            self.assertIn(card["icon"], rendered)
+        self.assertEqual(rendered.count('data-dial-selected-marker disabled'), 7)
+        self.assertEqual(rendered.count('data-save-measurement disabled'), 6)
+        for initial in ('data-initial="36.5"', 'data-initial="120"', 'data-initial="80"',
+                        'data-initial="70"', 'data-initial="95"', 'data-initial="65.0"',
+                        'data-initial="155.0"'):
+            self.assertIn(initial, rendered)
+
+    def test_v13_person_toolbar_uses_unlabeled_responsive_rows_and_tenth_unit_dials(self):
+        from pathlib import Path
+
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        rendered = response.content.decode("utf-8")
+        self.assertIn('<div class="hl-person"><img', rendered)
+        self.assertNotIn("<small>利用者</small>", rendered)
+        self.assertNotIn("<small>対象日</small>", rendered)
+        self.assertIn('data-initial="65.0" data-step="0.1" data-scale="10"', rendered)
+        self.assertIn('data-initial="155.0" data-step="0.1" data-scale="10"', rendered)
+        self.assertIn('step="0.1" data-dial-input', rendered)
+        static_dir = Path(__file__).parent / "static" / "core" / "staff-health"
+        css = (static_dir / "staff-health-theme.css").read_text(encoding="utf-8")
+        self.assertIn("grid-template-rows:auto auto auto", css)
+        self.assertIn("env(safe-area-inset-bottom)", css)
+        self.assertIn(".hl-form-body{min-height:0;flex:1 1 auto;overflow-y:auto", css)
+        self.assertIn(".hl-dialog-actions{position:sticky;bottom:0", css)
+        self.assertIn("max-height:96dvh", css)
+
+    def test_v14_closed_measurement_dialogs_are_hidden_and_only_failed_item_reopens(self):
+        from pathlib import Path
+
+        page = self.client.get(self.url)
+        self.assertEqual(page.status_code, 200)
+        rendered = page.content.decode("utf-8")
+        self.assertEqual(rendered.count('<dialog class="hl-dialog"'), 6)
+        self.assertNotIn("data-open-on-load", rendered)
+        self.assertEqual(rendered.count('class="hl-dialog-actions"'), 6)
+        expected_dials = {
+            "temperature": {"temperature"},
+            "blood_pressure": {"systolic_blood_pressure", "diastolic_blood_pressure"},
+            "pulse": {"pulse"},
+            "oxygen_saturation": {"oxygen_saturation"},
+            "weight": {"weight"},
+            "height": {"height"},
+        }
+        for item, fields in expected_dials.items():
+            with self.subTest(item=item):
+                dialog = re.search(
+                    rf'<dialog class="hl-dialog" id="measurement-{item}"[\s\S]*?</dialog>', rendered,
+                )
+                self.assertIsNotNone(dialog)
+                self.assertEqual(
+                    set(re.findall(r'data-field-name="([a-z_]+)"', dialog.group(0))), fields,
+                )
+                self.assertEqual(dialog.group(0).count('class="hl-dialog-actions"'), 1)
+
+        response = self._post(fields={"height": "164.97"})
+        self.assertEqual(response.status_code, 200)
+        reopened = response.content.decode("utf-8")
+        self.assertEqual(reopened.count('data-open-on-load="true"'), 1)
+        height_dialog = re.search(r'<dialog class="hl-dialog" id="measurement-height"[\s\S]*?</dialog>', reopened)
+        self.assertIsNotNone(height_dialog)
+        self.assertIn('data-open-on-load="true"', height_dialog.group(0))
+        self.assertContains(response, "身長は0.1cm単位で入力してください。")
+        css = (Path(__file__).parent / "static" / "core" / "staff-health" / "staff-health-theme.css").read_text(encoding="utf-8")
+        javascript = (Path(__file__).parent / "static" / "core" / "staff-health" / "staff-health.js").read_text(encoding="utf-8")
+        self.assertIn(".hl-dialog:not([open]){display:none}", css)
+        self.assertIn(".hl-dialog[open]{display:flex;flex-direction:column}", css)
+        self.assertNotIn(".hl-dialog{display:flex", css)
+        self.assertIn("dialog.showModal()", javascript)
+        self.assertIn("resetDials.forEach((resetDial) => resetDial())", javascript)
+
+    def test_v14_today_previous_and_existing_next_date_actions_keep_their_conditions(self):
+        from pathlib import Path
+
+        today_page = self.client.get(self.url)
+        self.assertEqual(today_page.status_code, 200)
+        today_html = today_page.content.decode("utf-8")
+        self.assertIn('<span class="hl-date-current" aria-current="date">当日</span>', today_html)
+        self.assertIn('>前日</a>', today_html)
+        self.assertNotIn("hl-day-tag", today_html)
+
+        yesterday = self.target_date - timedelta(days=1)
+        self.facility_user.start_date = yesterday - timedelta(days=1)
+        self.facility_user.save(update_fields=("start_date",))
+        yesterday_page = self.client.get(self.url, {"date": yesterday.isoformat()})
+        self.assertEqual(yesterday_page.status_code, 200)
+        yesterday_html = yesterday_page.content.decode("utf-8")
+        self.assertIn(f'href="?date={self.target_date.isoformat()}">当日</a>', yesterday_html)
+        self.assertIn(f'href="?date={(yesterday - timedelta(days=1)).isoformat()}">前日</a>', yesterday_html)
+        self.assertNotIn(f'href="?date={self.target_date.isoformat()}">翌日</a>', yesterday_html)
+
+        two_days_ago = yesterday - timedelta(days=1)
+        older_page = self.client.get(self.url, {"date": two_days_ago.isoformat()})
+        self.assertEqual(older_page.status_code, 200)
+        older_html = older_page.content.decode("utf-8")
+        self.assertIn(f'href="?date={self.target_date.isoformat()}">当日</a>', older_html)
+        self.assertIn(f'href="?date={yesterday.isoformat()}">翌日</a>', older_html)
+        self.assertIn(".hl-date-nav a,.hl-date-nav .hl-date-current{box-sizing:border-box;width:100%;min-width:0;min-height:48px", (Path(__file__).parent / "static" / "core" / "staff-health" / "staff-health-theme.css").read_text(encoding="utf-8"))
+
+    def test_v12_all_modals_use_time_only_and_default_current_time_for_today(self):
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        rendered = response.content.decode("utf-8")
+        self.assertEqual(rendered.count('type="time" name="measured_time" required'), 6)
+        self.assertNotIn('name="measured_at"', rendered)
+        self.assertNotIn('type="datetime-local"', rendered)
+        self.assertIn(f'<time datetime="{self.target_date.isoformat()}">', rendered)
+        times = re.findall(r'type="time" name="measured_time" required value="([^"]*)"', rendered)
+        self.assertEqual(times, [response.context["now"].strftime("%H:%M")] * 6)
+
+    def test_v12_past_day_does_not_default_current_time(self):
+        past_date = self.target_date - timedelta(days=1)
+        self.facility_user.start_date = past_date - timedelta(days=1)
+        self.facility_user.save(update_fields=("start_date",))
+        response = self.client.get(self.url, {"date": past_date.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        rendered = response.content.decode("utf-8")
+        times = re.findall(r'type="time" name="measured_time" required value="([^"]*)"', rendered)
+        self.assertEqual(times, [""] * 6)
+
+    def test_v12_target_date_and_time_are_combined_in_facility_timezone_at_day_boundary(self):
+        response = self._post(fields={"temperature": "36.5"}, measured_time="00:10")
+        self.assertEqual(response.status_code, 302)
+        measurement = HealthMeasurementRecord.objects.get()
+        local_measured_at = django_timezone.localtime(measurement.measured_at)
+        self.assertEqual(local_measured_at.date(), self.target_date)
+        self.assertEqual(local_measured_at.strftime("%H:%M"), "00:10")
+        self.assertEqual(measurement.measured_at.astimezone(timezone.utc).date(), self.target_date - timedelta(days=1))
+
+    def test_v12_invalid_time_is_rejected_without_partial_records_or_history(self):
+        before_history_count = OperationHistory.objects.count()
+        for value in ("25:90", ""):
+            with self.subTest(measured_time=value):
+                response = self._post(fields={"temperature": "36.5"}, measured_time=value)
+                self.assertEqual(response.status_code, 200)
+                if value:
+                    self.assertTrue(response.context["form"].errors.get("measured_time"))
+                else:
+                    self.assertTrue(response.context["form"].non_field_errors())
+        self.assertFalse(HealthRecord.objects.exists())
+        self.assertFalse(HealthMeasurementRecord.objects.exists())
+        self.assertEqual(OperationHistory.objects.count(), before_history_count)
+
+    def test_v12_tampered_post_target_date_cannot_rebind_the_signed_item_token(self):
+        token = self._page_token(target_date=self.target_date)
+        before_history_count = OperationHistory.objects.count()
+        for tampered_date in ((self.target_date + timedelta(days=1)).isoformat(), "not-a-date"):
+            with self.subTest(target_date=tampered_date):
+                response = self.client.post(self.url, {
+                    "target_date": tampered_date,
+                    "health_action": "register_measurement",
+                    "measurement_item": "temperature",
+                    "health_token": token,
+                    "measured_time": "12:40",
+                    "selected_fields": ["temperature"],
+                    "temperature": "36.5",
+                })
+                self.assertEqual(response.status_code, 403)
+        self.assertFalse(HealthRecord.objects.exists())
+        self.assertFalse(HealthMeasurementRecord.objects.exists())
+        self.assertEqual(OperationHistory.objects.count(), before_history_count)
+
+    def test_item_registration_requires_explicit_dial_or_direct_selection_marker(self):
+        token = self._page_token(item="temperature")
+        response = self.client.post(self.url, {
+            "target_date": self.target_date.isoformat(), "health_action": "register_measurement",
+            "measurement_item": "temperature", "health_token": token,
+            "measured_at": django_timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
+            "temperature": "36.5",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "明示的に選択")
+        self.assertFalse(HealthRecord.objects.exists())
+        self.assertFalse(HealthMeasurementRecord.objects.exists())
+
+    def test_v12_legacy_datetime_with_different_local_date_is_rejected_without_partial_records(self):
+        measured_at = django_timezone.make_aware(
+            datetime.combine(self.target_date - timedelta(days=1), datetime.min.time()).replace(hour=23, minute=50)
+        ).strftime("%Y-%m-%dT%H:%M")
+        before_history_count = OperationHistory.objects.count()
+        response = self._post(fields={"temperature": "36.5"}, measured_at=measured_at)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "測定日と対象日が一致していません。対象日を確認してください。")
+        self.assertFalse(HealthRecord.objects.exists())
+        self.assertFalse(HealthMeasurementRecord.objects.exists())
+        self.assertEqual(OperationHistory.objects.count(), before_history_count)
+
+    def test_v12_matching_legacy_datetime_remains_supported(self):
+        measured_at = django_timezone.make_aware(
+            datetime.combine(self.target_date, datetime.min.time()).replace(hour=12, minute=40)
+        ).strftime("%Y-%m-%dT%H:%M")
+        response = self._post(fields={"temperature": "36.5"}, measured_at=measured_at)
+        self.assertEqual(response.status_code, 302)
+        measurement = HealthMeasurementRecord.objects.get()
+        self.assertEqual(django_timezone.localtime(measurement.measured_at).date(), self.target_date)
+        self.assertEqual(django_timezone.localtime(measurement.measured_at).strftime("%H:%M"), "12:40")
+
+    def test_v12_service_rejects_mismatched_local_date_before_any_no16_no17_or_no29_write(self):
+        from types import SimpleNamespace
+        from core.services.health_records import (
+            HealthRecordOperationError,
+            issue_health_measurement_token,
+            register_health_measurement,
+        )
+
+        wrong_date_time = django_timezone.make_aware(
+            datetime.combine(self.target_date - timedelta(days=1), datetime.min.time()).replace(hour=23, minute=50)
+        )
+        token = issue_health_measurement_token(
+            actor_id=self.staff.pk,
+            facility_user_id=self.facility_user.pk,
+            target_date=self.target_date,
+        )
+        before_history_count = OperationHistory.objects.count()
+        with self.assertRaisesRegex(HealthRecordOperationError, "測定日と対象日が一致していません"):
+            register_health_measurement(
+                SimpleNamespace(user=self.staff), self.facility_user.pk, self.target_date,
+                {"measured_at": wrong_date_time, "temperature": Decimal("36.5")}, token,
+            )
+        self.assertFalse(HealthRecord.objects.exists())
+        self.assertFalse(HealthMeasurementRecord.objects.exists())
+        self.assertEqual(OperationHistory.objects.count(), before_history_count)
+
+    def test_v13_new_height_and_weight_registration_rejects_non_tenth_precision_without_partial_writes(self):
+        before_history_count = OperationHistory.objects.count()
+        for field_name, value, message in (
+            ("height", "164.97", "身長は0.1cm単位で入力してください。"),
+            ("weight", "65.23", "体重は0.1kg単位で入力してください。"),
+        ):
+            with self.subTest(field=field_name, value=value):
+                response = self._post(fields={field_name: value})
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, message)
+                self.assertFalse(HealthRecord.objects.exists())
+                self.assertFalse(HealthMeasurementRecord.objects.exists())
+                self.assertEqual(OperationHistory.objects.count(), before_history_count)
+
+    def test_v13_health_measurement_service_rejects_non_tenth_precision_before_any_write(self):
+        from types import SimpleNamespace
+        from core.services.health_records import (
+            HealthRecordOperationError,
+            issue_health_measurement_token,
+            register_health_measurement,
+        )
+
+        before_history_count = OperationHistory.objects.count()
+        for field_name, value, message in (
+            ("weight", Decimal("65.23"), "体重は0.1kg単位で入力してください。"),
+            ("height", Decimal("164.97"), "身長は0.1cm単位で入力してください。"),
+        ):
+            token = issue_health_measurement_token(
+                actor_id=self.staff.pk, facility_user_id=self.facility_user.pk, target_date=self.target_date,
+            )
+            with self.subTest(field=field_name, value=value):
+                with self.assertRaisesRegex(HealthRecordOperationError, message):
+                    register_health_measurement(
+                        SimpleNamespace(user=self.staff), self.facility_user.pk, self.target_date,
+                        {"measured_at": django_timezone.now(), field_name: value}, token,
+                    )
+                self.assertFalse(HealthRecord.objects.exists())
+                self.assertFalse(HealthMeasurementRecord.objects.exists())
+                self.assertEqual(OperationHistory.objects.count(), before_history_count)
+
+    def test_v13_existing_two_decimal_measurement_remains_visible_without_mutation(self):
+        record = HealthRecord.objects.create(facility_user=self.facility_user, target_date=self.target_date)
+        measured = HealthMeasurementRecord.objects.create(
+            health_record=record,
+            measured_at=django_timezone.make_aware(datetime.combine(self.target_date, datetime.min.time())),
+            measured_by=self.staff,
+            height=Decimal("164.97"),
+        )
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "164.97")
+        measured.refresh_from_db()
+        self.assertEqual(measured.height, Decimal("164.97"))
 
     def test_no16_and_no17_have_approved_attribute_counts_and_constraints(self):
         from django.db.models import BigAutoField
@@ -5977,7 +6382,7 @@ class HealthMeasurementTests(TestCase):
         self.assertEqual(OperationHistory.objects.count(), audit_count)
 
     def test_registration_creates_no16_no17_and_audits_atomically_without_adoption(self):
-        response = self._post(fields={"systolic_blood_pressure": "120", "diastolic_blood_pressure": "80"})
+        response = self._post(fields={"temperature": "36.5"})
         self.assertEqual(response.status_code, 302)
         health_record = HealthRecord.objects.get(facility_user=self.facility_user, target_date=self.target_date)
         measurement = HealthMeasurementRecord.objects.get(health_record=health_record)
@@ -5995,13 +6400,13 @@ class HealthMeasurementTests(TestCase):
         self.assertEqual(len({row.change_details["request_nonce"] for row in audit_rows}), 1)
         measurement_audit = next(row for row in audit_rows if row.target_entity == "No.17")
         self.assertEqual(measurement_audit.change_details["after"]["temperature"], "36.5")
+        self.assertIsNone(measurement.systolic_blood_pressure)
 
     def test_no16_no17_registration_is_rejected_on_same_day_closure_without_history(self):
         FacilityCalendar.objects.create(target_date=self.target_date, day_type=FacilityCalendar.DayType.CLOSED)
         response = self._post(fields={"systolic_blood_pressure": "120", "diastolic_blood_pressure": "80"})
-        self.assertEqual(response.status_code, 302)
-        self.assertIn("result=closed_day", response.url)
-        self.assertContains(self.client.get(response.url), "施設休業日のため、記録できません。")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "施設休業日のため、記録できません。")
         self.assertFalse(HealthRecord.objects.exists())
         self.assertFalse(HealthMeasurementRecord.objects.exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.16", "No.17")).exists())
@@ -6012,12 +6417,105 @@ class HealthMeasurementTests(TestCase):
         health_record.confirmed_temperature = "37.0"
         health_record.confirmation_status = HealthRecord.ConfirmationStatus.CONFIRMED
         health_record.save(update_fields=("confirmed_temperature", "confirmation_status", "updated_at"))
-        self._post(fields={"temperature": "37.2", "pulse": "75"})
+        self._post(fields={"temperature": "37.2"})
         self.assertEqual(HealthRecord.objects.count(), 1)
         self.assertEqual(HealthMeasurementRecord.objects.count(), 2)
         health_record.refresh_from_db()
         self.assertEqual(health_record.confirmed_temperature, Decimal("37.0"))
         self.assertEqual(health_record.confirmation_status, HealthRecord.ConfirmationStatus.CONFIRMED)
+
+    def test_each_modal_registers_only_its_selected_item_and_blood_pressure_as_a_pair(self):
+        cases = (
+            ("temperature", {"temperature": "36.4"}, {"temperature": Decimal("36.4")}),
+            ("blood_pressure", {"systolic_blood_pressure": "124", "diastolic_blood_pressure": "76"},
+             {"systolic_blood_pressure": 124, "diastolic_blood_pressure": 76}),
+            ("pulse", {"pulse": "68"}, {"pulse": 68}),
+            ("oxygen_saturation", {"oxygen_saturation": "97"}, {"oxygen_saturation": 97}),
+            ("weight", {"weight": "48.20"}, {"weight": Decimal("48.20")}),
+            ("height", {"height": "154.00"}, {"height": Decimal("154.00")}),
+        )
+        for item, fields, expected in cases:
+            with self.subTest(item=item):
+                response = self._post(item=item, fields=fields)
+                self.assertEqual(response.status_code, 302)
+                measurement = HealthMeasurementRecord.objects.order_by("-pk").first()
+                self.assertIsNotNone(measurement)
+                for field in ("temperature", "systolic_blood_pressure", "diastolic_blood_pressure",
+                              "pulse", "oxygen_saturation", "weight", "height"):
+                    actual = getattr(measurement, field)
+                    if field in expected:
+                        self.assertEqual(actual, expected[field])
+                    else:
+                        self.assertIsNone(actual)
+        self.assertEqual(HealthRecord.objects.count(), 1)
+        self.assertEqual(HealthMeasurementRecord.objects.count(), 6)
+
+    def test_item_registration_rejects_extra_measurement_fields_without_saving(self):
+        response = self.client.post(self.url, {
+            "target_date": self.target_date.isoformat(),
+            "health_action": "register_measurement", "measurement_item": "temperature",
+            "health_token": self._page_token(item="temperature"),
+            "measured_at": django_timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
+            "temperature": "36.5", "pulse": "72",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "選択した項目以外の測定値が含まれています")
+        self.assertFalse(HealthRecord.objects.exists())
+        self.assertFalse(HealthMeasurementRecord.objects.exists())
+
+    def test_measurement_item_token_cannot_be_reused_for_another_item(self):
+        temperature_token = self._page_token()
+        response = self.client.post(self.url, {
+            "target_date": self.target_date.isoformat(),
+            "health_action": "register_measurement", "measurement_item": "pulse",
+            "health_token": temperature_token,
+            "measured_at": django_timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
+            "pulse": "72",
+        })
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(HealthRecord.objects.exists())
+        self.assertFalse(HealthMeasurementRecord.objects.exists())
+
+    def test_measurement_item_token_cannot_be_reused_for_another_facility_user(self):
+        other_user = FacilityUser.objects.create(
+            full_name="別の健康記録対象者", name_kana="ベツノケンコウキロクタイショウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.target_date,
+        )
+        response = self.client.post(f"/staff/facility-users/{other_user.pk}/health/", {
+            "target_date": self.target_date.isoformat(),
+            "health_action": "register_measurement", "measurement_item": "temperature",
+            "health_token": self._page_token(),
+            "measured_at": django_timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
+            "temperature": "36.5",
+        })
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(HealthRecord.objects.exists())
+        self.assertFalse(HealthMeasurementRecord.objects.exists())
+
+    def test_latest_item_value_is_distinct_from_confirmed_value_and_zero_is_measured(self):
+        record = HealthRecord.objects.create(facility_user=self.facility_user, target_date=self.target_date,
+                                             confirmed_temperature=Decimal("36.9"))
+        HealthMeasurementRecord.objects.create(
+            health_record=record, measured_at=django_timezone.now(), measured_by=self.staff,
+            temperature=Decimal("0"),
+        )
+        page = self.client.get(self.url)
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "0")
+        self.assertContains(page, "36.9")
+        self.assertContains(page, "測定履歴")
+
+    def test_create_only_return_does_not_disclose_new_measurement_state(self):
+        self.permission.view_permission = FunctionPermission.PermissionValue.DENY
+        self.permission.save(update_fields=("view_permission",))
+        response = self._post(fields={"temperature": "37.2"})
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(f"/staff/facility-users/{self.facility_user.pk}/health/", response.url)
+        page = self.client.get(self.url)
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "未測定")
+        self.assertNotContains(page, "37.2")
+        self.assertNotContains(page, "測定履歴")
 
     def test_same_request_token_is_idempotent_but_new_measurement_is_allowed(self):
         token = self._page_token()
@@ -6030,14 +6528,18 @@ class HealthMeasurementTests(TestCase):
     def test_empty_or_incomplete_blood_pressure_is_rejected(self):
         empty = self.client.post(self.url, {
             "target_date": self.target_date.isoformat(),
-            "health_token": self._page_token(),
+            "health_token": self._page_token(item="temperature"),
+            "health_action": "register_measurement",
+            "measurement_item": "temperature",
             "measured_at": django_timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
         })
         self.assertEqual(empty.status_code, 200)
         self.assertEqual(HealthMeasurementRecord.objects.count(), 0)
         partial = self.client.post(self.url, {
             "target_date": self.target_date.isoformat(),
-            "health_token": self._page_token(),
+            "health_token": self._page_token(item="blood_pressure"),
+            "health_action": "register_measurement",
+            "measurement_item": "blood_pressure",
             "measured_at": django_timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
             "systolic_blood_pressure": "120",
         })
@@ -6049,8 +6551,11 @@ class HealthMeasurementTests(TestCase):
         from django.db import DatabaseError
         from .services.health_records import HealthRecordOperationError
         from .services import health_records
+        from .services.health_records import issue_health_measurement_token
 
-        token = self._page_token()
+        token = issue_health_measurement_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk, target_date=self.target_date,
+        )
         with patch.object(health_records, "_write_history", side_effect=[None, DatabaseError("audit unavailable")]):
             with self.assertRaises(HealthRecordOperationError):
                 health_records.register_health_measurement(
@@ -6137,18 +6642,28 @@ class HealthMeasurementTests(TestCase):
         denied = client.post(self.url, {
             "target_date": self.target_date.isoformat(),
             "health_token": token_match.group(1).decode("ascii"),
+            "health_action": "register_measurement",
+            "measurement_item": "temperature",
             "measured_at": django_timezone.localtime().strftime("%Y-%m-%dT%H:%M"),
             "temperature": "36.5",
         })
         self.assertEqual(denied.status_code, 403)
 
     def _adoption_setup(self):
+        from .services.health_records import issue_health_measurement_token, register_health_measurement
+
         self.permission.confirm_permission = FunctionPermission.PermissionValue.ALLOW
         self.permission.save(update_fields=("confirm_permission",))
-        self._post(fields={
-            "temperature": "37.1", "systolic_blood_pressure": "120",
-            "diastolic_blood_pressure": "80", "pulse": "72", "oxygen_saturation": "97",
-        })
+        token = issue_health_measurement_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk, target_date=self.target_date,
+        )
+        register_health_measurement(
+            SimpleNamespace(user=self.staff), self.facility_user.pk, self.target_date,
+            {"measured_at": django_timezone.now(), "temperature": Decimal("37.1"),
+             "systolic_blood_pressure": 120, "diastolic_blood_pressure": 80,
+             "pulse": 72, "oxygen_saturation": 97},
+            token,
+        )
         return HealthRecord.objects.get(facility_user=self.facility_user, target_date=self.target_date), HealthMeasurementRecord.objects.get()
 
     def _adopt(self, record, measurement, group):
@@ -6348,13 +6863,13 @@ class HealthMeasurementTests(TestCase):
         from .services.health_records import correct_health_measurement
         self.permission.edit_permission = FunctionPermission.PermissionValue.ALLOW
         self.permission.save(update_fields=("edit_permission", "confirm_permission"))
-        self._post(fields={"temperature": "36.5", "pulse": "70"})
+        self._post(fields={"temperature": "36.5"})
         record, measurement = HealthRecord.objects.get(), HealthMeasurementRecord.objects.get()
         measured_at, record_value, record_updated_at = measurement.measured_at, record.confirmed_temperature, record.updated_at
         record_history_count = OperationHistory.objects.filter(target_entity="No.16").count()
         correct_health_measurement(SimpleNamespace(user=self.staff), health_record_id=record.pk,
             measurement_id=measurement.pk, token=self._operation_token(record, measurement, "correct"),
-            values={"temperature": Decimal("36.8"), "pulse": 70}, reason="")
+            values={"temperature": Decimal("36.8")}, reason="")
         measurement.refresh_from_db(); record.refresh_from_db()
         self.assertEqual(measurement.temperature, Decimal("36.8"))
         self.assertEqual(measurement.measured_at, measured_at)
@@ -6691,6 +7206,58 @@ class HealthMeasurementConcurrencyTests(TransactionTestCase):
         self.assertEqual(errors, [])
         self.assertEqual(HealthRecord.objects.filter(facility_user=self.facility_user, target_date=self.target_date).count(), 1)
         self.assertEqual(HealthMeasurementRecord.objects.count(), 2)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.16").count(), 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.17").count(), 2)
+
+    def test_parallel_staff_register_different_items_without_overwriting_measurements(self):
+        from threading import Barrier, Thread
+        from .services.health_records import issue_health_measurement_token, register_health_measurement
+
+        second_staff = SystemUser.objects.create_user(
+            login_identifier="PA-HLTHCONCUR02",
+            password="Concurrency-Health-Password-2026!",
+            permission_role=self.role,
+            full_name="架空の健康測定職員二",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        participants = (
+            (self.staff.pk, {"temperature": Decimal("36.5")}, self.tokens[0]),
+            (second_staff.pk, {"pulse": 72}, issue_health_measurement_token(
+                actor_id=second_staff.pk, facility_user_id=self.facility_user.pk, target_date=self.target_date,
+            )),
+        )
+        barrier = Barrier(2)
+        errors = []
+
+        def register(actor_id, values, token):
+            close_old_connections()
+            try:
+                actor = SystemUser.objects.get(pk=actor_id)
+                barrier.wait(timeout=5)
+                register_health_measurement(
+                    SimpleNamespace(user=actor), self.facility_user.pk, self.target_date,
+                    {"measured_at": django_timezone.now(), **values}, token,
+                )
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                close_old_connections()
+
+        workers = [Thread(target=register, args=participant) for participant in participants]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=15)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(HealthRecord.objects.filter(facility_user=self.facility_user, target_date=self.target_date).count(), 1)
+        measurements = list(HealthMeasurementRecord.objects.order_by("pk"))
+        self.assertEqual(len(measurements), 2)
+        self.assertEqual({measurement.measured_by_id for measurement in measurements}, {self.staff.pk, second_staff.pk})
+        self.assertEqual({measurement.temperature for measurement in measurements if measurement.temperature is not None}, {Decimal("36.5")})
+        self.assertEqual({measurement.pulse for measurement in measurements if measurement.pulse is not None}, {72})
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.16").count(), 1)
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.17").count(), 2)
 
@@ -7580,12 +8147,14 @@ class MealRecordTests(TestCase):
         self.assertFalse(OperationHistory.objects.filter(target_entity="No.19").exists())
 
         self.client.force_login(self.staff)
-        page = self.client.get("/staff/meal-records/", {"date": today.isoformat()})
-        match = re.search(rb'name="operation_token" value="([^"]+)"', page.content)
-        self.assertIsNotNone(match)
+        from core.services.meal_records import issue_meal_record_token
+        token = issue_meal_record_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk, meal_menu_id=menu.pk,
+        )
         response = self.client.post("/staff/meal-records/", {
             "target_date": today.isoformat(), "meal_action": "create",
-            "operation_token": match.group(1).decode("ascii"),
+            "meal_menu_id": str(menu.pk), "facility_user_id": str(self.facility_user.pk),
+            "operation_token": token,
             "main_portion": "完食", "side_portion": "完食", "special_note": "",
         })
         self.assertEqual(response.status_code, 200)
@@ -7794,6 +8363,209 @@ class MealRecordTests(TestCase):
         self.assertNotIn("確認済み", body)
         self.assertNotIn("完食</td>", body)
 
+    def test_meal_list_uses_target_day_basic_and_additional_visit_only(self):
+        from types import SimpleNamespace
+        from django.test import RequestFactory
+        from core.models import FacilityUser
+        from core.views import meal_record_list
+
+        extra = FacilityUser.objects.create(
+            full_name="架空の追加利用者", name_kana="カクウノツイカリヨウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.target_date,
+        )
+        absent = FacilityUser.objects.create(
+            full_name="架空の欠席者", name_kana="カクウノケッセキシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.target_date,
+        )
+        statuses = {self.facility_user.pk: "基本利用", extra.pk: "追加利用", absent.pk: "当日欠席"}
+        request = RequestFactory().get("/staff/meal-records/", {"date": self.target_date.isoformat()})
+        request.user = self.staff
+        with patch("core.views.derive_daily_visit", side_effect=lambda user, target: SimpleNamespace(
+                status=statuses.get(user.pk, "来所予定なし"))):
+            response = meal_record_list(request)
+        body = response.content.decode()
+        self.assertIn(f'data-meal-user="{self.facility_user.pk}"', body)
+        self.assertIn(f'data-meal-user="{extra.pk}"', body)
+        self.assertNotIn(f'data-meal-user="{absent.pk}"', body)
+        self.assertEqual(body.count('name="operation_token"'), 2)
+
+    def test_meal_list_keeps_registered_menu_when_no_user_is_scheduled(self):
+        from types import SimpleNamespace
+        from django.test import RequestFactory
+        from core.views import meal_record_list
+
+        request = RequestFactory().get("/staff/meal-records/", {"date": self.target_date.isoformat()})
+        request.user = self.staff
+        with patch("core.views.derive_daily_visit", return_value=SimpleNamespace(status="来所予定なし")):
+            response = meal_record_list(request)
+        body = response.content.decode()
+        self.assertContains(response, "架空の昼食")
+        self.assertContains(response, "この日の食事記録対象者はいません。")
+        self.assertNotIn(f'data-meal-user="{self.facility_user.pk}"', body)
+
+    def test_meal_menu_tab_selection_is_limited_to_selected_date_menus(self):
+        from types import SimpleNamespace
+        from django.test import RequestFactory
+        from core.views import meal_record_list
+
+        other = MealMenu.objects.create(
+            target_date=self.target_date, meal_type=MealMenu.MealType.DINNER, menu_content="架空の夕食",
+        )
+        request = RequestFactory().get("/staff/meal-records/", {
+            "date": self.target_date.isoformat(), "menu_id": str(other.pk),
+        })
+        request.user = self.staff
+        with patch("core.views.derive_daily_visit", return_value=SimpleNamespace(status="基本利用")):
+            response = meal_record_list(request)
+        self.assertContains(response, f'id="meal-panel-{other.pk}" role="tabpanel" aria-labelledby="meal-tab-{other.pk}" data-meal-panel="{other.pk}"')
+        self.assertContains(response, f'id="meal-tab-{other.pk}"')
+        self.assertNotContains(response, 'aria-selected="true" data-meal-tab="1"')
+
+    def test_meal_list_confirmation_state_uses_responsive_slots_and_missing_is_explicit(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from django.test import RequestFactory
+        from core.views import meal_record_list
+
+        request = RequestFactory().get("/staff/meal-records/", {"date": self.target_date.isoformat()})
+        request.user = self.staff
+        with patch("core.views.derive_daily_visit", return_value=SimpleNamespace(status="基本利用")):
+            response = meal_record_list(request)
+        body = response.content.decode()
+        self.assertIn('class="meal-person" role="cell"', body)
+        self.assertIn('<div class="meal-confirm-cell" role="cell"><span class="meal-status is-empty">未記録</span></div>', body)
+
+        css_path = Path(__file__).parent / "static" / "core" / "staff-meal" / "staff-meal-theme.css"
+        css = css_path.read_text(encoding="utf-8")
+        self.assertIn("@media(min-width:900px){.staff-meal .meal-person>.meal-status{display:none}}", css)
+        self.assertIn("@media(max-width:899px){.staff-meal .meal-confirm-cell>.meal-status{display:none}", css)
+
+    def test_editable_meal_modal_shows_each_saved_value_once_and_publication_by_heading(self):
+        import re
+        from types import SimpleNamespace
+        from django.test import RequestFactory
+        from core.models import MealRecord
+        from core.views import meal_record_list
+
+        record = self._create(main="7割", side="8割", note="記録済みの特記事項")
+        record.confirmation_comment = "記録済みの確認コメント"
+        record.note_publish_status = MealRecord.PublishStatus.PUBLISHED
+        record.comment_publish_status = MealRecord.PublishStatus.PRIVATE
+        record.save(update_fields=("confirmation_comment", "note_publish_status", "comment_publish_status"))
+        request = RequestFactory().get("/staff/meal-records/", {"date": self.target_date.isoformat()})
+        request.user = self.staff
+        with patch("core.views.derive_daily_visit", return_value=SimpleNamespace(status="基本利用")):
+            response = meal_record_list(request)
+
+        body = response.content.decode()
+        modal = re.search(
+            rf'<dialog class="meal-editor" id="meal-editor-{self.menu.pk}-{self.facility_user.pk}".*?</dialog>',
+            body, re.S,
+        ).group(0)
+        self.assertNotIn("meal-details-grid", modal)
+        self.assertEqual(modal.count('name="main_portion"'), 1)
+        self.assertEqual(modal.count('name="side_portion"'), 1)
+        self.assertEqual(modal.count('name="special_note"'), 1)
+        self.assertIn('name="confirmation_comment"', modal)
+        self.assertIn('<option value="7割" selected>7割</option>', modal)
+        self.assertIn('<option value="8割" selected>8割</option>', modal)
+        self.assertEqual(modal.count("記録済みの特記事項"), 1)
+        self.assertEqual(modal.count("記録済みの確認コメント"), 1)
+        self.assertIn('meal-public-status is-published">公開</span>', modal)
+        self.assertIn('meal-public-status is-private">非公開</span>', modal)
+        self.assertIn("meal-record-meta", modal)
+        self.assertIn("data-focus-target=\"meal-note-", modal)
+        self.assertIn("data-focus-target=\"meal-comment-", modal)
+
+    def test_meal_modal_without_edit_permission_is_read_only_and_keeps_other_actions(self):
+        import re
+        from types import SimpleNamespace
+        from django.test import RequestFactory
+        from core.views import meal_record_list
+
+        record = self._create(note="閲覧可能な特記事項")
+        self.permission.edit_permission = "DENY"
+        self.permission.save(update_fields=("edit_permission",))
+        request = RequestFactory().get("/staff/meal-records/", {"date": self.target_date.isoformat()})
+        request.user = self.staff
+        with patch("core.views.derive_daily_visit", return_value=SimpleNamespace(status="基本利用")):
+            response = meal_record_list(request)
+
+        body = response.content.decode()
+        modal = re.search(
+            rf'<dialog class="meal-editor" id="meal-editor-{self.menu.pk}-{self.facility_user.pk}".*?</dialog>',
+            body, re.S,
+        ).group(0)
+        self.assertIn("meal-read-only", modal)
+        self.assertNotIn("data-meal-edit-form", modal)
+        self.assertNotIn('name="main_portion"', modal)
+        self.assertNotIn('name="special_note"', modal)
+        self.assertNotIn("変更を保存", modal)
+        self.assertIn("閲覧可能な特記事項", modal)
+        self.assertIn("記録日時", modal)
+        self.assertIn("確認状態", modal)
+        self.assertIn("個別確認", modal)
+        self.assertIn("誤登録を削除", modal)
+
+    def test_meal_v12_css_cache_busting_wave_and_confirmation_state_breakpoints(self):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from django.test import RequestFactory
+        from core.views import meal_record_list
+
+        self._create()
+        request = RequestFactory().get("/staff/meal-records/", {"date": self.target_date.isoformat()})
+        request.user = self.staff
+        with patch("core.views.derive_daily_visit", return_value=SimpleNamespace(status="基本利用")):
+            response = meal_record_list(request)
+        body = response.content.decode()
+        self.assertIn("staff-meal-theme.css?v=1.3", body)
+        self.assertIn('data-meal-tab=', body)
+        self.assertIn('name="bulk_record_ids"', body)
+
+        css = (Path(__file__).parent / "static" / "core" / "staff-meal" / "staff-meal-theme.css").read_text(encoding="utf-8")
+        self.assertIn('.staff-meal .meal-header:before{z-index:0;height:32px}', css)
+        self.assertIn('.staff-meal .meal-header>*{position:relative;z-index:1}', css)
+        self.assertIn('.staff-meal .meal-person>.meal-status{display:none}', css)
+        self.assertIn('.staff-meal .meal-confirm-cell>.meal-status{display:none}', css)
+        self.assertIn('.staff-meal .meal-edit-form .meal-input-pair,.staff-meal .meal-read-only-portions{grid-template-columns:repeat(2,minmax(0,1fr))}', css)
+
+    def test_create_only_meal_list_shows_fixed_photo_link_today_but_not_past(self):
+        from types import SimpleNamespace
+        from django.test import RequestFactory
+        from django.urls import reverse
+        from django.utils import timezone as django_timezone
+        from core.views import meal_record_list
+
+        self.permission.view_permission = "DENY"
+        self.permission.edit_permission = "DENY"
+        self.permission.delete_permission = "DENY"
+        self.permission.confirm_permission = "DENY"
+        self.permission.publish_permission = "DENY"
+        self.permission.save(update_fields=(
+            "view_permission", "edit_permission", "delete_permission", "confirm_permission", "publish_permission",
+        ))
+        FunctionPermission.objects.create(
+            permission_role=self.role, business_function="PHOTO_MANAGE", view_permission="DENY",
+            create_permission="ALLOW", edit_permission="DENY", delete_permission="DENY",
+            confirm_permission="NOT_APPLICABLE", publish_permission="DENY", manage_permission="NOT_APPLICABLE",
+        )
+        today = django_timezone.localdate()
+        today_menu = MealMenu.objects.create(
+            target_date=today, meal_type=MealMenu.MealType.LUNCH, menu_content="当日用の架空献立",
+        )
+        photo_list_url = reverse("photo-list")
+        for target_date, menu, should_show in (
+            (today, today_menu, True), (self.target_date, self.menu, False),
+        ):
+            request = RequestFactory().get("/staff/meal-records/", {"date": target_date.isoformat()})
+            request.user = self.staff
+            with patch("core.views.derive_daily_visit", return_value=SimpleNamespace(status="基本利用")):
+                response = meal_record_list(request)
+            fixed_photo_href = f'href="{photo_list_url}?facility_user_id={self.facility_user.pk}"'
+            self.assertEqual(fixed_photo_href in response.content.decode(), should_show)
+            self.assertContains(response, "記録する")
+
 
 class InsightRecordTests(TestCase):
     def setUp(self):
@@ -7822,11 +8594,48 @@ class InsightRecordTests(TestCase):
             full_name="架空の気づき利用者", name_kana="カクウノキヅキリヨウシャ",
             care_level=FacilityUser.CareLevel.CARE_1, start_date=self.target_date,
         )
+        FacilityOperationVersion.objects.create(
+            effective_date=date(2000, 1, 1),
+            sunday="営業", monday="営業", tuesday="営業", wednesday="営業",
+            thursday="営業", friday="営業", saturday="営業",
+            holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_OPEN,
+        )
+        self._set_weekly_plan(self.facility_user, self.target_date, attendance=WeeklyPlanVersion.DayValue.YES)
         self.menu = MealMenu.objects.create(
             target_date=self.target_date, meal_type=MealMenu.MealType.LUNCH, menu_content="架空の昼食",
         )
         self.request = RequestFactory().post("/staff/insights/")
         self.request.user = self.staff
+
+    def _set_weekly_plan(self, user, effective_date, *, attendance):
+        values = {}
+        for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat"):
+            values[f"attendance_{day}"] = attendance
+            values[f"bathing_{day}"] = WeeklyPlanVersion.DayValue.NO
+        return WeeklyPlanVersion.objects.create(
+            facility_user=user, effective_date=effective_date,
+            version_status=WeeklyPlanVersion.VersionStatus.REGISTERED, **values,
+        )
+
+    def _new_user(self, name, *, target_date=None, attendance=WeeklyPlanVersion.DayValue.YES):
+        target_date = target_date or self.target_date
+        user = FacilityUser.objects.create(
+            full_name=name, name_kana=f"{name}カナ", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=target_date,
+        )
+        self._set_weekly_plan(user, target_date, attendance=attendance)
+        return user
+
+    def _visit_change(self, user, category, *, target_date=None):
+        target_date = target_date or self.target_date
+        return VisitPlanChange.objects.create(
+            facility_user=user, target_date=target_date, change_category=category,
+            bathing_preference=(VisitPlanChange.BathingPreference.NO
+                                if category in (VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                                                VisitPlanChange.ChangeCategory.CONTENT_CHANGE) else None),
+            applicant_type=VisitPlanChange.ApplicantType.PERSON,
+            applicant_name="架空の申請者", reason="架空のテスト理由",
+        )
 
     def _setting(self, category, value="非公開", *, active=True):
         from core.services.insight_records import INSIGHT_PUBLISH_CODES
@@ -7856,6 +8665,159 @@ class InsightRecordTests(TestCase):
             self._create(category="その他")
         self.assertFalse(OtherRecord.objects.exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity="No.23").exists())
+
+    def test_in110_01_to_05_list_contains_only_basic_and_additional_visitors(self):
+        additional = self._new_user("追加利用者", attendance=WeeklyPlanVersion.DayValue.NO)
+        self._visit_change(additional, VisitPlanChange.ChangeCategory.ADDITIONAL_USE)
+        absent = self._new_user("欠席利用者")
+        self._visit_change(absent, VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE)
+        no_visit = self._new_user("来所予定なし利用者", attendance=WeeklyPlanVersion.DayValue.NO)
+        outside = self._new_user("期間外利用者", target_date=self.target_date + timedelta(days=1))
+
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/insights/", {"date": self.target_date.isoformat()})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.facility_user.full_name)
+        self.assertContains(response, additional.full_name)
+        self.assertNotContains(response, absent.full_name)
+        self.assertNotContains(response, no_visit.full_name)
+        self.assertNotContains(response, outside.full_name)
+        self.assertContains(response, "2名")
+
+    def test_in110_06_closed_day_has_no_eligible_rows(self):
+        FacilityCalendar.objects.create(target_date=self.target_date, day_type=FacilityCalendar.DayType.CLOSED)
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/insights/", {"date": self.target_date.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "0名")
+        self.assertContains(response, "対象日の来所予定者はいません")
+        self.assertNotContains(response, self.facility_user.full_name)
+
+    def test_in110_07_past_date_is_filtered_by_its_own_visit_plan(self):
+        past = date(2026, 11, 9)
+        basic = self._new_user("過去日の基本利用者", target_date=past)
+        absent = self._new_user("過去日の欠席者", target_date=past)
+        self._visit_change(absent, VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE, target_date=past)
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/insights/", {"date": past.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, basic.full_name)
+        self.assertNotContains(response, absent.full_name)
+        self.assertContains(response, "1名")
+
+    def test_in110_08_and_09_search_and_count_are_scoped_to_eligible_rows(self):
+        absent = self._new_user("検索対象外利用者")
+        self._visit_change(absent, VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE)
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/insights/", {"date": self.target_date.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'data-insight-visible-count>1名</span>')
+        self.assertNotContains(response, f'data-search="{absent.full_name}"')
+
+    def test_in110_10_direct_selection_of_nonvisitor_shows_reason_and_no_create_dialog(self):
+        no_visit = self._new_user("直接遷移対象外利用者", attendance=WeeklyPlanVersion.DayValue.NO)
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/insights/", {
+            "date": self.target_date.isoformat(), "facility_user_id": no_visit.pk,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "来所予定者ではないため、表示・新規登録できません")
+        self.assertNotContains(response, f'data-user-id="{no_visit.pk}"')
+        self.assertNotContains(response, f'id="insight-create-{no_visit.pk}"')
+
+    def test_in110_10_direct_post_for_nonvisitor_is_rejected_without_no23_or_no29(self):
+        from core.services.insight_records import issue_insight_create_token
+        no_visit = self._new_user("直接POST対象外利用者", attendance=WeeklyPlanVersion.DayValue.NO)
+        self._setting("その他")
+        token = issue_insight_create_token(
+            actor_id=self.staff.pk, facility_user_id=no_visit.pk,
+            categories=("その他",), target_date=self.target_date,
+        )
+        self.client.force_login(self.staff)
+        response = self.client.post("/staff/insights/", {
+            "target_date": self.target_date.isoformat(), "facility_user_id": str(no_visit.pk),
+            "insight_action": "create", "operation_token": token,
+            "record_category": "その他", "meal_menu": "", "content": "対象外記録の試行",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "操作を完了できませんでした")
+        self.assertFalse(OtherRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.23").exists())
+
+    def test_in110_11_and_12_saved_visit_status_is_rechecked_before_no23_and_no29(self):
+        from core.services.insight_records import InsightOperationError, create_insight, issue_insight_create_token
+        self._setting("その他")
+        token = issue_insight_create_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk,
+            categories=("その他",), target_date=self.target_date,
+        )
+        self._visit_change(self.facility_user, VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE)
+        with self.assertRaises(InsightOperationError):
+            self._create(token=token)
+        self.assertFalse(OtherRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.23").exists())
+
+    def test_in110_11_stale_date_token_and_post_cannot_create_for_past_target(self):
+        from core.services.insight_records import InsightOperationError, create_insight, issue_insight_create_token
+        self._setting("その他")
+        past = self.target_date - timedelta(days=1)
+        token = issue_insight_create_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk,
+            categories=("その他",), target_date=past,
+        )
+        with self.assertRaises(InsightOperationError):
+            create_insight(self.request, token=token, target_date=past,
+                           record_category="その他", meal_menu_id=None, content="過去日の記録")
+        self.assertFalse(OtherRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.23").exists())
+
+    def test_in110_11_direct_post_cannot_retarget_a_current_token_to_past_date(self):
+        from core.services.insight_records import issue_insight_create_token
+        self._setting("その他")
+        token = issue_insight_create_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk,
+            categories=("その他",), target_date=self.target_date,
+        )
+        self.client.force_login(self.staff)
+        response = self.client.post("/staff/insights/", {
+            "target_date": (self.target_date - timedelta(days=1)).isoformat(),
+            "facility_user_id": str(self.facility_user.pk), "insight_action": "create",
+            "operation_token": token, "record_category": "その他", "meal_menu": "",
+            "content": "対象日改ざんの試行",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "操作を完了できませんでした")
+        self.assertFalse(OtherRecord.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.23").exists())
+
+    def test_in110_13_additional_use_is_accepted_by_save_boundary(self):
+        from core.services.insight_records import create_insight, issue_insight_create_token
+        additional = self._new_user("追加利用で登録する利用者", attendance=WeeklyPlanVersion.DayValue.NO)
+        self._visit_change(additional, VisitPlanChange.ChangeCategory.ADDITIONAL_USE)
+        self._setting("その他")
+        token = issue_insight_create_token(
+            actor_id=self.staff.pk, facility_user_id=additional.pk,
+            categories=("その他",), target_date=self.target_date,
+        )
+        record = create_insight(self.request, token=token, target_date=self.target_date,
+                                record_category="その他", meal_menu_id=None, content="追加利用者の記録")
+        self.assertEqual(record.facility_user_id, additional.pk)
+        self.assertTrue(OperationHistory.objects.filter(target_entity="No.23", target_record_id=str(record.pk)).exists())
+
+    def test_in110_14_to_17_existing_permission_and_actions_remain_independent(self):
+        from core.services.insight_records import has_insight_permission
+        self.permissions["OTHER_RECORD"].view_permission = "DENY"
+        self.permissions["OTHER_RECORD"].save(update_fields=("view_permission",))
+        self.assertTrue(has_insight_permission(self.request, "その他", "create"))
+        self.assertFalse(has_insight_permission(self.request, "その他", "view"))
+        self.permissions["OTHER_RECORD"].view_permission = "ALLOW"
+        self.permissions["OTHER_RECORD"].save(update_fields=("view_permission",))
+        record = self._create()
+        self.assertTrue(self._record_token(record, "edit"))
+        self.assertTrue(self._record_token(record, "confirm"))
+        self.assertTrue(self._record_token(record, "publish"))
+        self.assertTrue(self._record_token(record, "delete"))
 
     def test_insight_view_keeps_non_closure_errors_generic_and_hides_exception_text(self):
         from core.services.insight_records import issue_insight_create_token, InsightOperationError
@@ -8261,6 +9223,346 @@ class InsightRecordTests(TestCase):
         self.assertTrue(OtherRecord.objects.filter(pk=record.pk).exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity="No.23", operation_type="削除").exists())
 
+    def test_insight_list_uses_scoped_assets_and_shows_only_authorized_user_rows(self):
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/insights/", {"date": self.target_date.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "core/staff-insight/staff-insight-theme.css?v=1.0")
+        self.assertContains(response, "core/staff-insight/staff-insight.js?v=1.2")
+        self.assertContains(response, "data-search=\"架空の気づき利用者\"")
+        self.assertContains(response, "架空の気づき利用者")
+        self.assertContains(response, "1名")
+        self.assertContains(response, "本日の利用者一覧へ戻る")
+
+    def test_create_form_starts_without_category_and_disables_hidden_meal_input(self):
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/insights/", {"date": self.target_date.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        body = response.content.decode()
+        self.assertIn('value="健康"', body)
+        self.assertIn('value="食事"', body)
+        self.assertIn('value="その他"', body)
+        self.assertRegex(body, r'<select[^>]+name="meal_menu"[^>]+disabled')
+        self.assertIn('data-meal-field hidden', body)
+        self.assertNotIn('name="publish_status"', body)
+        self.assertNotIn("公開初期値", body)
+        self.assertNotIn("施設設定を確認できません", body)
+        self.assertIn("確認状態", body)
+        self.assertIn("未確認", body)
+
+    def test_meal_entry_keeps_selected_target_date_and_uses_formal_menu_label(self):
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/insights/", {
+            "date": self.target_date.isoformat(), "facility_user_id": self.facility_user.pk,
+            "category": "食事", "meal_menu_id": self.menu.pk,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f'name="facility_user_id" value="{self.facility_user.pk}"')
+        self.assertContains(response, "昼食：架空の昼食")
+        self.assertRegex(response.content.decode(), rf'<option value="{self.menu.pk}" selected')
+
+    def test_invalid_create_reopens_only_target_user_modal_and_preserves_values(self):
+        from core.services.insight_records import issue_insight_create_token
+
+        self.client.force_login(self.staff)
+        token = issue_insight_create_token(
+            actor_id=self.staff.pk, facility_user_id=self.facility_user.pk,
+            categories=("健康", "食事", "その他"),
+        )
+        response = self.client.post("/staff/insights/", {
+            "target_date": self.target_date.isoformat(),
+            "facility_user_id": str(self.facility_user.pk),
+            "insight_action": "create", "operation_token": token,
+            "record_category": "その他", "meal_menu": "", "content": "",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f'id="insight-create-{self.facility_user.pk}"')
+        self.assertContains(response, 'data-open-on-load="true"')
+        self.assertContains(response, "記録分類・食事メニュー・記録内容を確認してください。")
+        self.assertFalse(OtherRecord.objects.exists())
+
+    def test_invalid_edit_reopens_record_history_and_keeps_existing_content(self):
+        record = self._create(content="訂正前の表示内容")
+        self.client.force_login(self.staff)
+        response = self.client.post("/staff/insights/", {
+            "target_date": self.target_date.isoformat(),
+            "facility_user_id": str(self.facility_user.pk),
+            "insight_action": "edit", "record_id": str(record.pk),
+            "operation_token": self._record_token(record, "edit"), "content": "",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f'id="insight-history-{self.facility_user.pk}"')
+        self.assertContains(response, 'data-open-on-load="true"')
+        self.assertContains(response, "入力内容を確認してください。")
+        self.assertContains(response, "訂正前の表示内容")
+        self.assertEqual(OtherRecord.objects.get(pk=record.pk).content, "訂正前の表示内容")
+
+
+    def _enable_permission(self, business_function, *, create="ALLOW", delete="ALLOW", manage="ALLOW"):
+        return FunctionPermission.objects.create(
+            permission_role=self.role, business_function=business_function,
+            view_permission="ALLOW", create_permission=create, edit_permission="ALLOW",
+            delete_permission=delete, confirm_permission="NOT_APPLICABLE",
+            publish_permission="NOT_APPLICABLE", manage_permission=manage,
+        )
+
+    def _future_insight(self, facility_user, target_date):
+        record = OtherRecord.objects.create(
+            record_category=OtherRecord.RecordCategory.OTHER, meal_menu=None,
+            facility_user=facility_user, recorder=self.staff, content="整合性テスト用記録",
+            publish_status=OtherRecord.PublishStatus.PRIVATE,
+            confirmation_status=OtherRecord.ConfirmationStatus.UNCONFIRMED,
+        )
+        OtherRecord.objects.filter(pk=record.pk).update(
+            created_at=django_timezone.make_aware(datetime.combine(target_date, datetime.min.time()))
+        )
+        return record
+
+    def test_in120_no9_same_day_absence_is_rejected_when_no23_exists(self):
+        from core.services.visit_schedule import VisitScheduleOperationError, create_visit_change
+
+        self._create("その他")
+        self._enable_permission("VISIT_CHANGE")
+        before_history = OperationHistory.objects.filter(target_entity="No.9").count()
+        with self.assertRaises(VisitScheduleOperationError):
+            create_visit_change(
+                self.request, facility_user_id=self.facility_user.pk, target_date=self.target_date,
+                category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+                applicant_type=VisitPlanChange.ApplicantType.PERSON,
+                applicant_name="架空の申請者", reason="架空の欠席理由",
+            )
+        self.assertEqual(OtherRecord.objects.count(), 1)
+        self.assertEqual(VisitPlanChange.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.9").count(), before_history)
+
+    def test_in120_no9_additional_use_cancel_is_rejected_if_no23_would_be_off_visit(self):
+        from core.services.visit_schedule import VisitScheduleOperationError, cancel_visit_change
+
+        target_date = self.target_date + timedelta(days=2)
+        user = self._new_user("追加利用整合性対象", target_date=target_date,
+                              attendance=WeeklyPlanVersion.DayValue.NO)
+        change = self._visit_change(user, VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                                    target_date=target_date)
+        self._future_insight(user, target_date)
+        self._enable_permission("VISIT_CHANGE")
+        before_history = OperationHistory.objects.filter(target_entity="No.9").count()
+        with self.assertRaises(VisitScheduleOperationError):
+            cancel_visit_change(self.request, change_id=change.pk, reason="架空の取消理由")
+        change.refresh_from_db()
+        self.assertTrue(change.is_active)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.9").count(), before_history)
+
+    def test_in120_no37_new_version_cannot_make_existing_no23_off_visit(self):
+        from core.services.facility_operations import FacilityOperationError, WEEKLY_FIELDS, register_weekly_plan
+
+        target_date = self.target_date + timedelta(days=2)
+        self._future_insight(self.facility_user, target_date)
+        self._enable_permission("BASIC_WEEKLY_PLAN", delete="NOT_APPLICABLE")
+        before_versions = WeeklyPlanVersion.objects.filter(facility_user=self.facility_user).count()
+        before_history = OperationHistory.objects.filter(target_entity="No.37").count()
+        values = {"effective_date": target_date,
+                  **{field: WeeklyPlanVersion.DayValue.NO for field in WEEKLY_FIELDS}}
+        with self.assertRaises(FacilityOperationError):
+            register_weekly_plan(self.request, self.facility_user, values)
+        self.assertEqual(WeeklyPlanVersion.objects.filter(facility_user=self.facility_user).count(), before_versions)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.37").count(), before_history)
+
+    def test_in120_no37_change_is_allowed_when_additional_use_preserves_no23_visit_day(self):
+        from core.services.facility_operations import WEEKLY_FIELDS, register_weekly_plan
+
+        target_date = self.target_date + timedelta(days=2)
+        user = self._new_user("追加利用継続対象", target_date=self.target_date,
+                              attendance=WeeklyPlanVersion.DayValue.NO)
+        change = self._visit_change(user, VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+                                    target_date=target_date)
+        self._future_insight(user, target_date)
+        self._enable_permission("BASIC_WEEKLY_PLAN", delete="NOT_APPLICABLE")
+        values = {"effective_date": target_date,
+                  **{field: WeeklyPlanVersion.DayValue.NO for field in WEEKLY_FIELDS}}
+        result = register_weekly_plan(self.request, user, values)
+        self.assertEqual(result.facility_user_id, user.pk)
+        self.assertTrue(change.is_active)
+
+
+class InsightVisitChangeConcurrencyTests(TransactionTestCase):
+    reset_sequences = True
+
+    def setUp(self):
+        self.today = django_timezone.localdate()
+        self.role = PermissionRole.objects.create(
+            role_name="No.23・No.9同時操作テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-RACE12345678", password="Insight-Race-Test-Password-1",
+            full_name="同時操作テスト職員", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR, permission_role=self.role,
+        )
+        for function in ("OTHER_RECORD", "VISIT_CHANGE"):
+            FunctionPermission.objects.create(
+                permission_role=self.role, business_function=function,
+                view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+                delete_permission="ALLOW", confirm_permission="ALLOW", publish_permission="ALLOW",
+                manage_permission="NOT_APPLICABLE",
+            )
+        self.facility_user = FacilityUser.objects.create(
+            full_name="同時操作対象利用者", name_kana="ドウジソウサタイショウリヨウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today,
+        )
+        weekdays = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+        WeeklyPlanVersion.objects.create(
+            facility_user=self.facility_user, effective_date=self.today,
+            version_status=WeeklyPlanVersion.VersionStatus.REGISTERED,
+            **{f"attendance_{day}": WeeklyPlanVersion.DayValue.YES for day in weekdays},
+            **{f"bathing_{day}": WeeklyPlanVersion.DayValue.NO for day in weekdays},
+        )
+        FacilityOperationVersion.objects.create(
+            effective_date=date(2000, 1, 1),
+            sunday="営業", monday="営業", tuesday="営業", wednesday="営業",
+            thursday="営業", friday="営業", saturday="営業",
+            holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_OPEN,
+        )
+        SystemSetting.objects.create(
+            setting_code="OTHER_RECORD_PUBLISH_STATUS", setting_name="その他公開初期値",
+            setting_category="公開初期値", setting_value="非公開", value_type="区分", is_active=True,
+        )
+
+    def test_concurrent_insight_create_and_same_day_absence_cannot_both_commit(self):
+        from types import SimpleNamespace
+        from core.services.insight_records import create_insight, issue_insight_create_token
+        from core.services.visit_schedule import create_visit_change, derive_daily_visit
+
+        barrier = threading.Barrier(2)
+        result_lock = threading.Lock()
+        outcomes = []
+
+        def run_insight():
+            outcome = "insight-error:unexpected"
+            close_old_connections()
+            try:
+                staff = SystemUser.objects.get(pk=self.staff.pk)
+                request = SimpleNamespace(user=staff)
+                token = issue_insight_create_token(
+                    actor_id=staff.pk, facility_user_id=self.facility_user.pk,
+                    categories=("その他",), target_date=self.today,
+                )
+                barrier.wait(timeout=10)
+                create_insight(request, token=token, target_date=self.today,
+                               record_category="その他", meal_menu_id=None, content="同時操作記録")
+                outcome = "insight"
+            except Exception as exc:
+                outcome = f"insight-error:{type(exc).__name__}"
+            finally:
+                with result_lock:
+                    outcomes.append(outcome)
+                close_old_connections()
+
+        def run_absence():
+            outcome = "absence-error:unexpected"
+            close_old_connections()
+            try:
+                staff = SystemUser.objects.get(pk=self.staff.pk)
+                request = SimpleNamespace(user=staff)
+                barrier.wait(timeout=10)
+                create_visit_change(
+                    request, facility_user_id=self.facility_user.pk, target_date=self.today,
+                    category=VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE,
+                    applicant_type=VisitPlanChange.ApplicantType.PERSON,
+                    applicant_name="架空の申請者", reason="同時操作テスト",
+                )
+                outcome = "absence"
+            except Exception as exc:
+                outcome = f"absence-error:{type(exc).__name__}"
+            finally:
+                with result_lock:
+                    outcomes.append(outcome)
+                close_old_connections()
+
+        threads = [threading.Thread(target=run_insight), threading.Thread(target=run_absence)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertTrue(all(not thread.is_alive() for thread in threads), "同時操作テストが終了しませんでした。")
+        self.assertEqual(len(outcomes), 2)
+        self.assertFalse("insight" in outcomes and "absence" in outcomes)
+        self.assertEqual(OtherRecord.objects.count() + VisitPlanChange.objects.count(), 1)
+        if OtherRecord.objects.exists():
+            self.assertIn(derive_daily_visit(self.facility_user, self.today).status, {"基本利用", "追加利用"})
+
+    def test_concurrent_insight_create_and_no37_version_cannot_both_commit(self):
+        from types import SimpleNamespace
+        from core.services.facility_operations import WEEKLY_FIELDS, register_weekly_plan
+        from core.services.insight_records import create_insight, issue_insight_create_token
+
+        prior_date = self.today - timedelta(days=1)
+        FacilityUser.objects.filter(pk=self.facility_user.pk).update(start_date=prior_date)
+        WeeklyPlanVersion.objects.filter(facility_user=self.facility_user).update(effective_date=prior_date)
+        FunctionPermission.objects.create(
+            permission_role=self.role, business_function="BASIC_WEEKLY_PLAN",
+            view_permission="ALLOW", create_permission="ALLOW", edit_permission="ALLOW",
+            delete_permission="NOT_APPLICABLE", confirm_permission="NOT_APPLICABLE",
+            publish_permission="NOT_APPLICABLE", manage_permission="ALLOW",
+        )
+        barrier = threading.Barrier(2)
+        result_lock = threading.Lock()
+        outcomes = []
+        no_visit_values = {
+            "effective_date": self.today,
+            **{field: WeeklyPlanVersion.DayValue.NO for field in WEEKLY_FIELDS},
+        }
+
+        def run_insight():
+            outcome = "insight-error:unexpected"
+            close_old_connections()
+            try:
+                staff = SystemUser.objects.get(pk=self.staff.pk)
+                request = SimpleNamespace(user=staff)
+                token = issue_insight_create_token(
+                    actor_id=staff.pk, facility_user_id=self.facility_user.pk,
+                    categories=("その他",), target_date=self.today,
+                )
+                barrier.wait(timeout=10)
+                create_insight(request, token=token, target_date=self.today,
+                               record_category="その他", meal_menu_id=None, content="同時操作記録")
+                outcome = "insight"
+            except Exception as exc:
+                outcome = f"insight-error:{type(exc).__name__}"
+            finally:
+                with result_lock:
+                    outcomes.append(outcome)
+                close_old_connections()
+
+        def run_weekly_plan():
+            outcome = "weekly-error:unexpected"
+            close_old_connections()
+            try:
+                staff = SystemUser.objects.get(pk=self.staff.pk)
+                request = SimpleNamespace(user=staff)
+                user = FacilityUser.objects.get(pk=self.facility_user.pk)
+                barrier.wait(timeout=10)
+                register_weekly_plan(request, user, no_visit_values)
+                outcome = "weekly"
+            except Exception as exc:
+                outcome = f"weekly-error:{type(exc).__name__}"
+            finally:
+                with result_lock:
+                    outcomes.append(outcome)
+                close_old_connections()
+
+        threads = [threading.Thread(target=run_insight), threading.Thread(target=run_weekly_plan)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertTrue(all(not thread.is_alive() for thread in threads), "No.37同時操作テストが終了しませんでした。")
+        self.assertEqual(len(outcomes), 2)
+        self.assertFalse("insight" in outcomes and "weekly" in outcomes)
+        committed_insight = OtherRecord.objects.exists()
+        committed_weekly_version = WeeklyPlanVersion.objects.filter(facility_user=self.facility_user).count() == 2
+        self.assertEqual(int(committed_insight) + int(committed_weekly_version), 1)
+
 
 class ActivityMasterTests(TestCase):
     @classmethod
@@ -8607,6 +9909,22 @@ class ActivityRecordTests(TestCase):
         self.user_b = FacilityUser.objects.create(
             full_name="活動対象B", name_kana="かつどうたいしょうびー", care_level="要介護1", start_date=date(2020, 1, 1),
         )
+        operation_values = {
+            day: FacilityOperationVersion.DayValue.OPEN
+            for day in ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
+        }
+        FacilityOperationVersion.objects.create(
+            effective_date=self.today - timedelta(days=30), **operation_values,
+            holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_OPEN,
+        )
+        weekly_values = {
+            **{f"attendance_{day}": WeeklyPlanVersion.DayValue.YES for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat")},
+            **{f"bathing_{day}": WeeklyPlanVersion.DayValue.YES for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat")},
+        }
+        for user in (self.user_a, self.user_b):
+            WeeklyPlanVersion.objects.create(
+                facility_user=user, effective_date=self.today - timedelta(days=30), **weekly_values,
+            )
         self.plan = ActivityPlan.objects.create(activity_master=self.master, target_date=self.today, place="施設内")
 
     def _create(self, *, user_ids=None, planned=True, activity_id=None, attendance="参加", supplement=""):
@@ -8759,11 +10077,57 @@ class ActivityRecordTests(TestCase):
         })
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "登録前の確認")
+        self.assertContains(response, self.master.activity_name)
         self.assertEqual(ActivityRecord.objects.count(), 0)
         FunctionPermission.objects.filter(pk=self.permission.pk).update(view_permission="DENY")
         hidden = self.client.get("/staff/activity-records/")
         self.assertNotContains(hidden, "活動記録の活動予定")
         self.assertNotContains(hidden, "この日の活動記録はありません")
+
+    def test_new_record_candidates_require_daily_visit_and_form_is_bound_to_target_day(self):
+        from core.services.visit_schedule import derive_daily_visit
+        VisitPlanChange.objects.create(
+            facility_user=self.user_b, target_date=self.today,
+            change_category=VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE,
+            applicant_type=VisitPlanChange.ApplicantType.FAMILY, applicant_name="テスト",
+            reason="予定欠席テスト", is_active=True,
+        )
+        self.assertEqual(derive_daily_visit(self.user_b, self.today).status, "予定欠席")
+        response = self.client.get(f"/staff/activity-records/?date={self.today.isoformat()}")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([user.pk for user in response.context["eligible_users"]], [self.user_a.pk])
+        self.assertEqual(list(response.context["form"].fields["activity_plan"].queryset), [self.plan])
+        mismatch = self.client.get(
+            f"/staff/activity-records/?date={(self.today - timedelta(days=1)).isoformat()}&plan_id={self.plan.pk}"
+        )
+        self.assertEqual(mismatch.status_code, 200)
+        self.assertEqual(mismatch.context["target_date"], self.today - timedelta(days=1))
+        self.assertFalse(mismatch.context["form"].fields["activity_plan"].queryset.exists())
+        self.assertContains(mismatch, "選択した活動予定と対象日が一致しません")
+
+    def test_signed_batch_target_date_mismatch_is_rejected_before_writing(self):
+        from core.services.activity_records import ActivityRecordOperationError, create_activity_records, issue_batch_token
+        token = issue_batch_token(
+            actor_id=self.staff.pk, facility_user_ids=[self.user_a.pk], planned=True,
+            activity_id=self.plan.pk, attendance="参加", supplement="",
+            target_date=self.today - timedelta(days=1),
+        )
+        with self.assertRaises(ActivityRecordOperationError):
+            create_activity_records(self.request, token=token)
+        self.assertFalse(ActivityRecord.objects.exists())
+
+    def test_activity_results_are_grouped_by_plan_identity(self):
+        second_plan = ActivityPlan.objects.create(
+            activity_master=self.master, target_date=self.today, place="別室",
+        )
+        self._create(user_ids=[self.user_a.pk], activity_id=self.plan.pk)
+        self._create(user_ids=[self.user_b.pk], activity_id=second_plan.pk)
+        response = self.client.get(f"/staff/activity-records/?date={self.today.isoformat()}")
+        self.assertEqual(response.status_code, 200)
+        groups = response.context["records"]
+        self.assertEqual(len(groups), 2)
+        self.assertEqual({group["activity"].pk for group in groups}, {self.master.pk})
+        self.assertEqual({len(group["records"]) for group in groups}, {1})
 
 class ActivityPlanRegressionTests(TestCase):
     @classmethod
@@ -8865,6 +10229,29 @@ class ActivityObservationTests(TestCase):
     def _record_token(self, record, operation):
         from core.services.activity_observations import issue_record_token
         return issue_record_token(actor_id=self.staff.pk, record=record, operation=operation)
+
+    def test_selection_form_shows_full_name_and_preserves_selected_user_id(self):
+        from core.forms import ActivityObservationSelectionForm
+
+        second_user = FacilityUser.objects.create(
+            full_name="西川 デモ子", name_kana="にしかわ でもこ", care_level="要介護1",
+            start_date=date(2020, 1, 1),
+        )
+        selection_date = self.today + timedelta(days=1)
+        response = self.client.get("/staff/activity-observations/", {
+            "facility_user": str(self.user.pk), "target_date": selection_date.isoformat(),
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.user.full_name)
+        self.assertContains(response, second_user.full_name)
+        self.assertNotContains(response, "FacilityUser object")
+        form = response.context["selection_form"]
+        self.assertEqual(form.cleaned_data["facility_user"].pk, self.user.pk)
+        self.assertEqual(
+            list(form.fields["facility_user"].queryset.values_list("pk", flat=True)),
+            [self.user.pk, second_user.pk],
+        )
 
     def test_t01_planned_no6_to_no21_to_no22_parent_chain(self):
         observation = self._create()
@@ -9387,8 +10774,35 @@ class PhotoManagementTests(TestCase):
             full_name="架空の写真対象B", name_kana="カクウノシャシンタイショウビー",
             care_level=FacilityUser.CareLevel.CARE_1, start_date=date(2020, 1, 1),
         )
+        from core.models import FacilityOperationVersion, WeeklyPlanVersion
+        FacilityOperationVersion.objects.create(
+            effective_date=date(2000, 1, 1),
+            sunday=FacilityOperationVersion.DayValue.OPEN,
+            monday=FacilityOperationVersion.DayValue.OPEN,
+            tuesday=FacilityOperationVersion.DayValue.OPEN,
+            wednesday=FacilityOperationVersion.DayValue.OPEN,
+            thursday=FacilityOperationVersion.DayValue.OPEN,
+            friday=FacilityOperationVersion.DayValue.OPEN,
+            saturday=FacilityOperationVersion.DayValue.OPEN,
+            holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_OPEN,
+        )
+        for user in (self.user_a, self.user_b):
+            WeeklyPlanVersion.objects.create(
+                facility_user=user, effective_date=date(2000, 1, 1),
+                **{f"attendance_{day}": WeeklyPlanVersion.DayValue.YES
+                   for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat")},
+                **{f"bathing_{day}": WeeklyPlanVersion.DayValue.NO
+                   for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat")},
+            )
         self.request = RequestFactory().post("/staff/photos/")
         self.request.user = self.staff
+
+    def _set_user_off_visit(self, user, target_date):
+        from core.models import WeeklyPlanVersion
+        field = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[target_date.weekday()]
+        WeeklyPlanVersion.objects.filter(facility_user=user).update(
+            **{f"attendance_{field}": WeeklyPlanVersion.DayValue.NO}
+        )
 
     def _upload(self, *, name="test.png", content=None):
         from io import BytesIO
@@ -9410,6 +10824,109 @@ class PhotoManagementTests(TestCase):
     def _operation_token(self, photo, operation, tag_id=None):
         from core.services.photos import issue_photo_token
         return issue_photo_token(actor_id=self.staff.pk, photo=photo, operation=operation, tag_id=tag_id)
+
+    def test_individual_photo_token_enforces_fixed_user_and_mode(self):
+        from core.services.photos import PhotoOperationError, create_photo, issue_photo_create_token
+        today = django_timezone.localdate()
+        def token(mode="individual", user=None, day=None):
+            return issue_photo_create_token(actor_id=self.staff.pk, mode=mode,
+                facility_user_id=(user or self.user_a).pk, target_date=day or today)
+        def create(value, **kwargs):
+            return create_photo(self.request, token=value, uploaded=self._upload(), facility_users=kwargs.pop("users", []),
+                expected_mode=kwargs.pop("mode", "individual"),
+                expected_facility_user_id=kwargs.pop("user_id", self.user_a.pk), **kwargs)
+        for value, options in [
+            (token("normal"), {}), (token("bath"), {}),
+            (token(user=self.user_b), {}), (token(day=today - timedelta(days=1)), {}),
+            (token(), {"mode": "normal"}), (token(), {"mode": "bath"}),
+            (token(), {"users": [self.user_a]}), ("", {}),
+            (issue_photo_create_token(actor_id=self.staff.pk + 999, mode="individual",
+                facility_user_id=self.user_a.pk, target_date=today), {}),
+        ]:
+            with self.subTest(options=options), self.assertRaises(PhotoOperationError):
+                create(value, **options)
+        value = token()
+        photo = create(value, users=[self.user_b])
+        self.assertSetEqual(set(photo.facility_user_relations.values_list("facility_user_id", flat=True)),
+                            {self.user_a.pk, self.user_b.pk})
+        with self.assertRaises(PhotoOperationError):
+            create(value)
+        self.photo_permission.create_permission = "DENY"
+        self.photo_permission.save(update_fields=["create_permission"])
+        with self.assertRaises(PhotoOperationError):
+            create(token())
+
+    def test_individual_photo_screen_keeps_fixed_target_and_rejects_token_swap(self):
+        from core.services.photos import issue_photo_create_token
+        self.client.force_login(self.staff)
+        url = f"/staff/photos/?facility_user_id={self.user_a.pk}"
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.user_a.full_name)
+        self.assertNotContains(response, f'name="facility_users" value="{self.user_a.pk}"')
+        token = issue_photo_create_token(actor_id=self.staff.pk, mode="individual",
+            facility_user_id=self.user_b.pk, target_date=django_timezone.localdate())
+        response = self.client.post(url, {"action": "create", "operation_token": token,
+            "photo_category": "一般写真", "photo_file": self._upload()})
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(Photo.objects.exists())
+        self.assertFalse(PhotoFacilityUserRelation.objects.exists())
+        self.assertEqual(self.client.get("/staff/photos/?facility_user_id=").status_code, 403)
+
+    def test_individual_photo_screen_saves_fixed_and_additional_user(self):
+        from core.services.photos import issue_photo_create_token
+        self.client.force_login(self.staff)
+        self.photo_permission.view_permission = "DENY"
+        self.photo_permission.save(update_fields=["view_permission"])
+        token = issue_photo_create_token(actor_id=self.staff.pk, mode="individual",
+            facility_user_id=self.user_a.pk, target_date=django_timezone.localdate())
+        response = self.client.post(f"/staff/photos/?facility_user_id={self.user_a.pk}", {
+            "action": "create", "operation_token": token, "photo_category": "一般写真",
+            "facility_users": [str(self.user_b.pk)], "photo_file": self._upload(),
+        })
+        self.assertEqual(response.status_code, 302)
+        photo = Photo.objects.get()
+        self.assertSetEqual(set(photo.facility_user_relations.values_list("facility_user_id", flat=True)),
+                            {self.user_a.pk, self.user_b.pk})
+
+    def test_individual_photo_invalid_tokens_and_additional_ids_do_not_save(self):
+        from core.services.photos import issue_photo_create_token
+        self.client.force_login(self.staff)
+        url = f"/staff/photos/?facility_user_id={self.user_a.pk}"
+        token = issue_photo_create_token(actor_id=self.staff.pk, mode="individual",
+            facility_user_id=self.user_a.pk, target_date=django_timezone.localdate())
+        for supplied, extra in [("", []), (token + "x", []), (token, [str(self.user_a.pk)]),
+                                (token, ["999999999"]),
+                                (issue_photo_create_token(actor_id=self.staff.pk, mode="normal"), [])]:
+            with self.subTest(extra=extra, supplied=bool(supplied)):
+                response = self.client.post(url, {"action": "create", "operation_token": supplied,
+                    "photo_category": "一般写真", "facility_users": extra, "photo_file": self._upload()})
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(Photo.objects.exists())
+                self.assertFalse(PhotoFacilityUserRelation.objects.exists())
+        self.assertEqual(self.client.get(url + "&bathing_record_id=1").status_code, 403)
+
+    def test_photo_screen_can_select_bath_from_general_form_with_bath_token(self):
+        from core.services.photos import issue_photo_create_token
+        slot = BathSlot.objects.create(setting_version_id=uuid4(), slot_number=1,
+            start_time=datetime.strptime("09:00", "%H:%M").time(),
+            end_time=datetime.strptime("09:30", "%H:%M").time(), slot_type="区分なし", is_active=True)
+        plan = BathPlan.objects.create(target_date=django_timezone.localdate(), bath_slot=slot,
+            facility_user=self.user_a, assigned_staff=self.staff)
+        record = BathRecord.objects.create(bath_plan=plan, recorded_by=self.staff,
+            implementation_status=BathRecord.ImplementationStatus.NOT_PERFORMED,
+            not_performed_reason="本人都合", special_note_publish_status=BathRecord.PublishStatus.PRIVATE)
+        self.client.force_login(self.staff)
+        response = self.client.post("/staff/photos/", {
+            "action": "create", "operation_token": issue_photo_create_token(actor_id=self.staff.pk, mode="normal"),
+            "alternate_operation_token": issue_photo_create_token(actor_id=self.staff.pk, mode="bath"),
+            "photo_category": Photo.Category.BATHING_SKIN, "bathing_record": str(record.pk),
+            "photo_file": self._upload(),
+        })
+        self.assertEqual(response.status_code, 302)
+        photo = Photo.objects.get()
+        self.assertEqual(photo.bathing_record_id, record.pk)
+        self.assertTrue(photo.facility_user_relations.filter(facility_user=self.user_a).exists())
 
     def test_photo_create_and_tag_forms_render_full_names_with_facility_user_ids(self):
         photo = self._create()
@@ -9442,6 +10959,226 @@ class PhotoManagementTests(TestCase):
             list(PhotoFacilityUserRelation.objects.filter(photo=photo).values_list("facility_user_id", flat=True)),
             [self.user_b.pk],
         )
+
+    def test_photo_tag_candidates_are_derived_for_the_photo_target_day(self):
+        from core.services.photos import photo_tag_candidates
+
+        today = django_timezone.localdate()
+        self._set_user_off_visit(self.user_b, today)
+        self.assertEqual(
+            [row.pk for row in photo_tag_candidates(today)],
+            [self.user_a.pk],
+        )
+        self.assertEqual(
+            [row.pk for row in photo_tag_candidates(today - timedelta(days=1))],
+            sorted([self.user_a.pk, self.user_b.pk], key=lambda pk: (
+                FacilityUser.objects.get(pk=pk).name_kana,
+                FacilityUser.objects.get(pk=pk).full_name,
+                pk,
+            )),
+        )
+
+    def test_photo_creation_rejects_off_visit_user_without_partial_photo(self):
+        from core.services.photos import PhotoOperationError, create_photo, issue_photo_create_token
+
+        self._set_user_off_visit(self.user_b, django_timezone.localdate())
+        with self.assertRaises(PhotoOperationError):
+            create_photo(
+                self.request, token=issue_photo_create_token(actor_id=self.staff.pk),
+                uploaded=self._upload(), facility_users=[self.user_b],
+            )
+        self.assertFalse(Photo.objects.exists())
+        self.assertFalse(PhotoFacilityUserRelation.objects.exists())
+
+    def test_adding_tag_rejects_user_without_visit_on_photo_target_day(self):
+        from core.services.photos import PhotoOperationError, add_photo_tag
+
+        photo = self._create()
+        self._set_user_off_visit(self.user_b, django_timezone.localdate())
+        with self.assertRaises(PhotoOperationError):
+            add_photo_tag(
+                self.request, photo_id=photo.pk,
+                token=self._operation_token(photo, "tag_add"),
+                facility_user_id=self.user_b.pk,
+            )
+        self.assertFalse(PhotoFacilityUserRelation.objects.filter(
+            photo=photo, facility_user=self.user_b
+        ).exists())
+
+    def test_photo_list_filters_by_target_day_search_and_tag_state(self):
+        first = self._create(users=[self.user_a], comment="朝の様子")
+        second = self._create(users=[], comment="昼の風景")
+        self.client.force_login(self.staff)
+        today = django_timezone.localdate().isoformat()
+        response = self.client.get("/staff/photos/", {"date": today, "q": "朝", "tag": "tagged"})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f'id="photo-{first.pk}"')
+        self.assertNotContains(response, f'id="photo-{second.pk}"')
+        self.assertContains(response, "1</strong> 枚")
+
+    def test_photo_ui_uses_private_image_route_and_no_photo_publication_action(self):
+        photo = self._create(users=[self.user_a])
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/photos/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f"/staff/photos/{photo.pk}/image/")
+        self.assertContains(response, 'data-open-dialog="photo-create-dialog"')
+        self.assertContains(response, 'data-open-dialog="photo-detail-')
+        self.assertNotContains(response, 'name="action" value="publish"')
+
+    def test_photo_v11_list_shows_up_to_two_sorted_name_pills_and_remainder(self):
+        from core.models import PhotoFacilityUserRelation
+
+        user_c = FacilityUser.objects.create(
+            full_name="架空の写真対象C", name_kana="アオキ カナ", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=date(2020, 1, 1),
+        )
+        empty = self._create()
+        one = self._create(users=[self.user_a])
+        two = self._create(users=[self.user_a, self.user_b])
+        three = self._create(users=[self.user_a, self.user_b])
+        PhotoFacilityUserRelation.objects.create(photo=three, facility_user=user_c)
+        user_d = FacilityUser.objects.create(
+            full_name="架空の写真対象D", name_kana="ヤマダ デモ", care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=date(2020, 1, 1),
+        )
+        PhotoFacilityUserRelation.objects.create(photo=three, facility_user=user_d)
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/photos/")
+
+        self.assertEqual(response.status_code, 200)
+        by_id = {row["record"].pk: row for row in response.context["photos"]}
+        self.assertEqual(by_id[empty.pk]["related_count"], 0)
+        self.assertEqual(by_id[empty.pk]["preview_tags"], [])
+        self.assertEqual(by_id[one.pk]["related_count"], 1)
+        self.assertEqual(len(by_id[one.pk]["preview_tags"]), 1)
+        self.assertEqual(by_id[two.pk]["related_count"], 2)
+        self.assertEqual(len(by_id[two.pk]["preview_tags"]), 2)
+        self.assertEqual(by_id[three.pk]["related_count"], 4)
+        self.assertEqual(len(by_id[three.pk]["preview_tags"]), 2)
+        self.assertEqual(by_id[three.pk]["tag_remainder_count"], 2)
+        ordered = sorted(
+            [self.user_a, self.user_b, user_c, user_d],
+            key=lambda user: (user.name_kana, user.full_name, user.pk),
+        )
+        self.assertEqual([tag["user"] for tag in by_id[three.pk]["preview_tags"]], ordered[:2])
+
+    def test_photo_v11_detail_shows_all_sorted_names_and_distinct_relation_ids(self):
+        from core.models import PhotoFacilityUserRelation
+
+        same_name_user = FacilityUser.objects.create(
+            full_name=self.user_a.full_name, name_kana=self.user_a.name_kana,
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=date(2020, 1, 1),
+        )
+        photo = self._create(users=[self.user_a, self.user_b])
+        duplicate_name_tag = PhotoFacilityUserRelation.objects.create(photo=photo, facility_user=same_name_user)
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/photos/")
+
+        self.assertEqual(response.status_code, 200)
+        detail = response.content.decode().split(f'id="photo-detail-{photo.pk}"', 1)[1].split("</dialog>", 1)[0]
+        self.assertGreaterEqual(detail.count(self.user_a.full_name), 2)
+        tag_ids = re.findall(r'data-tag-id="(\d+)"', detail)
+        self.assertIn(str(duplicate_name_tag.pk), tag_ids)
+        self.assertEqual(len(tag_ids), 3)
+
+    def test_photo_v11_removal_requires_selection_then_confirmation_and_cancel_does_not_write(self):
+        photo = self._create(users=[self.user_a, self.user_b])
+        count_before = photo.facility_user_relations.count()
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/photos/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'data-start-tag-removal')
+        self.assertContains(response, 'data-tag-select')
+        self.assertContains(response, 'id="tag-removal-dialog"')
+        self.assertContains(response, 'data-unsaved-comment-warning hidden')
+        self.assertContains(response, 'data-comment-form')
+        self.assertContains(response, "タグ解除の確認")
+        self.assertContains(response, "写真本体や他の利用者のタグは削除されません")
+        self.assertEqual(photo.facility_user_relations.count(), count_before)
+
+    def test_photo_v11_successful_tag_removal_returns_to_same_detail_and_filters(self):
+        from core.models import PhotoFacilityUserRelation
+
+        photo = self._create(users=[self.user_a, self.user_b])
+        selected_tag = photo.facility_user_relations.get(facility_user=self.user_a)
+        self.client.force_login(self.staff)
+        query = "date=all&q=%E5%86%99%E7%9C%9F&tag=tagged"
+
+        response = self.client.post(f"/staff/photos/?{query}", {
+            "action": "tag_remove", "photo_id": str(photo.pk), "tag_id": str(selected_tag.pk),
+            "operation_token": self._operation_token(photo, "tag_remove", selected_tag.pk),
+        })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn(f"date=all&q=%E5%86%99%E7%9C%9F&tag=tagged", response["Location"])
+        self.assertIn(f"photo={photo.pk}", response["Location"])
+        self.assertFalse(PhotoFacilityUserRelation.objects.filter(pk=selected_tag.pk).exists())
+        self.assertTrue(PhotoFacilityUserRelation.objects.filter(photo=photo, facility_user=self.user_b).exists())
+        detail = self.client.get(response["Location"])
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(str(detail.context["selected_photo_id"]), str(photo.pk))
+        self.assertEqual(detail.context["photos"][0]["related_count"], 1)
+
+    def test_photo_v11_failed_tag_removal_keeps_latest_detail_and_error(self):
+        photo = self._create(users=[self.user_a])
+        tag = photo.facility_user_relations.get(facility_user=self.user_a)
+        self.client.force_login(self.staff)
+
+        response = self.client.post(f"/staff/photos/?date=all", {
+            "action": "tag_remove", "photo_id": str(photo.pk), "tag_id": str(tag.pk),
+            "operation_token": "invalid-token",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(str(response.context["selected_photo_id"]), str(photo.pk))
+        self.assertEqual(response.context["photos"][0]["related_count"], 1)
+        self.assertContains(response, "対象")
+        self.assertTrue(PhotoFacilityUserRelation.objects.filter(pk=tag.pk).exists())
+
+    def test_photo_v11_view_only_staff_sees_names_without_tag_controls(self):
+        photo = self._create(users=[self.user_a])
+        self.photo_permission.edit_permission = "DENY"
+        self.photo_permission.save(update_fields=["edit_permission"])
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/photos/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, self.user_a.full_name)
+        self.assertNotContains(response, 'data-start-tag-removal')
+        self.assertNotContains(response, 'data-tag-select')
+        self.assertNotContains(response, 'name="action" value="tag_remove"')
+
+    def test_photo_v11_registration_modal_has_empty_preview_and_collapsed_optional_fields(self):
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/photos/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'data-preview-empty')
+        self.assertContains(response, "写真を撮影・選択してください")
+        self.assertContains(response, 'data-clear-preview hidden')
+        self.assertContains(response, '<details class="ph-optional" data-photo-optional>')
+        self.assertContains(response, 'data-bath-select hidden')
+        self.assertNotContains(response, "登録後も職員向けの非公開状態です")
+        self.assertNotContains(response, '<img data-preview-image src=""')
+
+    def test_photo_v11_card_and_detail_tag_chips_have_olive_pill_styles(self):
+        photo = self._create(users=[self.user_a])
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/photos/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'class="ph-user-tag"')
+        self.assertContains(response, "ph-user-tag--selectable")
+        self.assertContains(response, 'data-tag-name="%s"' % self.user_a.full_name)
+        self.assertContains(response, 'href="/static/core/staff-photo/staff-photo-theme.css?v=1.1"')
 
     def test_t19_3_16_bathing_photo_is_linked_to_no18_and_auto_tagged_to_its_user(self):
         from core.models import BathRecord
@@ -10641,6 +12378,119 @@ class BathPlanTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "要確認")
         self.assertContains(response, self.facility_user.full_name)
+        self.assertContains(response, "詳細を見る")
+        self.assertContains(response, f"/staff/bath-records/{BathRecord.objects.get().pk}/")
+
+    def test_t19_4_bath_list_uses_compact_cards_and_keeps_existing_create_route(self):
+        plan = self._no18_plan_and_default()
+        response = self.client.get("/staff/bath-records/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'class="bath-plan-card"')
+        self.assertContains(response, self.facility_user.full_name)
+        self.assertContains(response, self.staff.full_name)
+        self.assertContains(response, "実施待ち")
+        self.assertContains(response, "記録する")
+        self.assertContains(response, 'src="/static/core/staff-bath/icons/bath.svg"')
+        self.assertNotContains(response, 'src="/static/core/staff-bath/icons/steam.svg"')
+        self.assertContains(response, f"/staff/bath-records/plan/{plan.pk}/")
+        self.assertContains(response, "staff-bath-theme.css")
+
+    def test_t19_4_bath_create_form_keeps_status_and_skin_unselected_and_uses_existing_values(self):
+        plan = self._no18_plan_and_default()
+        response = self.client.get(f"/staff/bath-records/plan/{plan.pk}/")
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        self.assertIn('name="implementation_status" value="実施"', content)
+        self.assertIn('name="implementation_status" value="未実施"', content)
+        self.assertNotIn('name="implementation_status" value="実施" checked', content)
+        self.assertNotIn('name="implementation_status" value="未実施" checked', content)
+        self.assertIn('name="skin_status" value="" checked', content)
+        self.assertIn('name="skin_status" value="異常なし"', content)
+        self.assertIn('name="skin_status" value="異常あり"', content)
+        self.assertIn('name="action" value="create"', content)
+        self.assertIn('id="id_started_at" name="started_at" type="time" value="09:00"', content)
+        self.assertIn('id="id_ended_at" name="ended_at" type="time" value="10:00"', content)
+        self.assertIn('data-bath-new-entry', content)
+        self.assertIn('data-bath-voice-slot="not-performed"', content)
+        self.assertIn('data-bath-voice-slot="special-note"', content)
+        self.assertIn('data-bath-note-requirement>任意</strong>', content)
+        self.assertIn("入浴記録を保存する", content)
+        self.assertNotIn('name="action" value="confirm"', content)
+        self.assertNotIn('name="action" value="publish"', content)
+
+        plan.bath_slot = self.slots[1]
+        plan.save(update_fields=["bath_slot"])
+        other_slot_response = self.client.get(f"/staff/bath-records/plan/{plan.pk}/")
+        self.assertContains(other_slot_response, 'id="id_started_at" name="started_at" type="time" value="10:00"')
+        self.assertContains(other_slot_response, 'id="id_ended_at" name="ended_at" type="time" value="11:00"')
+
+    def test_t19_4_bath_create_validation_renders_bound_values_and_field_errors(self):
+        from core.models import BathRecord
+        plan = self._no18_plan_and_default()
+        response = self.client.post(f"/staff/bath-records/plan/{plan.pk}/", {
+            "action": "create", "implementation_status": "実施", "started_at": "09:12",
+            "ended_at": "09:37", "not_performed_reason": "", "skin_status": "異常あり",
+            "special_note": "", "csrfmiddlewaretoken": "test",
+        })
+        self.assertEqual(response.status_code, 200)
+        content = response.content.decode()
+        self.assertIn("皮膚状態が異常ありの場合は特記事項を入力してください。", content)
+        self.assertNotIn("実施の場合は開始時刻を入力してください。", content)
+        self.assertNotIn("実施の場合は終了時刻を入力してください。", content)
+        self.assertIn('value="実施" checked', content)
+        self.assertIn('id="id_started_at" name="started_at" type="time" value="09:12"', content)
+        self.assertIn('id="id_ended_at" name="ended_at" type="time" value="09:37"', content)
+        self.assertIn('data-bath-note-requirement', content)
+        self.assertIn('bath-note-required is-required', content)
+        self.assertIn('data-bath-note-requirement>必須</strong>', content)
+        self.assertIn('required aria-required="true"', content)
+        self.assertIn('name="special_note" rows="2" placeholder=', content)
+        self.assertEqual(BathRecord.objects.count(), 0)
+
+    def test_t19_5_bath_create_saves_staff_edited_times_without_using_plan_values(self):
+        from core.models import BathRecord
+        plan = self._no18_plan_and_default()
+        response = self.client.post(f"/staff/bath-records/plan/{plan.pk}/", {
+            "action": "create", "implementation_status": "実施", "started_at": "09:12",
+            "ended_at": "09:37", "not_performed_reason": "", "skin_status": "異常なし",
+            "special_note": "", "csrfmiddlewaretoken": "test",
+        })
+        self.assertEqual(response.status_code, 302)
+        record = BathRecord.objects.get(bath_plan=plan)
+        self.assertEqual(record.started_at.strftime("%H:%M"), "09:12")
+        self.assertEqual(record.ended_at.strftime("%H:%M"), "09:37")
+
+    def test_t19_5_bath_correction_form_keeps_saved_times_instead_of_plan_times(self):
+        from core.models import BathRecord
+        plan = self._no18_plan_and_default()
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="実施",
+            started_at=datetime.strptime("09:12", "%H:%M").time(),
+            ended_at=datetime.strptime("09:37", "%H:%M").time(),
+            skin_status="異常なし", special_note_publish_status="非公開",
+        )
+        response = self.client.get(f"/staff/bath-records/{record.pk}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'id="edit_started_at" name="started_at" type="time" value="09:12"')
+        self.assertContains(response, 'id="edit_ended_at" name="ended_at" type="time" value="09:37"')
+
+    def test_t19_4_bath_record_detail_keeps_separate_existing_operations_and_facts(self):
+        from core.models import BathRecord
+        plan = self._no18_plan_and_default()
+        record = BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff, implementation_status="未実施",
+            not_performed_reason="本人都合", skin_status="異常なし", special_note="体調に配慮",
+            special_note_publish_status="非公開",
+        )
+        response = self.client.get(f"/staff/bath-records/{record.pk}/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "本人都合")
+        self.assertContains(response, "体調に配慮")
+        self.assertContains(response, 'name="action" value="edit"')
+        self.assertContains(response, 'name="action" value="confirm"')
+        self.assertContains(response, 'name="action" value="publish"')
+        self.assertContains(response, 'name="action" value="delete"')
+        self.assertContains(response, "確認コメント（非公開）")
 
 
 class BathPlanConcurrencyTests(TransactionTestCase):

@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from django.core.paginator import Paginator
 from django.core import signing
 from django.conf import settings
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.http import FileResponse, Http404, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -202,6 +202,8 @@ from core.services.photos import (
     get_photo_for_image,
     issue_photo_create_token,
     issue_photo_token,
+    photo_tag_candidates,
+    photo_target_date,
     remove_photo_tag,
     set_notebook_photo_publication,
 )
@@ -1810,7 +1812,15 @@ def notebook_list(request):
                                row["facility_user"].name_kana, row["facility_user"].pk))
     counts = {state: sum(row["state"] == state for row in rows)
               for state in ("未作成", *Notebook.Status.values)}
-    return render(request, "core/notebook_list.html", {"rows": rows, "counts": counts, "today": today})
+    from core.services.notebook_automation import schedule_display
+    try:
+        with transaction.atomic():
+            schedule_today = schedule_display(today=today).get("today") or {}
+    except DatabaseError:
+        schedule_today = {}
+    return render(request, "core/notebook_list.html", {
+        "rows": rows, "counts": counts, "today": today, "schedule_today": schedule_today,
+    })
 
 
 @require_http_methods(["GET", "POST"])
@@ -3341,6 +3351,7 @@ def today_facility_users(request):
         "can_create_health": _can(request, "HEALTH_RECORD", "create"),
         "can_access_insights": bool(allowed_insight_categories(request, "view") or
                                      allowed_insight_categories(request, "create")),
+        "can_create_insights": bool(allowed_insight_categories(request, "create")),
         "can_access_activity_records": any(_can(request, "ACTIVITY_RECORD", op)
                                             for op in ("view", "create", "edit", "delete")),
         "can_access_activity_observations": any(
@@ -3389,6 +3400,32 @@ _FACILITY_CLOSED_OPERATION_ERRORS = frozenset({
     "施設が当日休業のため、記録を登録できません。",
 })
 _FACILITY_CLOSED_USER_MESSAGE = "施設休業日のため、記録できません。"
+_HEALTH_ITEM_TOKEN_SALT = "project-a.health-measurement-item-ui"
+
+
+def _issue_health_item_token(*, actor_id, facility_user_id, target_date, item):
+    service_token = issue_health_measurement_token(
+        actor_id=actor_id, facility_user_id=facility_user_id, target_date=target_date,
+    )
+    return signing.dumps({
+        "actor_id": int(actor_id), "facility_user_id": int(facility_user_id),
+        "target_date": target_date.isoformat(), "item": item,
+        "service_token": service_token,
+    }, salt=_HEALTH_ITEM_TOKEN_SALT)
+
+
+def _decode_health_item_token(token, *, actor_id, facility_user_id, target_date, item):
+    try:
+        payload = signing.loads(token, salt=_HEALTH_ITEM_TOKEN_SALT, max_age=3600)
+        if (payload.get("actor_id") != int(actor_id)
+                or payload.get("facility_user_id") != int(facility_user_id)
+                or payload.get("target_date") != target_date.isoformat()
+                or payload.get("item") != item
+                or not isinstance(payload.get("service_token"), str)):
+            raise signing.BadSignature("item token binding mismatch")
+        return payload["service_token"]
+    except (signing.BadSignature, signing.SignatureExpired, KeyError, TypeError, ValueError) as exc:
+        raise PermissionDenied("測定項目の確認情報が無効か期限切れです。画面を再読み込みしてください。") from exc
 
 
 def _is_facility_closed_operation_error(error):
@@ -3418,10 +3455,27 @@ def health_measurements(request, facility_user_id):
     if derive_facility_user_status(facility_user, target_date) != "利用中":
         raise PermissionDenied("対象日はNo.4の利用可能期間外です。")
 
-    form = HealthMeasurementForm(initial={"measured_at": timezone.localtime().replace(second=0, microsecond=0)}) if can_create else None
-    token = issue_health_measurement_token(
-        actor_id=request.user.pk, facility_user_id=facility_user.pk, target_date=target_date
-    ) if can_create else None
+    item_fields = {
+        "temperature": ("temperature",),
+        "blood_pressure": ("systolic_blood_pressure", "diastolic_blood_pressure"),
+        "pulse": ("pulse",),
+        "oxygen_saturation": ("oxygen_saturation",),
+        "weight": ("weight",),
+        "height": ("height",),
+    }
+    item_labels = {
+        "temperature": "体温", "blood_pressure": "血圧", "pulse": "脈拍",
+        "oxygen_saturation": "SpO₂", "weight": "体重", "height": "身長",
+    }
+    item_tokens = {
+        item: _issue_health_item_token(
+            actor_id=request.user.pk, facility_user_id=facility_user.pk,
+            target_date=target_date, item=item,
+        ) for item in item_fields
+    } if can_create else {}
+    form = None
+    active_measurement_item = ""
+    token = None
     result_code = request.GET.get("result")
     message = {
         "saved": "健康測定を記録しました。",
@@ -3435,9 +3489,72 @@ def health_measurements(request, facility_user_id):
         "note_saved": "健康記録の特記事項を保存しました。",
         "note_unchanged": "特記事項に変更はありません。",
     }.get(result_code)
+    if result_code and result_code.startswith("saved_"):
+        message = f"{item_labels.get(result_code[6:], '健康測定')}を記録しました。"
 
     if request.method == "POST":
         health_action = request.POST.get("health_action")
+        if health_action == "register_measurement":
+            if not can_create:
+                raise PermissionDenied("健康測定を記録する権限がありません。")
+            active_measurement_item = request.POST.get("measurement_item", "")
+            selected_fields = item_fields.get(active_measurement_item)
+            if selected_fields is None:
+                raise PermissionDenied("測定項目を確認できません。")
+            service_token = _decode_health_item_token(
+                request.POST.get("health_token", ""), actor_id=request.user.pk,
+                facility_user_id=facility_user.pk, target_date=target_date,
+                item=active_measurement_item,
+            )
+            allowed_keys = {
+                "csrfmiddlewaretoken", "target_date", "health_action", "measurement_item",
+                "health_token", "measured_time", "measured_at", "selected_fields", *selected_fields,
+            }
+            submitted_selection = request.POST.getlist("selected_fields")
+            selection_is_complete = (
+                len(submitted_selection) == len(selected_fields)
+                and set(submitted_selection) == set(selected_fields)
+            )
+            form = HealthMeasurementForm(request.POST, target_date=target_date)
+            for field_name in set(HealthMeasurementForm.base_fields) - {"measured_at", "measured_time", *selected_fields}:
+                form.fields.pop(field_name, None)
+            unexpected_fields = set(request.POST.keys()) - allowed_keys
+            is_valid_form = form.is_valid()
+            if unexpected_fields:
+                form.add_error(None, "選択した項目以外の測定値が含まれています。画面を再読み込みしてください。")
+                is_valid_form = False
+            if not selection_is_complete:
+                form.add_error(None, "測定値をダイヤルまたは数値入力で明示的に選択してください。")
+                is_valid_form = False
+            if is_valid_form:
+                values = {name: form.cleaned_data.get(name) for name in (
+                    "temperature", "systolic_blood_pressure", "diastolic_blood_pressure",
+                    "pulse", "oxygen_saturation", "weight", "height",
+                )}
+                measured_time = form.cleaned_data.get("measured_time")
+                if measured_time is not None:
+                    values["measured_at"] = timezone.make_aware(
+                        datetime.combine(target_date, measured_time),
+                        timezone.get_current_timezone(),
+                    )
+                else:
+                    values["measured_at"] = form.cleaned_data["measured_at"]
+                # Only the selected measurement (or the complete blood-pressure pair) may cross this boundary.
+                if any(values.get(name) is not None for name in set(values) - set(selected_fields) - {"measured_at"}):
+                    form.add_error(None, "選択した項目以外の測定値は登録できません。")
+                else:
+                    try:
+                        result = register_health_measurement(
+                            request, facility_user.pk, target_date, values,
+                            service_token,
+                        )
+                        result_code = f"saved_{active_measurement_item}" if result.created else "duplicate"
+                        return redirect(
+                            f"/staff/facility-users/{facility_user.pk}/health/?date={target_date.isoformat()}&result={result_code}"
+                        )
+                    except HealthRecordOperationError as exc:
+                        form.add_error(None, _FACILITY_CLOSED_USER_MESSAGE if _is_facility_closed_operation_error(exc) else str(exc))
+            token = request.POST.get("health_token", "")
         if health_action == "save_special_note":
             note_form = HealthSpecialNoteForm(request.POST)
             if not note_form.is_valid():
@@ -3520,27 +3637,45 @@ def health_measurements(request, facility_user_id):
             except (HealthRecord.DoesNotExist, ValueError, HealthRecordOperationError):
                 result_code = "confirm_error"
             return redirect(f"/staff/facility-users/{facility_user.pk}/health/?date={target_date.isoformat()}&result={result_code}")
-        if not can_create:
-            raise PermissionDenied("健康測定を記録する権限がありません。")
-        form = HealthMeasurementForm(request.POST)
-        token = request.POST.get("health_token", "")
-        if form.is_valid():
-            try:
-                result = register_health_measurement(
-                    request,
-                    facility_user.pk,
-                    target_date,
-                    form.cleaned_data,
-                    token,
-                )
-                result_code = "saved" if result.created else "duplicate"
-            except HealthRecordOperationError as exc:
-                result_code = "closed_day" if _is_facility_closed_operation_error(exc) else "error"
-            if can_view:
-                return redirect(f"/staff/facility-users/{facility_user.pk}/health/?date={target_date.isoformat()}&result={result_code}")
-            return redirect("/staff/today/?result=health_saved")
+        if health_action != "register_measurement" and health_action not in {
+            "save_special_note", "correct_measurement", "replace_source", "release_source",
+            "delete_measurement", "delete_health_record", "bulk_adopt", "adopt",
+        }:
+            raise PermissionDenied("健康測定の操作を確認できません。")
 
     history = health_measurements_for_day(facility_user, target_date) if can_view else ()
+    thresholds = health_threshold_settings() if can_view else {}
+    latest_values = {item: None for item in item_fields}
+    latest_measurements = {}
+    if can_view:
+        for measurement in history:
+            for item, fields in item_fields.items():
+                if all(getattr(measurement, field) is not None for field in fields):
+                    latest_values[item] = tuple(getattr(measurement, field) for field in fields)
+                    latest_measurements[item] = measurement
+    item_specs = [
+        ("temperature", "体温", "℃", "core/staff-health/icons/temperature.svg", "primary"),
+        ("blood_pressure", "血圧", "mmHg", "core/staff-health/icons/blood-pressure.svg", "primary"),
+        ("pulse", "脈拍", "回/分", "core/staff-health/icons/pulse.svg", "primary"),
+        ("oxygen_saturation", "SpO₂", "%", "core/staff-health/icons/spo2.svg", "primary"),
+        ("weight", "体重", "kg", "core/staff-health/icons/weight.svg", "secondary"),
+        ("height", "身長", "cm", "core/staff-health/icons/height.svg", "secondary"),
+    ]
+    measurement_cards = []
+    for key, label, unit, icon, group in item_specs:
+        latest = latest_values[key]
+        display_value = "未測定"
+        if latest is not None:
+            display_value = "/".join(str(value) for value in latest) if key == "blood_pressure" else str(latest[0])
+        flags = health_measurement_review_flags(latest_measurements[key], thresholds) if can_view and key in latest_measurements else ()
+        review_group = {"temperature": "temperature", "blood_pressure": "blood_pressure", "pulse": "pulse", "oxygen_saturation": "oxygen_saturation"}.get(key)
+        needs_review = review_group in flags if review_group else False
+        measurement_cards.append({
+            "key": key, "label": label, "unit": unit, "icon": icon, "group": group,
+            "display_value": display_value, "is_measured": latest is not None,
+            "needs_review": needs_review,
+            "token": item_tokens.get(key),
+        })
     health_record = HealthRecord.objects.filter(facility_user=facility_user, target_date=target_date).first() if can_view else None
     can_save_health_note = (
         (can_view and bool(health_record) and can_edit)
@@ -3556,7 +3691,6 @@ def health_measurements(request, facility_user_id):
         health_record=health_record if can_view else None,
     ) if can_save_health_note else None
     adoption_state = health_record_adoption_state(health_record) if can_view else None
-    thresholds = health_threshold_settings() if can_view else {}
     can_confirm = can_view and can_confirm
     measurement_rows = []
     bulk_candidates = []
@@ -3641,6 +3775,10 @@ def health_measurements(request, facility_user_id):
         "bulk_ineligible_reasons": bulk_ineligible_reasons,
         "form": form,
         "health_token": token,
+        "measurement_cards": measurement_cards,
+        "measurement_item_fields": item_fields,
+        "active_measurement_item": active_measurement_item,
+        "active_selected_fields": request.POST.getlist("selected_fields") if request.method == "POST" else (),
         "health_note_form": health_note_form,
         "health_note_token": health_note_token,
         "can_save_health_note": can_save_health_note,
@@ -3648,6 +3786,7 @@ def health_measurements(request, facility_user_id):
         "previous_date": target_date - timedelta(days=1),
         "next_date": target_date + timedelta(days=1),
         "today": timezone.localdate(),
+        "now": timezone.localtime().replace(second=0, microsecond=0),
         "can_edit_health": can_view and can_edit,
         "can_delete_health": can_view and can_delete,
         "delete_health_record_token": issue_health_record_operation_token(actor_id=request.user.pk,
@@ -4892,8 +5031,27 @@ def meal_record_list(request):
     except (TypeError, ValueError):
         raise PermissionDenied("対象日を確認できません。")
 
-    message = None
-    if request.method == "POST":
+    menus = list(MealMenu.objects.filter(target_date=target_date).order_by("meal_type", "pk"))
+    raw_menu_id = request.POST.get("meal_menu_id") if request.method == "POST" else request.GET.get("menu_id")
+    menu_selection_error = None
+    selected_menu_id = None
+    if raw_menu_id:
+        if not raw_menu_id.isdecimal() or not any(str(menu.pk) == raw_menu_id for menu in menus):
+            menu_selection_error = "選択した食事区分を確認できません。対象日を再選択してください。"
+            selected_menu_id = menus[0].pk if menus else None
+        else:
+            selected_menu_id = int(raw_menu_id)
+    elif menus:
+        selected_menu_id = menus[0].pk
+
+    def list_url(result):
+        suffix = f"&menu_id={selected_menu_id}" if selected_menu_id else ""
+        return f"{request.path}?date={target_date.isoformat()}{suffix}&result={result}"
+
+    message = menu_selection_error
+    if request.method == "POST" and menu_selection_error:
+        pass
+    elif request.method == "POST":
         action = request.POST.get("meal_action", "create")
         try:
             if action == "create":
@@ -4907,7 +5065,7 @@ def meal_record_list(request):
                         side_portion=form.cleaned_data["side_portion"],
                         special_note=form.cleaned_data["special_note"],
                     )
-                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=saved")
+                    return redirect(list_url("saved"))
                 message = "主食・副食の摂取量を両方選択してください。"
             elif action == "edit":
                 if not permissions["edit"]:
@@ -4918,7 +5076,7 @@ def meal_record_list(request):
                         request, record_id=int(request.POST.get("record_id", "")),
                         token=request.POST.get("operation_token", ""), **form.cleaned_data,
                     )
-                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=updated")
+                    return redirect(list_url("updated"))
                 message = "入力内容を確認してください。"
             elif action == "confirm":
                 if not permissions["confirm"]:
@@ -4930,7 +5088,7 @@ def meal_record_list(request):
                         token=request.POST.get("operation_token", ""),
                         confirmation_comment=form.cleaned_data["confirmation_comment"],
                     )
-                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=confirmed")
+                    return redirect(list_url("confirmed"))
                 message = "確認コメントを確認してください。"
             elif action == "publish":
                 if not permissions["publish"]:
@@ -4941,7 +5099,7 @@ def meal_record_list(request):
                         request, record_id=int(request.POST.get("record_id", "")),
                         token=request.POST.get("operation_token", ""), **form.cleaned_data,
                     )
-                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=published")
+                    return redirect(list_url("published"))
                 message = "公開状態を確認してください。"
             elif action == "delete":
                 if not permissions["delete"]:
@@ -4953,7 +5111,7 @@ def meal_record_list(request):
                         token=request.POST.get("operation_token", ""),
                         reason=form.cleaned_data["reason"], confirmed=True,
                     )
-                    return redirect(f"{request.path}?date={target_date.isoformat()}&result=deleted")
+                    return redirect(list_url("deleted"))
                 message = "誤登録理由と削除確認を入力してください。"
             elif action == "bulk_confirm":
                 if not permissions["confirm"]:
@@ -4963,7 +5121,7 @@ def meal_record_list(request):
                     request,
                     operations=[(int(record_id), request.POST.get(f"confirm_token_{record_id}", "")) for record_id in ids],
                 )
-                return redirect(f"{request.path}?date={target_date.isoformat()}&result=confirmed")
+                return redirect(list_url("confirmed"))
             else:
                 raise PermissionDenied("操作を確認できません。")
         except (MealRecordOperationError, ValueError, TypeError) as exc:
@@ -4976,7 +5134,7 @@ def meal_record_list(request):
         except PermissionDenied:
             raise
     else:
-        message = {
+        message = menu_selection_error or {
             "saved": "食事記録を登録しました。",
             "updated": "食事記録を変更しました。",
             "confirmed": "食事記録を確認しました。",
@@ -4985,10 +5143,23 @@ def meal_record_list(request):
         }.get(request.GET.get("result"))
 
     # Without view permission, deliberately do not query/display stored records or their existence.
-    rows = list_meal_record_rows(target_date, include_records=permissions["view"])
-    menu_ids = {row["menu"].pk for row in rows}
+    users = FacilityUser.objects.all().order_by("name_kana", "full_name", "pk")
+    eligible_users = [
+        user for user in users
+        if derive_facility_user_status(user, target_date) == "利用中"
+        and derive_daily_visit(user, target_date).status in {"基本利用", "追加利用"}
+    ]
+    rows = list_meal_record_rows(
+        target_date, include_records=permissions["view"], facility_users=eligible_users,
+    )
+    submitted_user_id = request.POST.get("facility_user_id", "") if request.method == "POST" else ""
+    submitted_menu_id = request.POST.get("meal_menu_id", "") if request.method == "POST" else ""
     for row in rows:
         user, menu, record = row["user"], row["menu"], row["record"]
+        row["submitted_values"] = (
+            request.POST if request.method == "POST" and request.POST.get("meal_action") in {"create", "edit"}
+            and submitted_user_id == str(user.pk) and submitted_menu_id == str(menu.pk) else None
+        )
         row["create_token"] = issue_meal_record_token(
             actor_id=request.user.pk, facility_user_id=user.pk, meal_menu_id=menu.pk,
         ) if permissions["create"] else None
@@ -5002,13 +5173,15 @@ def meal_record_list(request):
             row["delete_token"] = issue_meal_record_token(actor_id=request.user.pk, facility_user_id=user.pk,
                                                           meal_menu_id=menu.pk, operation="delete", record=record)
     return render(request, "core/meal_record_list.html", {
-        "target_date": target_date, "rows": rows, "menus": [row["menu"] for row in rows if row["menu"].pk in menu_ids],
+        "target_date": target_date, "rows": rows, "menus": menus, "selected_menu_id": selected_menu_id,
         "permissions": permissions, "message": message, "input_form": MealRecordInputForm(),
         "can_add_meal_menu": _can(request, "MEAL_MENU", "create"),
         "edit_form": MealRecordEditForm(), "confirm_form": MealRecordConfirmForm(),
         "publication_form": MealRecordPublicationForm(), "delete_form": MealRecordDeleteForm(),
         "side_choices": MealRecord.Portion.choices,
         "can_create_meal_insight": OtherRecord.RecordCategory.MEAL in allowed_insight_categories(request, "create"),
+        "can_create_photo": _can(request, "PHOTO_MANAGE", "create"),
+        "today": timezone.localdate(),
     })
 
 
@@ -5036,16 +5209,22 @@ def insight_record_list(request):
     }
     message = messages.get(request.GET.get("result"))
     form = None
+    error_action = None
+    error_record_id = None
     if request.method == "POST":
         action = request.POST.get("insight_action", "create")
+        error_action = action
         try:
             if action == "create":
-                form = InsightCreateForm(request.POST, target_date=target_date, categories=permissions["create"])
+                form = InsightCreateForm(
+                    request.POST, target_date=target_date, categories=permissions["create"],
+                    auto_id=f"insight-create-{selected_user_id or 'target'}-%s",
+                )
                 if not permissions["create"]:
                     raise PermissionDenied("気づき記録を作成する権限がありません。")
                 if form.is_valid():
                     create_insight(
-                        request, token=request.POST.get("operation_token", ""),
+                        request, token=request.POST.get("operation_token", ""), target_date=target_date,
                         record_category=form.cleaned_data["record_category"],
                         meal_menu_id=form.cleaned_data["meal_menu"].pk if form.cleaned_data["meal_menu"] else None,
                         content=form.cleaned_data["content"],
@@ -5055,6 +5234,7 @@ def insight_record_list(request):
                 message = "記録分類・食事メニュー・記録内容を確認してください。"
             else:
                 record_id = int(request.POST.get("record_id", ""))
+                error_record_id = record_id
                 token = request.POST.get("operation_token", "")
                 if action == "edit":
                     if not permissions["edit"]:
@@ -5094,8 +5274,30 @@ def insight_record_list(request):
         except (ValueError, TypeError):
             message = "操作を完了できませんでした。対象と入力内容を確認してください。"
 
-    users = FacilityUser.objects.all().order_by("name_kana", "full_name", "pk")
-    users = [user for user in users if derive_facility_user_status(user, target_date) == "利用中"]
+    all_users = list(FacilityUser.objects.all().order_by("name_kana", "full_name", "pk"))
+    users = []
+    visit_statuses = {}
+    for user in all_users:
+        if derive_facility_user_status(user, target_date) != "利用中":
+            continue
+        visit = derive_daily_visit(user, target_date)
+        visit_statuses[user.pk] = visit.status
+        if visit.status in {"基本利用", "追加利用"}:
+            users.append(user)
+
+    selected_user_notice = None
+    if selected_user_id is not None:
+        selected_user = next((user for user in all_users if user.pk == selected_user_id), None)
+        if selected_user is None:
+            selected_user_notice = "対象利用者を確認できません。"
+        elif derive_facility_user_status(selected_user, target_date) != "利用中":
+            selected_user_notice = "対象利用者は対象日の利用可能期間外のため、表示・新規登録できません。"
+        else:
+            selected_visit_status = visit_statuses.get(selected_user_id)
+            if selected_visit_status == "休業":
+                selected_user_notice = "施設休業日のため、対象利用者を表示・新規登録できません。"
+            elif selected_visit_status not in {"基本利用", "追加利用"}:
+                selected_user_notice = "対象利用者は対象日の来所予定者ではないため、表示・新規登録できません。"
     if selected_user_id is not None:
         users = [user for user in users if user.pk == selected_user_id]
     visible = visible_insights(request, target_date) if permissions["view"] else []
@@ -5108,6 +5310,7 @@ def insight_record_list(request):
         row_records = []
         for record in records:
             category = record.record_category
+            is_error_record = error_record_id == record.pk
             row_records.append({
                 "item": record,
                 "edit_token": issue_insight_record_token(actor_id=request.user.pk, record=record, operation="edit")
@@ -5118,6 +5321,18 @@ def insight_record_list(request):
                     if category in permissions["publish"] else None,
                 "delete_token": issue_insight_record_token(actor_id=request.user.pk, record=record, operation="delete")
                     if category in permissions["delete"] else None,
+                "edit_form": (form if is_error_record and isinstance(form, InsightContentForm)
+                              else InsightContentForm(
+                                  initial={"content": record.content},
+                                  auto_id=f"insight-edit-{record.pk}-%s",
+                              )),
+                "publish_form": (form if is_error_record and isinstance(form, InsightPublicationForm)
+                                 else InsightPublicationForm(
+                                     initial={"publish_status": record.publish_status},
+                                     auto_id=f"insight-publish-{record.pk}-%s",
+                                 )),
+                "delete_form": (form if is_error_record and isinstance(form, InsightDeleteForm)
+                                else InsightDeleteForm(auto_id=f"insight-delete-{record.pk}-%s")),
             })
         rows.append({
             "facility_user": user,
@@ -5128,17 +5343,20 @@ def insight_record_list(request):
             "requires_review": any(r.confirmation_status == OtherRecord.ConfirmationStatus.UNCONFIRMED
                                     for r in records) if permissions["view"] else None,
             "create_token": issue_insight_create_token(
-                actor_id=request.user.pk, facility_user_id=user.pk, categories=permissions["create"]
+                actor_id=request.user.pk, facility_user_id=user.pk, categories=permissions["create"],
+                target_date=target_date,
             ) if permissions["create"] and target_date == timezone.localdate() else None,
             "create_form": (form if isinstance(form, InsightCreateForm) and selected_user_id == user.pk
                             else InsightCreateForm(target_date=target_date, categories=permissions["create"],
                                 initial={"record_category": request.GET.get("category", ""),
-                                         "meal_menu": request.GET.get("meal_menu_id", "")})),
+                                         "meal_menu": request.GET.get("meal_menu_id", "")},
+                                auto_id=f"insight-create-{user.pk}-%s")),
         })
     create_form = form if isinstance(form, InsightCreateForm) else InsightCreateForm(
         target_date=target_date, categories=permissions["create"],
         initial={"record_category": request.GET.get("category", ""),
                  "meal_menu": request.GET.get("meal_menu_id", "")},
+        auto_id="insight-create-selected-%s",
     )
     return render(request, "core/insight_record_list.html", {
         "target_date": target_date, "today": timezone.localdate(), "rows": rows,
@@ -5146,7 +5364,13 @@ def insight_record_list(request):
         "create_categories": permissions["create"], "create_form": create_form,
         "menu_choices": list(MealMenu.objects.filter(target_date=target_date).order_by("meal_type", "pk")),
         "insight_publish_choices": OtherRecord.PublishStatus.choices,
+        "view_scope_partial": bool(permissions["view"])
+            and len(permissions["view"]) < len(OtherRecord.RecordCategory.values),
         "selected_user_id": selected_user_id, "message": message,
+        "selected_user_notice": selected_user_notice,
+        "modal_error": ({"action": error_action, "user_id": selected_user_id,
+                         "record_id": error_record_id}
+                        if error_action and message else None),
     })
 
 
@@ -5556,20 +5780,27 @@ def activity_record_list(request):
         target_date = date.fromisoformat(raw_day) if raw_day else today
     except (TypeError, ValueError):
         target_date = today
+    form_error = None
     selected_plan_id = request.POST.get("activity_plan") if request.method == "POST" else request.GET.get("plan_id")
-    if request.POST.get("activity_type") == "planned" or request.GET.get("plan_id"):
+    if request.method == "GET" and request.GET.get("plan_id"):
         try:
             selected_plan = ActivityPlan.objects.select_related("activity_master").get(pk=selected_plan_id)
-            target_date = selected_plan.target_date
+            if not raw_day:
+                target_date = selected_plan.target_date
+            elif selected_plan.target_date != target_date:
+                selected_plan = None
+                form_error = "選択した活動予定と対象日が一致しません。"
         except (ActivityPlan.DoesNotExist, TypeError, ValueError):
             selected_plan = None
     else:
         selected_plan = None
-    eligible = [user for user in FacilityUser.objects.all().order_by("name_kana", "full_name", "pk")
-                if derive_facility_user_status(user, target_date) == "利用中"]
+    eligible = [
+        user for user in FacilityUser.objects.all().order_by("name_kana", "full_name", "pk")
+        if derive_facility_user_status(user, target_date) == "利用中"
+        and derive_daily_visit(user, target_date).status in {"基本利用", "追加利用"}
+    ]
     eligible_queryset = FacilityUser.objects.filter(pk__in=[user.pk for user in eligible])
     form = None
-    form_error = None
     confirmation = None
     selected_record = None
     modal = None
@@ -5627,18 +5858,21 @@ def activity_record_list(request):
         elif action == "prepare_batch":
             if not permissions["create"]:
                 raise PermissionDenied("活動記録を作成する権限がありません。")
-            form = ActivityRecordCreateForm(request.POST, eligible_users=eligible_queryset)
+            form = ActivityRecordCreateForm(request.POST, eligible_users=eligible_queryset,
+                                            target_date=target_date, allow_unplanned=target_date == today)
             if form.is_valid():
                 values = form.cleaned_data
                 planned = values["activity_type"] == "planned"
                 activity = values["activity_plan"] if planned else values["activity_master"]
                 token = issue_activity_batch_token(actor_id=request.user.pk,
                     facility_user_ids=[user.pk for user in values["facility_users"]], planned=planned,
-                    activity_id=activity.pk, attendance=values["attendance"], supplement=values["supplement"])
+                    activity_id=activity.pk, attendance=values["attendance"], supplement=values["supplement"],
+                    target_date=target_date)
                 confirmation = {
                     "token": token, "users": list(values["facility_users"]),
                     "activity": activity, "planned": planned, "attendance": values["attendance"],
                     "supplement": values["supplement"], "count": len(values["facility_users"]),
+                    "target_date": target_date,
                 }
             else:
                 form_error = "入力内容と対象利用者を確認してください。"
@@ -5665,16 +5899,33 @@ def activity_record_list(request):
                 form_error = str(exc)
 
     if form is None and permissions["create"] and not confirmation:
-        form = ActivityRecordCreateForm(eligible_users=eligible_queryset)
+        form = ActivityRecordCreateForm(eligible_users=eligible_queryset, target_date=target_date,
+                                        allow_unplanned=target_date == today)
     records = []
     if permissions["view"]:
         start = timezone.make_aware(datetime.combine(target_date, time.min), timezone.get_current_timezone())
         end = timezone.make_aware(datetime.combine(target_date + timedelta(days=1), time.min), timezone.get_current_timezone())
-        records = list(ActivityRecord.objects.filter(
+        flat_records = list(ActivityRecord.objects.filter(
             Q(activity_plan__target_date=target_date)
             | Q(activity_plan__isnull=True, created_at__gte=start, created_at__lt=end)
         ).select_related("facility_user", "activity_plan__activity_master", "activity_master", "recorder")
             .order_by("facility_user__name_kana", "facility_user__full_name", "pk"))
+        groups_by_key = {}
+        for record in flat_records:
+            if record.activity_plan_id:
+                key = ("planned", record.activity_plan_id)
+                activity = record.activity_plan.activity_master
+            else:
+                key = ("unplanned", record.activity_master_id)
+                activity = record.activity_master
+            group = groups_by_key.setdefault(key, {
+                "planned": key[0] == "planned", "activity": activity, "records": [],
+            })
+            group["records"].append(record)
+        records = sorted(groups_by_key.values(), key=lambda group: (
+            group["activity"].sort_order or 0, group["activity"].activity_name, group["activity"].pk,
+            0 if group["planned"] else 1,
+        ))
     if selected_record is None and modal in ("edit", "delete") and request.GET.get("record_id"):
         try:
             selected_record = ActivityRecord.objects.select_related(
@@ -5685,6 +5936,8 @@ def activity_record_list(request):
     return render(request, "core/activity_record_list.html", {
         "permissions": permissions, "target_date": target_date, "today": today,
         "eligible_users": eligible, "records": records, "form": form,
+        "plans_for_day": ActivityPlan.objects.filter(target_date=target_date).select_related("activity_master").order_by("start_time", "pk"),
+        "activity_masters": ActivityMaster.objects.filter(is_active=ActivityMaster.Status.ACTIVE).order_by("sort_order", "pk") if target_date == today else ActivityMaster.objects.none(),
         "selected_record": selected_record, "modal": modal, "confirmation": confirmation,
         "form_error": form_error, "result_message": result_message,
         "delete_warning": delete_warning,
@@ -5753,7 +6006,10 @@ def activity_observation_list(request):
                     "facility_user", "activity_plan__activity_master", "activity_master",
                 ).get(pk=direct_parent_id)
                 selected_parent = _activity_observation_parent_summary(parent)
-                create_form = ActivityObservationCreateForm()
+                if selected_parent["target_date"] != target_date:
+                    error = "選択した活動記録と対象日が一致しません。"
+                else:
+                    create_form = ActivityObservationCreateForm()
             except (ActivityRecord.DoesNotExist, TypeError, ValueError):
                 error = "活動記録を確認できません。"
         elif request.GET.get("facility_user") or request.GET.get("target_date"):
@@ -5784,6 +6040,8 @@ def activity_observation_list(request):
                         "facility_user", "activity_plan__activity_master", "activity_master",
                     ).get(pk=parent_id)
                     selected_parent = _activity_observation_parent_summary(parent)
+                    if selected_parent["target_date"] != target_date:
+                        raise ActivityObservationOperationError("選択した活動記録と対象日が一致しません。")
                 else:
                     user_id = int(request.POST.get("limited_facility_user_id", ""))
                     chosen_date = date.fromisoformat(request.POST.get("limited_target_date", ""))
@@ -5813,7 +6071,7 @@ def activity_observation_list(request):
                 if not permissions["create"]:
                     raise PermissionDenied("活動観察記録を作成する権限がありません。")
                 create_observation(request, token=request.POST.get("operation_token", ""))
-                return redirect(f"{request.path}?result=created")
+                return redirect(f"{request.path}?date={target_date.isoformat()}&result=created")
             elif action in ("edit", "delete", "publish"):
                 record_id = request.POST.get("record_id")
                 if action == "edit" and not permissions["edit"]:
@@ -5922,15 +6180,67 @@ def photo_list(request):
                    for operation in ("view", "create", "edit", "delete")}
     if not any(permissions.values()):
         raise PermissionDenied("写真を利用する権限がありません。")
+    if request.method == "GET" and request.GET.get("action") == "tag-candidates":
+        if not permissions["create"]:
+            raise PermissionDenied("利用者候補を参照する権限がありません。")
+        raw_date = request.GET.get("target_date", "")
+        try:
+            candidate_date = date.fromisoformat(raw_date)
+        except (TypeError, ValueError):
+            return JsonResponse({"error": "対象日を確認してください。"}, status=400)
+        return JsonResponse({"results": [
+            {"id": user.pk, "name": user.full_name}
+            for user in photo_tag_candidates(candidate_date)
+        ]})
     message = {"created": "写真を登録しました。", "updated": "内部コメントを変更しました。",
                "tagged": "利用者を関連付けました。", "untagged": "利用者タグを解除しました。",
                "deleted": "写真を削除しました。"}.get(request.GET.get("result"))
     error = None
+    individual_raw = request.GET.get("facility_user_id")
+    fixed_user = None
+    today = timezone.localdate()
+    raw_filter_date = request.GET.get("date", today.isoformat())
+    selected_date = None
+    if raw_filter_date != "all":
+        try:
+            selected_date = date.fromisoformat(raw_filter_date)
+        except (TypeError, ValueError):
+            selected_date = today
+    search_query = request.GET.get("q", "").strip()[:100]
+    tag_filter = request.GET.get("tag", "all")
+    if tag_filter not in {"all", "tagged", "untagged"}:
+        tag_filter = "all"
+    return_params = request.GET.copy()
+    for key in ("photo", "result", "action"):
+        return_params.pop(key, None)
+    return_to = request.path + ("?" + return_params.urlencode() if return_params else "")
+
+    def result_redirect(result, photo_id=None):
+        params = return_params.copy()
+        params["result"] = result
+        if photo_id is not None:
+            params["photo"] = str(photo_id)
+        query = params.urlencode()
+        return redirect(request.path + ("?" + query if query else ""))
+
+    if individual_raw is not None:
+        if not permissions["create"] or not individual_raw.isdecimal() or request.GET.get("bathing_record_id"):
+            raise PermissionDenied("対象利用者を確認できません。")
+        fixed_user = get_object_or_404(FacilityUser, pk=int(individual_raw))
+        if derive_facility_user_status(fixed_user, today) != "利用中":
+            raise PermissionDenied("対象利用者を確認できません。")
     bathing_record = BathRecord.objects.filter(pk=request.GET.get("bathing_record_id")).first() if request.GET.get("bathing_record_id", "").isdigit() else None
-    create_form = PhotoCreateForm(initial={
+    photo_mode = "individual" if fixed_user else "bath" if bathing_record else "normal"
+    form_target_date = bathing_record.bath_plan.target_date if bathing_record else today
+    create_form = PhotoCreateForm(target_date=form_target_date, initial={
         "photo_category": Photo.Category.BATHING_SKIN if bathing_record else Photo.Category.GENERAL,
         "bathing_record": bathing_record,
-    }) if permissions["create"] else None
+    }, fixed_user=fixed_user, fixed_bathing_record=bathing_record) if permissions["create"] else None
+    create_token = issue_photo_create_token(actor_id=request.user.pk, mode=photo_mode,
+        facility_user_id=fixed_user.pk if fixed_user else None, target_date=form_target_date,
+        bathing_record_id=bathing_record.pk if bathing_record else None) if permissions["create"] and request.method == "GET" else None
+    alternate_token = issue_photo_create_token(actor_id=request.user.pk,
+        mode="normal" if photo_mode == "bath" else "bath") if permissions["create"] and request.method == "GET" and not fixed_user else None
     comment_form = PhotoCommentForm()
     tag_form = PhotoTagForm()
     delete_form = PhotoDeleteForm()
@@ -5939,11 +6249,22 @@ def photo_list(request):
         if action == "create":
             if not permissions["create"]:
                 raise PermissionDenied("写真を登録する権限がありません。")
-            create_form = PhotoCreateForm(request.POST, request.FILES)
+            create_token = request.POST.get("operation_token", "")
+            alternate_token = request.POST.get("alternate_operation_token", "")
+            create_probe = PhotoCreateForm(request.POST, request.FILES, fixed_user=fixed_user,
+                                           fixed_bathing_record=bathing_record)
+            create_probe.is_valid()
+            candidate_date = photo_target_date(captured_at=create_probe.cleaned_data.get("captured_at"))
+            create_form = PhotoCreateForm(request.POST, request.FILES, fixed_user=fixed_user,
+                                          fixed_bathing_record=bathing_record,
+                                          target_date=candidate_date)
             if create_form.is_valid():
                 try:
+                    selected_mode = photo_mode if fixed_user else (
+                        "bath" if create_form.cleaned_data["photo_category"] == Photo.Category.BATHING_SKIN else "normal")
+                    selected_token = create_token if selected_mode == photo_mode else alternate_token
                     photo = create_photo(
-                        request, token=request.POST.get("operation_token", ""),
+                        request, token=selected_token,
                         uploaded=create_form.cleaned_data["photo_file"],
                         facility_users=create_form.cleaned_data["facility_users"],
                         comment=create_form.cleaned_data["comment"],
@@ -5951,8 +6272,11 @@ def photo_list(request):
                         photo_category=create_form.cleaned_data["photo_category"],
                         bathing_record_id=(create_form.cleaned_data["bathing_record"].pk
                                            if create_form.cleaned_data["bathing_record"] else None),
+                        expected_mode=selected_mode,
+                        expected_facility_user_id=fixed_user.pk if fixed_user else None,
+                        expected_bathing_record_id=bathing_record.pk if bathing_record else None,
                     )
-                    return redirect(f"{request.path}?result=created&photo={photo.pk}")
+                    return result_redirect("created", photo.pk)
                 except PhotoOperationError as exc:
                     create_form.add_error(None, str(exc))
             else:
@@ -5969,23 +6293,31 @@ def photo_list(request):
                     edit_photo_comment(request, photo_id=photo_id,
                                        token=request.POST.get("operation_token", ""),
                                        comment=comment_form.cleaned_data["comment"])
-                    return redirect(f"{request.path}?result=updated&photo={photo_id}")
+                    return result_redirect("updated", photo_id)
                 if action == "tag_add":
                     if not permissions["edit"]:
                         raise PermissionDenied("利用者タグを変更する権限がありません。")
-                    tag_form = PhotoTagForm(request.POST)
+                    photo_for_tag = Photo.objects.prefetch_related("facility_user_relations").get(pk=photo_id)
+                    tag_form = PhotoTagForm(
+                        request.POST,
+                        target_date=photo_target_date(captured_at=photo_for_tag.captured_at,
+                                                      created_at=photo_for_tag.created_at),
+                        exclude_ids=photo_for_tag.facility_user_relations.values_list(
+                            "facility_user_id", flat=True
+                        ),
+                    )
                     if not tag_form.is_valid():
                         raise PhotoOperationError("関連利用者を選択してください。")
                     add_photo_tag(request, photo_id=photo_id,
                                   token=request.POST.get("operation_token", ""),
                                   facility_user_id=tag_form.cleaned_data["facility_user"].pk)
-                    return redirect(f"{request.path}?result=tagged&photo={photo_id}")
+                    return result_redirect("tagged", photo_id)
                 if action == "tag_remove":
                     if not permissions["edit"]:
                         raise PermissionDenied("利用者タグを変更する権限がありません。")
                     remove_photo_tag(request, photo_id=photo_id, tag_id=request.POST.get("tag_id"),
                                      token=request.POST.get("operation_token", ""))
-                    return redirect(f"{request.path}?result=untagged&photo={photo_id}")
+                    return result_redirect("untagged", photo_id)
                 if action == "delete":
                     if not permissions["delete"]:
                         raise PermissionDenied("写真を削除する権限がありません。")
@@ -5995,7 +6327,7 @@ def photo_list(request):
                     delete_photo(request, photo_id=photo_id,
                                  token=request.POST.get("operation_token", ""),
                                  reason=delete_form.cleaned_data["reason"])
-                    return redirect(f"{request.path}?result=deleted")
+                    return result_redirect("deleted")
                 raise PermissionDenied("操作内容を確認できません。")
             except PhotoOperationError as exc:
                 error = str(exc)
@@ -6003,38 +6335,103 @@ def photo_list(request):
                 error = "対象写真を確認できません。"
 
     photos = []
+    visible_count = 0
+    candidate_cache = {}
     if permissions["view"]:
-        for photo in Photo.objects.select_related("recorder").prefetch_related(
+        source_photos = Photo.objects.select_related("recorder").prefetch_related(
             "facility_user_relations__facility_user"
-        ).order_by("-created_at", "-pk"):
-            tags = list(photo.facility_user_relations.all())
+        ).order_by("-created_at", "-pk")
+        for photo in source_photos:
+            tags = sorted(
+                photo.facility_user_relations.all(),
+                key=lambda relation: (
+                    relation.facility_user.name_kana,
+                    relation.facility_user.full_name,
+                    relation.facility_user_id,
+                    relation.pk,
+                ),
+            )
+            target_day = photo_target_date(captured_at=photo.captured_at, created_at=photo.created_at)
+            if selected_date is not None and target_day != selected_date:
+                continue
+            if tag_filter == "tagged" and not tags or tag_filter == "untagged" and tags:
+                continue
+            if search_query:
+                searchable = " ".join([photo.comment, *(tag.facility_user.full_name for tag in tags)])
+                if search_query.casefold() not in searchable.casefold():
+                    continue
+            visible_count += 1
+            if target_day not in candidate_cache:
+                candidate_cache[target_day] = photo_tag_candidates(target_day)
+            all_candidates = candidate_cache[target_day]
+            excluded_ids = {relation.facility_user_id for relation in tags}
+            candidate_users = [user for user in all_candidates if user.pk not in excluded_ids] if permissions["edit"] else []
+            has_published_no27 = NotebookPhotoRelation.objects.filter(
+                photo_id=photo.pk, publish_status=NotebookPhotoRelation.PublishStatus.PUBLISHED
+            ).exists()
+            tag_views = [{
+                "relation": relation,
+                "user": relation.facility_user,
+                "can_remove": permissions["edit"] and not has_published_no27,
+                "token": issue_photo_token(
+                    actor_id=request.user.pk, photo=photo, operation="tag_remove", tag_id=relation.pk
+                ) if permissions["edit"] and not has_published_no27 else None,
+            } for relation in tags]
+            per_photo_tag_form = PhotoTagForm(
+                target_date=target_day, exclude_ids=excluded_ids, candidate_users=candidate_users
+            ) if permissions["edit"] else None
             photos.append({
                 "record": photo,
+                "target_date": target_day,
+                "capture_time_known": photo.captured_at is not None,
+                "related_count": len(tag_views),
+                "preview_tags": tag_views[:2],
+                "tag_remainder_count": max(0, len(tag_views) - 2),
+                "can_remove_tags": any(tag["can_remove"] for tag in tag_views),
+                "has_published_no27": has_published_no27,
                 "image_url": reverse("photo-image", args=(photo.pk,)),
                 "comment_form": PhotoCommentForm(initial={"comment": photo.comment}),
+                "tag_form": per_photo_tag_form,
+                "candidate_count": len(candidate_users),
+                "can_add_tag": bool(candidate_users),
                 "comment_token": issue_photo_token(actor_id=request.user.pk, photo=photo, operation="comment")
                 if permissions["edit"] else None,
                 "tag_add_token": issue_photo_token(actor_id=request.user.pk, photo=photo, operation="tag_add")
                 if permissions["edit"] else None,
                 "delete_token": issue_photo_token(actor_id=request.user.pk, photo=photo, operation="delete")
                 if permissions["delete"] else None,
-                "tags": [{"relation": relation,
-                          "token": issue_photo_token(actor_id=request.user.pk, photo=photo,
-                                                     operation="tag_remove", tag_id=relation.pk)}
-                         for relation in tags] if permissions["edit"] else tags,
+                "tags": tag_views,
             })
 
+    open_create_modal = request.method == "POST" and request.POST.get("action") == "create" and bool(error or create_form.errors)
+    selected_photo_id = request.GET.get("photo")
+    if request.method == "POST" and request.POST.get("action") != "create":
+        selected_photo_id = request.POST.get("photo_id") or selected_photo_id
+    all_date_params = return_params.copy()
+    all_date_params["date"] = "all"
+    all_dates_url = request.path + "?" + all_date_params.urlencode()
     return render(request, "core/photo_list.html", {
         "permissions": permissions,
         "photos": photos,
+        "visible_count": visible_count,
+        "today": today,
+        "selected_date": raw_filter_date,
+        "search_query": search_query,
+        "tag_filter": tag_filter,
         "create_form": create_form,
-        "create_token": issue_photo_create_token(actor_id=request.user.pk) if permissions["create"] else None,
+        "create_token": create_token,
+        "alternate_token": alternate_token,
+        "fixed_user": fixed_user,
+        "bathing_record": bathing_record,
         "comment_form": comment_form,
-        "tag_form": tag_form,
         "delete_form": delete_form,
         "error": error,
         "message": message,
-        "selected_photo_id": request.GET.get("photo"),
+        "selected_photo_id": selected_photo_id,
+        "open_create_modal": open_create_modal,
+        "photo_target_date": form_target_date,
+        "return_to": return_to,
+        "all_dates_url": all_dates_url,
     })
 
 
@@ -6312,7 +6709,10 @@ def bath_record_detail(request, plan_id=None, record_id=None):
         except BathRecordError as exc:
             message = str(exc)
     if form is None and not record and permissions["create"]:
-        form = BathRecordForm()
+        form = BathRecordForm(initial={
+            "started_at": plan.bath_slot.start_time.strftime("%H:%M"),
+            "ended_at": plan.bath_slot.end_time.strftime("%H:%M"),
+        })
     if form is None and record and (permissions["edit"] or permissions["confirm"]):
         form = BathRecordForm(instance=record)
     if request.method == "GET" and not permissions["view"] and record:

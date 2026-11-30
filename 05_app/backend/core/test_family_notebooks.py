@@ -292,6 +292,73 @@ class FamilyNotebookTests(TestCase):
         self.assertNotContains(response, "内部の訂正理由")
         self.assertNotContains(response, "変更前")
 
+    def test_detail_uses_closed_independent_cards_for_public_snapshot(self):
+        day = timezone.localdate()
+        payload = self.empty_public_display(day)
+        payload["health_notes"] = [{"label": "特記事項", "text": "公開された健康メモ"}]
+        payload["meals"] = {"state": "menus", "items": [{
+            "state": "recorded", "meal_type": "昼食", "menu_content": "公開献立",
+            "main_portion": "完食", "side_portion": "8割", "notes": [],
+        }]}
+        payload["water"] = {"state": "recorded", "estimated_ml": 600, "unit": "mL", "notes": []}
+        payload["bath"] = {"state": "planned", "items": [{
+            "state": "recorded", "implementation_status": "実施", "not_performed_reason": "",
+            "skin_status": "確認済み", "notes": [],
+        }]}
+        payload["observations"] = [{"category": "活動", "content": "公開された活動観察"}]
+        payload["insights"] = [{"category": "その他", "content": "公開された気づき"}]
+        notebook = self.make_notebook(public_display=payload)
+        _photo, relation = self.make_photo(notebook)
+
+        response = self.client.get(f"/family/notebooks/{notebook.pk}/")
+        html = response.content.decode()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'href="/static/core/notebook/notebook-theme.css"')
+        self.assertContains(response, 'src="/static/core/notebook/icons/svg/health.svg"')
+        for card in ("health", "meal", "bath", "activity"):
+            self.assertIn(f'<details class="nb-card {card}">', html)
+        self.assertEqual(html.count("<details class=\"nb-card "), 4)
+        self.assertNotIn("<details class=\"nb-card health\" open", html)
+        self.assertIn("公開された健康メモ", html)
+        self.assertIn("公開献立", html)
+        self.assertIn("推定水分量：600 mL", html)
+        self.assertIn("公開された活動観察", html)
+        self.assertIn("公開された気づき", html)
+        self.assertIn(f"/family/notebook-photos/{relation.pk}/image/?notebook_id={notebook.pk}", html)
+        self.assertIn(f"/family/messages/new/?notebook_id={notebook.pk}", html)
+
+    def test_photo_section_is_omitted_when_there_are_no_public_photos(self):
+        notebook = self.make_notebook()
+
+        response = self.client.get(f"/family/notebooks/{notebook.pk}/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "今日のひとこま")
+        self.assertNotContains(response, "公開写真はありません")
+        self.assertNotContains(response, "nb-photo-list")
+
+    def test_detail_shows_all_published_photos_in_the_snapshot(self):
+        notebook = self.make_notebook()
+        first_photo, first_relation = self.make_photo(notebook, name="first.jpg")
+        second_photo, second_relation = self.make_photo(notebook, name="second.jpg")
+        event = OperationHistory.objects.get(
+            target_entity="No.26", target_record_id=str(notebook.pk),
+            change_details__source="共通連絡帳公開処理",
+        )
+        event.change_details["public_display"]["photos"] = [
+            {"relation_id": relation.pk, "photo_id": photo.pk,
+             "captured_at": photo.captured_at.isoformat()}
+            for relation, photo in ((first_relation, first_photo), (second_relation, second_photo))
+        ]
+        event.save(update_fields=("change_details",))
+
+        response = self.client.get(f"/family/notebooks/{notebook.pk}/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f"/family/notebook-photos/{first_relation.pk}/image/?notebook_id={notebook.pk}")
+        self.assertContains(response, f"/family/notebook-photos/{second_relation.pk}/image/?notebook_id={notebook.pk}")
+
     def test_other_users_notebook_id_is_not_found(self):
         other_user = self.make_facility_user(name="別対象")
         other = self.make_notebook(facility_user=other_user, body="他人の本文")

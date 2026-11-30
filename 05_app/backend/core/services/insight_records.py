@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from core.models import FacilityCalendar, FacilityUser, MealMenu, OperationHistory, OtherRecord, SystemSetting, SystemUser
 from core.services.facility_user_management import derive_facility_user_status
+from core.services.visit_schedule import derive_daily_visit
 from core.services.notebooks import lock_notebook_publication_day, require_notebook_delete_allowed
 from core.services.staff_permissions import has_staff_permission
 
@@ -132,10 +133,12 @@ def _history_cutoff(record_id):
     ).aggregate(value=Max("pk"))["value"] or 0
 
 
-def issue_insight_create_token(*, actor_id, facility_user_id, categories):
+def issue_insight_create_token(*, actor_id, facility_user_id, categories, target_date=None):
+    target_date = target_date or timezone.localdate()
     return signing.dumps({
         "actor_id": int(actor_id), "facility_user_id": int(facility_user_id),
-        "categories": list(categories), "operation": "create", "nonce": uuid4().hex,
+        "categories": list(categories), "target_date": target_date.isoformat(),
+        "operation": "create", "nonce": uuid4().hex,
     }, salt=INSIGHT_TOKEN_SALT)
 
 
@@ -159,7 +162,7 @@ def _decode(request, token, operation, record_id=None):
             raise signing.BadSignature("insight record mismatch")
         int(payload["nonce"], 16)
         if operation == "create":
-            if not isinstance(payload.get("categories"), list):
+            if not isinstance(payload.get("categories"), list) or not isinstance(payload.get("target_date"), str):
                 raise signing.BadSignature("invalid categories")
         elif int(payload["history_cutoff"]) < 0:
             raise signing.BadSignature("invalid history cutoff")
@@ -188,8 +191,12 @@ def _lock_and_get_record(payload):
     return record
 
 
-def create_insight(request, *, token, record_category, meal_menu_id, content):
+def create_insight(request, *, token, target_date=None, record_category, meal_menu_id, content):
     payload = _decode(request, token, "create")
+    today = timezone.localdate()
+    target_date = target_date or today
+    if target_date != today or payload.get("target_date") != today.isoformat():
+        raise InsightOperationError("新規登録は当日の来所予定者に限られます。")
     if (record_category not in OtherRecord.RecordCategory.values
             or record_category not in payload["categories"]
             or not isinstance(content, str) or not content.strip()):
@@ -213,12 +220,13 @@ def create_insight(request, *, token, record_category, meal_menu_id, content):
             if _nonce_seen(payload["nonce"]):
                 raise InsightOperationError("この記録操作はすでに処理されています。")
             facility_user = FacilityUser.objects.select_for_update().get(pk=payload["facility_user_id"])
-            today = timezone.localdate()
             if derive_facility_user_status(facility_user, today) != "利用中":
                 raise InsightOperationError("対象利用者は本日のNo.4利用可能期間外です。")
             if FacilityCalendar.objects.filter(
                     target_date=today, day_type=FacilityCalendar.DayType.CLOSED).exists():
                 raise InsightOperationError("施設が当日休業のため、記録を登録できません。")
+            if derive_daily_visit(facility_user, today).status not in {"基本利用", "追加利用"}:
+                raise InsightOperationError("対象利用者は本日の来所予定者ではありません。")
             menu = None
             if record_category == OtherRecord.RecordCategory.MEAL:
                 menu = MealMenu.objects.select_for_update().filter(pk=meal_menu_id).first()

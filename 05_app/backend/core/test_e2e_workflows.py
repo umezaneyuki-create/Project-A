@@ -87,6 +87,20 @@ class StaffFamilyNotebookE2ETests(TestCase):
             care_level=FacilityUser.CareLevel.CARE_1,
             start_date=self.target_date,
         )
+        from core.models import FacilityOperationVersion, WeeklyPlanVersion
+        FacilityOperationVersion.objects.create(
+            effective_date=self.target_date,
+            **{name: FacilityOperationVersion.DayValue.OPEN for name in
+               ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")},
+            holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_OPEN,
+        )
+        WeeklyPlanVersion.objects.create(
+            facility_user=self.facility_user, effective_date=self.target_date,
+            **{f"attendance_{day}": WeeklyPlanVersion.DayValue.YES for day in
+               ("sun", "mon", "tue", "wed", "thu", "fri", "sat")},
+            **{f"bathing_{day}": WeeklyPlanVersion.DayValue.NO for day in
+               ("sun", "mon", "tue", "wed", "thu", "fri", "sat")},
+        )
         self.family = SystemUser.objects.create_user(
             login_identifier="PA-FAM000000001",
             password=self.family_password,

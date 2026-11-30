@@ -2,151 +2,73 @@
 <!doctype html>
 <html lang="ja">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>活動観察記録 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0">
 </head>
-<body>
-  <main data-a1-voice-page="observation">
-    <p><a href="{% url 'today-facility-users' %}">本日の利用者へ戻る</a></p>
-    <h1>活動観察記録</h1>
-    {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}
-    {% if error %}<p role="alert">{{ error }}</p>{% endif %}
-
-    {% if permissions.view %}
-    <form method="get">
-      <label for="date">対象日</label>
-      <input id="date" name="date" type="date" value="{{ target_date|date:'Y-m-d' }}">
-      <button type="submit">表示</button>
-    </form>
-    {% endif %}
-
-    {% if permissions.create %}
-    <section aria-labelledby="create-title">
-      <h2 id="create-title">観察記録を追加</h2>
-      {% if not selected_parent and not parent_candidates %}
-      <p>対象の施設利用者と活動記録日を指定してください。過去の活動記録も選択できます。</p>
-      <form method="get">
-        {{ selection_form.as_p }}
-        <button type="submit">活動記録候補を表示</button>
-      </form>
-      {% endif %}
-
-      {% if parent_candidates or selected_parent %}
-        {% if confirmation %}
-        <h3>登録前の確認</h3>
-        <dl>
-          <dt>利用者名</dt><dd>{{ confirmation.parent.facility_user_name }}</dd>
-          <dt>対象日</dt><dd>{{ confirmation.parent.target_date|date:'Y-m-d' }}</dd>
-          <dt>活動名</dt><dd>{{ confirmation.parent.activity_name }}</dd>
-          <dt>予定／予定外</dt><dd>{{ confirmation.parent.activity_type }}</dd>
-          <dt>No.21登録日時</dt><dd>{{ confirmation.parent.registered_at|date:'Y-m-d H:i' }}</dd>
-          <dt>No.21記録ID</dt><dd>{{ confirmation.parent.id }}</dd>
-        </dl>
-        <p>表示した日時は活動記録の登録日時で、活動実施日時ではありません。</p>
-        <p>{{ confirmation.record_category }}：{{ confirmation.content }}</p>
-        <p>公開状態はNo.32の現在有効な公開初期値を適用します。作成時には変更できません。</p>
-        <form method="post">
-          {% csrf_token %}
-          <input type="hidden" name="action" value="confirm_create">
-          <input type="hidden" name="operation_token" value="{{ confirmation.token }}">
-          <button type="submit">この内容で登録する</button>
-        </form>
-        {% else %}
-        <form method="post">
-          {% csrf_token %}
-          <input type="hidden" name="action" value="prepare_create">
-          {% if selected_parent %}
-          <input type="hidden" name="activity_record_id" value="{{ selected_parent.id }}">
-          {% endif %}
-          {% if limited_selection %}
-          <input type="hidden" name="limited_facility_user_id" value="{{ limited_selection.facility_user_id }}">
-          <input type="hidden" name="limited_target_date" value="{{ limited_selection.target_date|date:'Y-m-d' }}">
-          {% endif %}
-          {% if parent_candidates %}
-          <fieldset>
-            <legend>対象の活動記録を1件選択</legend>
-            {% for parent in parent_candidates %}
-            <label>
-              <input type="radio" name="activity_record_id" value="{{ parent.id }}" required>
-              {{ parent.facility_user_name }} · {{ parent.target_date|date:'Y-m-d' }} · {{ parent.activity_name }} · {{ parent.activity_type }} ·
-              No.21登録日時 {{ parent.registered_at|date:'Y-m-d H:i' }} · No.21記録ID {{ parent.id }}
-            </label><br>
-            {% endfor %}
-          </fieldset>
-          <p>登録日時は活動実施日時を表しません。同じ活動の候補を識別できない場合はNo.21閲覧権限者へ確認してください。</p>
-          {% endif %}
-          {{ create_form.as_p }}
-          <p>公開状態は新規作成時にNo.32の有効値から自動設定します。</p>
-          <button type="submit">内容を確認する</button>
-        </form>
-        {% endif %}
-      {% endif %}
+<body class="activity-page activity-page--observation">
+  <header class="activity-header">
+    <a class="activity-back" href="{% url 'today-facility-users' %}"><img src="{% static 'core/staff-activity/icons/back.svg' %}" alt="">本日の利用者へ戻る</a>
+    <h1><img src="{% static 'core/staff-activity/icons/observation.svg' %}" alt="">活動観察記録</h1>
+  </header>
+  <main class="activity-shell" data-a1-voice-page="observation">
+    <section class="activity-toolbar">
+      {% if permissions.view %}<form method="get" class="activity-date-form"><label for="date"><img src="{% static 'core/staff-activity/icons/calendar.svg' %}" alt="">対象日</label><input id="date" name="date" type="date" value="{{ target_date|date:'Y-m-d' }}"><button class="activity-button activity-button--secondary">表示</button></form>{% endif %}
+      {% if permissions.create %}<button class="activity-button activity-button--primary" type="button" data-open-modal="observation-create-modal"><img src="{% static 'core/staff-activity/icons/plus.svg' %}" alt="">観察記録を追加</button>{% endif %}
     </section>
-    {% endif %}
+    {% if result_message %}<p class="activity-notice" role="status">{{ result_message }}</p>{% endif %}
+    {% if error %}<p class="activity-alert" role="alert">{{ error }}</p>{% endif %}
 
-    {% if permissions.view %}
-    <section aria-labelledby="observations-title">
-      <h2 id="observations-title">{{ target_date|date:'Y年n月j日' }}の活動観察記録</h2>
-      {% if observation_rows %}
-      <ul>
-        {% for row in observation_rows %}
-        <li>
-          <strong>{{ row.record.record_category }}</strong> · {{ row.record.content }} · {{ row.record.publish_status }} ·
-          No.21活動記録ID {{ row.record.activity_record_id }} · 記録職員 {{ row.record.recorder.full_name }} ·
-          作成 {{ row.record.created_at|date:'Y-m-d H:i' }}
-          {% if can_view_activity_records %}
-          · {{ row.record.activity_record.facility_user.full_name }} ·
-          {% if row.record.activity_record.activity_plan %}{{ row.record.activity_record.activity_plan.activity_master.activity_name }}{% else %}{{ row.record.activity_record.activity_master.activity_name }}{% endif %}
-          {% endif %}
-          {% if permissions.edit %}<a href="?record_id={{ row.record.pk }}&operation=edit">訂正</a>{% endif %}
-          {% if permissions.delete %}<a href="?record_id={{ row.record.pk }}&operation=delete">誤登録削除</a>{% endif %}
-          {% if permissions.publish %}
-          <form method="post" style="display:inline">
-            {% csrf_token %}
-            <input type="hidden" name="action" value="publish">
-            <input type="hidden" name="record_id" value="{{ row.record.pk }}">
-            <input type="hidden" name="operation_token" value="{{ row.publish_token }}">
-            {% if row.record.publish_status == '公開' %}
-            <input type="hidden" name="publish_status" value="非公開"><button type="submit">非公開にする</button>
-            {% else %}
-            <input type="hidden" name="publish_status" value="公開"><button type="submit">公開する</button>
+    {% if permissions.create and not confirmation and modal != 'edit' and modal != 'delete' and modal != 'publish' %}
+    <section class="activity-dialog" id="observation-create-modal" aria-labelledby="observation-create-title" data-open-on-load="{% if modal == 'create' %}true{% else %}false{% endif %}" hidden>
+      <div class="activity-dialog__backdrop" data-close-modal></div><div class="activity-dialog__panel" role="dialog" aria-modal="true" aria-labelledby="observation-create-title">
+        <button class="activity-dialog__close" type="button" aria-label="閉じる" data-close-modal><img src="{% static 'core/staff-activity/icons/close.svg' %}" alt=""></button>
+        <h2 id="observation-create-title"><img src="{% static 'core/staff-activity/icons/observation.svg' %}" alt="">観察記録を追加</h2>
+        {% if not selected_parent and not parent_candidates %}
+        <p class="activity-muted">利用者と対象日を選び、既存の活動記録から対象を指定してください。過去の活動も選べます。</p>
+        <form method="get" class="activity-form">{{ selection_form.as_p }}<div class="activity-actions"><button class="activity-button activity-button--primary">活動記録候補を表示</button><button type="button" class="activity-button activity-button--secondary" data-close-modal>閉じる</button></div></form>
+        {% endif %}
+        {% if parent_candidates or selected_parent %}
+          {% if confirmation %}
+          <h3 class="activity-subheading">登録前の確認</h3>
+          <dl class="activity-summary"><div><dt>利用者</dt><dd>{{ confirmation.parent.facility_user_name }}</dd></div><div><dt>対象日</dt><dd>{{ confirmation.parent.target_date|date:'Y年n月j日' }}</dd></div><div><dt>活動</dt><dd>{{ confirmation.parent.activity_name }}（{{ confirmation.parent.activity_type }}）</dd></div><div><dt>No.21登録日時</dt><dd>{{ confirmation.parent.registered_at|date:'Y-m-d H:i' }} <small>（活動記録の登録日時）</small></dd></div><div><dt>記録区分</dt><dd>{{ confirmation.record_category }}</dd></div><div><dt>記録内容</dt><dd>{{ confirmation.content }}</dd></div></dl>
+          <p class="activity-help">公開状態はNo.32の現在有効な初期値を保存時に適用します。</p>
+          <form method="post" class="activity-actions">{% csrf_token %}<input type="hidden" name="action" value="confirm_create"><input type="hidden" name="target_date" value="{{ confirmation.parent.target_date|date:'Y-m-d' }}"><input type="hidden" name="operation_token" value="{{ confirmation.token }}"><button class="activity-button activity-button--primary">この内容で登録する</button><a class="activity-button activity-button--secondary" href="?facility_user={{ limited_selection.facility_user_id }}&target_date={{ limited_selection.target_date|date:'Y-m-d' }}">戻って変更</a></form>
+          {% else %}
+          <form method="post" class="activity-form">{% csrf_token %}<input type="hidden" name="action" value="prepare_create"><input type="hidden" name="target_date" value="{{ limited_selection.target_date|date:'Y-m-d' }}">
+            {% if selected_parent %}<input type="hidden" name="activity_record_id" value="{{ selected_parent.id }}"><input type="hidden" name="target_date" value="{{ selected_parent.target_date|date:'Y-m-d' }}">
+              <dl class="activity-summary"><div><dt>利用者</dt><dd>{{ selected_parent.facility_user_name }}</dd></div><div><dt>対象日</dt><dd>{{ selected_parent.target_date|date:'Y年n月j日' }}</dd></div><div><dt>活動</dt><dd>{{ selected_parent.activity_name }}（{{ selected_parent.activity_type }}）</dd></div><div><dt>No.21登録日時</dt><dd>{{ selected_parent.registered_at|date:'Y-m-d H:i' }} <small>（活動記録の登録日時）</small></dd></div></dl>
             {% endif %}
+            {% if limited_selection %}<input type="hidden" name="limited_facility_user_id" value="{{ limited_selection.facility_user_id }}"><input type="hidden" name="limited_target_date" value="{{ limited_selection.target_date|date:'Y-m-d' }}">{% endif %}
+            {% if parent_candidates %}<fieldset class="activity-parent-options"><legend>対象の活動記録を1件選択</legend>{% for parent in parent_candidates %}<label><input type="radio" name="activity_record_id" value="{{ parent.id }}" required><span><b>{{ parent.facility_user_name }}</b><span>{{ parent.target_date|date:'Y-m-d' }} · {{ parent.activity_name }} · {{ parent.activity_type }}</span><small>No.21登録日時 {{ parent.registered_at|date:'Y-m-d H:i' }} · 記録ID {{ parent.id }}</small></span></label>{% endfor %}</fieldset><p class="activity-help">登録日時は活動実施日時を表しません。</p>{% endif %}
+            {% if create_form %}{{ create_form.non_field_errors }}{% for field in create_form %}<div class="activity-field activity-field--voice"><div class="activity-field__heading"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{% if field.name == 'content' %}<span class="activity-voice-slot"></span>{% endif %}</div>{{ field.errors }}{{ field }}</div>{% endfor %}{% endif %}
+            <p class="activity-help">公開状態は新規作成時にNo.32の有効な初期値から自動設定します。作成後の個別公開は閲覧・公開権限が必要です。</p><div class="activity-actions"><button class="activity-button activity-button--primary">内容を確認する</button><button type="button" class="activity-button activity-button--secondary" data-close-modal>閉じる</button></div>
           </form>
           {% endif %}
-        </li>
-        {% endfor %}
-      </ul>
-      {% else %}<p>この日の活動観察記録はありません。</p>{% endif %}
+        {% endif %}
+      </div>
     </section>
     {% endif %}
 
-    {% if selected_record and modal == 'edit' and permissions.edit %}
-    <section aria-labelledby="edit-title">
-      <h2 id="edit-title">活動観察記録の誤入力訂正</h2>
-      <p>No.22記録ID {{ selected_record.pk }}</p>
-      <form method="post">
-        {% csrf_token %}<input type="hidden" name="action" value="edit">
-        <input type="hidden" name="record_id" value="{{ selected_record.pk }}">
-        <input type="hidden" name="operation_token" value="{{ operation_token }}">
-        {{ edit_form.as_p }}<button type="submit">理由を付けて訂正する</button>
-      </form>
+    {% if confirmation %}
+    <section class="activity-dialog activity-dialog--open" aria-labelledby="observation-confirm-title"><div class="activity-dialog__backdrop"></div><div class="activity-dialog__panel" role="dialog" aria-modal="true" aria-labelledby="observation-confirm-title"><h2 id="observation-confirm-title"><img src="{% static 'core/staff-activity/icons/observation.svg' %}" alt="">登録前の確認</h2><dl class="activity-summary"><div><dt>利用者</dt><dd>{{ confirmation.parent.facility_user_name }}</dd></div><div><dt>対象日</dt><dd>{{ confirmation.parent.target_date|date:'Y年n月j日' }}</dd></div><div><dt>活動</dt><dd>{{ confirmation.parent.activity_name }}（{{ confirmation.parent.activity_type }}）</dd></div><div><dt>No.21登録日時</dt><dd>{{ confirmation.parent.registered_at|date:'Y-m-d H:i' }} <small>（活動記録の登録日時）</small></dd></div><div><dt>記録区分</dt><dd>{{ confirmation.record_category }}</dd></div><div><dt>記録内容</dt><dd>{{ confirmation.content }}</dd></div></dl><p class="activity-help">公開状態はNo.32の有効な初期値を保存時に適用します。</p><form method="post" class="activity-actions">{% csrf_token %}<input type="hidden" name="action" value="confirm_create"><input type="hidden" name="target_date" value="{{ confirmation.parent.target_date|date:'Y-m-d' }}"><input type="hidden" name="operation_token" value="{{ confirmation.token }}"><button class="activity-button activity-button--primary">この内容で登録する</button><a class="activity-button activity-button--secondary" href="?date={{ confirmation.parent.target_date|date:'Y-m-d' }}">戻る</a></form></div></section>
+    {% endif %}
+
+    {% if permissions.view %}
+    <section class="activity-record-section" aria-labelledby="observations-title"><div class="activity-section-heading"><h2 id="observations-title">{{ target_date|date:'Y年n月j日' }}の活動観察記録</h2><span>{{ observation_rows|length }}件</span></div>
+      {% if observation_rows %}<div class="activity-observation-list">
+      {% for row in observation_rows %}<article class="activity-observation-card"><div class="activity-observation-card__type"><img src="{% static 'core/staff-activity/icons/observation.svg' %}" alt=""><span>{{ row.record.record_category }}</span></div><div class="activity-observation-card__body"><p class="activity-observation-card__content">{{ row.record.content }}</p><dl><div><dt>公開状態</dt><dd><span class="activity-status {% if row.record.publish_status == '公開' %}activity-status--public{% endif %}">{{ row.record.publish_status }}</span></dd></div><div><dt>記録職員</dt><dd>{{ row.record.recorder.full_name }}</dd></div><div><dt>作成日時</dt><dd>{{ row.record.created_at|date:'Y-m-d H:i' }}</dd></div>{% if can_view_activity_records %}<div><dt>利用者・活動</dt><dd>{{ row.record.activity_record.facility_user.full_name }} · {% if row.record.activity_record.activity_plan %}{{ row.record.activity_record.activity_plan.activity_master.activity_name }}{% else %}{{ row.record.activity_record.activity_master.activity_name }}{% endif %}</dd></div>{% endif %}</dl></div><div class="activity-observation-card__actions">
+        {% if permissions.edit %}<a class="activity-button activity-button--small activity-button--secondary" href="?date={{ target_date|date:'Y-m-d' }}&record_id={{ row.record.pk }}&operation=edit">訂正</a>{% endif %}
+        {% if permissions.delete %}<a class="activity-button activity-button--small activity-button--danger" href="?date={{ target_date|date:'Y-m-d' }}&record_id={{ row.record.pk }}&operation=delete">削除</a>{% endif %}
+        {% if permissions.publish %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="publish"><input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="record_id" value="{{ row.record.pk }}"><input type="hidden" name="operation_token" value="{{ row.publish_token }}">{% if row.record.publish_status == '公開' %}<input type="hidden" name="publish_status" value="非公開"><button class="activity-button activity-button--small activity-button--secondary">非公開にする</button>{% else %}<input type="hidden" name="publish_status" value="公開"><button class="activity-button activity-button--small activity-button--secondary">公開する</button>{% endif %}</form>{% endif %}</div>
+      </article>{% endfor %}</div>{% else %}<div class="activity-empty">この日の活動観察記録はありません。</div>{% endif %}
     </section>
     {% endif %}
 
-    {% if selected_record and modal == 'delete' and permissions.delete %}
-    <section aria-labelledby="delete-title">
-      <h2 id="delete-title">活動観察記録の個別削除</h2>
-      <p>No.22記録ID {{ selected_record.pk }} · {{ selected_record.record_category }} · {{ selected_record.content }}</p>
-      <form method="post">
-        {% csrf_token %}<input type="hidden" name="action" value="delete">
-        <input type="hidden" name="record_id" value="{{ selected_record.pk }}">
-        <input type="hidden" name="operation_token" value="{{ operation_token }}">
-        {{ delete_form.as_p }}<button type="submit">この1件を削除する</button>
-      </form>
-    </section>
-    {% endif %}
+    {% if selected_record and modal == 'edit' and permissions.edit %}<section class="activity-dialog activity-dialog--open"><div class="activity-dialog__backdrop"></div><div class="activity-dialog__panel" role="dialog" aria-modal="true"><h2>活動観察記録を訂正</h2>{% if error %}<p class="activity-alert" role="alert">{{ error }}</p>{% endif %}<form method="post" class="activity-form">{% csrf_token %}<input type="hidden" name="action" value="edit"><input type="hidden" name="record_id" value="{{ selected_record.pk }}"><input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="operation_token" value="{{ operation_token }}">{% for field in edit_form %}<div class="activity-field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field.errors }}{{ field }}</div>{% endfor %}<div class="activity-actions"><button class="activity-button activity-button--primary">理由を付けて訂正</button><a class="activity-button activity-button--secondary" href="?date={{ target_date|date:'Y-m-d' }}">戻る</a></div></form></div></section>{% endif %}
+    {% if selected_record and modal == 'delete' and permissions.delete %}<section class="activity-dialog activity-dialog--open"><div class="activity-dialog__backdrop"></div><div class="activity-dialog__panel" role="dialog" aria-modal="true"><h2>活動観察記録を削除</h2>{% if error %}<p class="activity-alert" role="alert">{{ error }}</p>{% endif %}<form method="post" class="activity-form">{% csrf_token %}<input type="hidden" name="action" value="delete"><input type="hidden" name="record_id" value="{{ selected_record.pk }}"><input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="operation_token" value="{{ operation_token }}">{{ delete_form.as_p }}<div class="activity-actions"><button class="activity-button activity-button--danger">この1件を削除</button><a class="activity-button activity-button--secondary" href="?date={{ target_date|date:'Y-m-d' }}">戻る</a></div></form></div></section>{% endif %}
+    {% if selected_record and modal == 'publish' and permissions.publish %}<section class="activity-dialog activity-dialog--open"><div class="activity-dialog__backdrop"></div><div class="activity-dialog__panel" role="dialog" aria-modal="true"><h2>公開状態を変更</h2>{% if error %}<p class="activity-alert" role="alert">{{ error }}</p>{% endif %}<form method="post" class="activity-actions">{% csrf_token %}<input type="hidden" name="action" value="publish"><input type="hidden" name="record_id" value="{{ selected_record.pk }}"><input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="operation_token" value="{{ operation_token }}">{{ publication_form.as_p }}<button class="activity-button activity-button--primary">変更する</button></form></div></section>{% endif %}
   </main>
-  <script src="{% static 'core/a1_voice_input.js' %}"></script>
+  <script src="{% static 'core/a1_voice_input.js' %}"></script><script src="{% static 'core/staff-activity/staff-activity.js' %}?v=1.0" defer></script>
 </body>
 </html>
