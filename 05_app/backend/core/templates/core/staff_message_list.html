@@ -1,69 +1,174 @@
-<!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><title>家族連絡・メッセージ</title></head>
-<body>
-<main>
-  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-  <h1>家族連絡・メッセージ</h1>
-  <nav aria-label="メッセージ区分">
-    <a href="?tab=inbox">受信トレイ</a>
-    <a href="?tab=sent">送信済み</a>
-    <a href="?tab=drafts">下書き</a>
-  </nav>
-  {% if can_create %}<p><a href="{% url 'staff-message-new' %}">新しい連絡を作成</a></p>{% endif %}
-  <form method="get">
-    <input type="hidden" name="tab" value="{{ tab }}">
-    <label>対応状況・確認状態 <select name="status">
-      <option value="">すべて</option>
-      {% if tab == 'sent' %}<option value="未確認" {% if search_form.status.value == '未確認' %}selected{% endif %}>未確認</option><option value="確認済み" {% if search_form.status.value == '確認済み' %}selected{% endif %}>確認済み</option>
-      {% else %}<option value="未対応" {% if search_form.status.value == '未対応' %}selected{% endif %}>未対応</option><option value="対応中" {% if search_form.status.value == '対応中' %}selected{% endif %}>対応中</option><option value="対応済み" {% if search_form.status.value == '対応済み' %}selected{% endif %}>対応済み</option>{% endif %}
-    </select></label>
-    <label>送信者 <input name="sender" value="{{ search_form.sender.value|default:'' }}"></label>
-    <label>開始日 <input type="date" name="start_date" value="{{ search_form.start_date.value|date:'Y-m-d'|default:'' }}"></label>
-    <label>終了日 <input type="date" name="end_date" value="{{ search_form.end_date.value|date:'Y-m-d'|default:'' }}"></label>
-    <label>順序 <select name="ordering"><option value="newest">新しい順</option><option value="oldest" {% if search_form.ordering.value == 'oldest' %}selected{% endif %}>古い順</option></select></label>
-    <button type="submit">絞り込む</button>
-  </form>
-  {% if search_form.errors %}<p role="alert">検索条件を確認してください。</p>{% endif %}
-  <ul>
-  {% for row in rows %}
-    {% if tab == 'drafts' %}
-      <li>
-        {% if row.has_prior_success or row.recipient_count > 1 %}<a href="{% url 'staff-message-new' %}?draft={{ row.pk }}">{% if row.has_prior_success %}再送：{% endif %}{{ row.recipient_count }}名宛 — 一斉送信下書き</a>
-        {% else %}<a href="{% url 'staff-message-user-detail' row.recipients.all.0.facility_user_id %}?draft={{ row.pk }}&amp;return_to={{ return_to|urlencode }}">{{ row.recipients.all.0.facility_user.full_name }} 宛</a>{% endif %}
-        — {{ row.content|truncatechars:80 }}（{{ row.last_updated_at }}）
-        {% if can_delete and not row.has_prior_success %}
-          <form method="post" action="{% url 'staff-message-draft-delete' row.pk %}" class="draft-delete-form" onsubmit="return confirm('この下書きを削除しますか？');">
-            {% csrf_token %}<button type="submit">下書きを削除</button>
-          </form>
-        {% endif %}
-      </li>
-    {% else %}
-      <li>
-        {% if tab == 'sent' and row.is_broadcast %}
-          <button type="button" class="broadcast-open{% if row.has_unconfirmed %} has-unconfirmed{% endif %}" data-dialog="broadcast-{{ forloop.counter }}">{{ row.display_name }} — {{ row.sent_at }} — {{ row.content|truncatechars:100 }} — 確認済み {{ row.confirmed_count }}/{{ row.recipient_count }}</button>
-          <dialog id="broadcast-{{ forloop.counter }}" class="broadcast-detail">
-            <h2>一斉送信の詳細</h2><p>送信日時：{{ row.sent_at }}／送信者：{{ row.sender.full_name }}</p>
-            <p>確認済み {{ row.confirmed_count }}/{{ row.recipient_count }}</p>
-            {% if row.confirmed_messages %}<details><summary>確認済み（{{ row.confirmed_count }}名）</summary><ul>{% for item in row.confirmed_messages %}<li>{{ item.facility_user.full_name }} — {{ item.confirmed_at }}</li>{% endfor %}</ul></details>{% endif %}
-            {% if row.unconfirmed_messages %}<details><summary>未確認（{{ row.unconfirmed_count }}名）</summary><ul>{% for item in row.unconfirmed_messages %}<li>{{ item.facility_user.full_name }}</li>{% endfor %}</ul></details>{% endif %}
-            <h3>本文</h3><p>{{ row.content|linebreaksbr }}</p><button type="button" data-close-dialog>閉じる</button>
-          </dialog>
-        {% else %}
-          <a href="{% url 'staff-message-user-detail' row.facility_user_id %}?message={{ row.pk }}&amp;return_to={{ return_to|urlencode }}" data-restore-scroll>{{ row.facility_user.full_name }} — {{ row.sent_at }} — {{ row.content|truncatechars:100 }}</a>
-          {% if tab == 'inbox' %}<span>対応状況：{{ row.response_status }}</span>{% else %}<span>確認状態：{{ row.confirmation_status }}</span>{% endif %}
-        {% endif %}
-      </li>
+{% load static %}<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>家族連絡・メッセージ</title>
+  <link rel="stylesheet" href="{% static 'core/staff-notebook/staff-notebook-theme.css' %}">
+  <link rel="stylesheet" href="{% static 'core/staff-message/staff-message-theme.css' %}?v=1.3">
+</head>
+<body class="staff-notebook staff-message-page">
+  <header class="st-header sm-header">
+    <a class="st-back" href="{% url 'staff-home' %}" aria-label="職員ページへ戻る">
+      <img class="st-icon" src="{% static 'core/notebook/icons/svg/back.svg' %}" alt="" aria-hidden="true">
+    </a>
+    <div class="sm-heading">
+      <div class="sm-heading__title">
+        <img class="sm-title-icon" src="{% static 'core/staff-insight/icons/message.svg' %}" alt="" aria-hidden="true">
+        <h1>家族連絡・メッセージ</h1>
+      </div>
+      <p>ご家族から届いたメッセージを確認し、対応状況を管理できます。</p>
+    </div>
+    {% if can_create %}
+      <a class="sm-button sm-button--primary sm-header-action" href="{% url 'staff-message-new' %}">
+        <span class="sm-plus" aria-hidden="true">＋</span>新規連絡
+      </a>
     {% endif %}
-  {% empty %}<li>該当する記録はありません。</li>{% endfor %}
-  </ul>
-  <script>
-    (() => { const key = 'staff-message-list-scroll'; const saved = sessionStorage.getItem(key); if (saved) { sessionStorage.removeItem(key); window.scrollTo(0, Number(saved)); }
-      document.querySelectorAll('[data-restore-scroll]').forEach(link => link.addEventListener('click', () => sessionStorage.setItem(key, String(window.scrollY))));
-      document.querySelectorAll('.broadcast-open').forEach(button => button.addEventListener('click', () => document.getElementById(button.dataset.dialog).showModal()));
-      document.querySelectorAll('[data-close-dialog]').forEach(button => button.addEventListener('click', () => button.closest('dialog').close()));
-      document.querySelectorAll('.broadcast-detail details').forEach(detail => detail.addEventListener('toggle', () => { if (detail.open) detail.parentElement.querySelectorAll('details').forEach(other => { if (other !== detail) other.open = false; }); }));
-    })();
-    document.querySelectorAll('.has-unconfirmed').forEach(item => item.style.fontWeight = 'bold');
-  </script>
-</main>
-</body></html>
+  </header>
+
+  <main class="st-shell sm-shell">
+    {% if search_form.errors %}<div class="sm-alert" role="alert">検索条件を確認してください。{{ search_form.errors }}</div>{% endif %}
+    <nav class="sm-tabs" role="tablist" aria-label="メッセージ区分">
+      <a role="tab" class="sm-tab{% if tab == 'inbox' %} is-active{% endif %}" href="?tab=inbox&amp;facility_user_name={{ search_form.facility_user_name.value|default_if_none:''|urlencode }}&amp;start_date={{ search_form.start_date.value|default_if_none:''|urlencode }}&amp;end_date={{ search_form.end_date.value|default_if_none:''|urlencode }}&amp;ordering={{ search_form.ordering.value|default:'newest'|urlencode }}"{% if tab == 'inbox' %} aria-selected="true" aria-current="page"{% else %} aria-selected="false"{% endif %}>受信トレイ</a>
+      <a role="tab" class="sm-tab{% if tab == 'sent' %} is-active{% endif %}" href="?tab=sent&amp;facility_user_name={{ search_form.facility_user_name.value|default_if_none:''|urlencode }}&amp;start_date={{ search_form.start_date.value|default_if_none:''|urlencode }}&amp;end_date={{ search_form.end_date.value|default_if_none:''|urlencode }}&amp;ordering={{ search_form.ordering.value|default:'newest'|urlencode }}"{% if tab == 'sent' %} aria-selected="true" aria-current="page"{% else %} aria-selected="false"{% endif %}>送信済み</a>
+      <a role="tab" class="sm-tab{% if tab == 'drafts' %} is-active{% endif %}" href="?tab=drafts&amp;ordering={{ search_form.ordering.value|default:'newest'|urlencode }}"{% if tab == 'drafts' %} aria-selected="true" aria-current="page"{% else %} aria-selected="false"{% endif %}>下書き</a>
+    </nav>
+
+    <form class="sm-filters" method="get">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      {% if tab == 'inbox' %}
+        <fieldset class="sm-filter-status sm-filter-status--inbox">
+          <legend>対応状況</legend>
+          <label class="sm-chip"><input type="radio" name="status" value=""{% if not search_form.status.value %} checked{% endif %}><span>すべて</span></label>
+          <label class="sm-chip sm-chip--warm"><input type="radio" name="status" value="未対応"{% if search_form.status.value == '未対応' %} checked{% endif %}><span>未対応</span></label>
+          <label class="sm-chip sm-chip--blue"><input type="radio" name="status" value="対応中"{% if search_form.status.value == '対応中' %} checked{% endif %}><span>対応中</span></label>
+          <label class="sm-chip sm-chip--green"><input type="radio" name="status" value="対応済み"{% if search_form.status.value == '対応済み' %} checked{% endif %}><span>対応済み</span></label>
+        </fieldset>
+        <label class="sm-search-field"><span>利用者名</span><span class="sm-input-with-icon"><img src="{% static 'core/staff-insight/icons/search.svg' %}" alt="" aria-hidden="true"><input class="sm-search-input" type="search" name="facility_user_name" value="{{ search_form.facility_user_name.value|default_if_none:'' }}" placeholder="利用者名を入力"></span></label>
+        <label class="sm-search-field"><span>開始日</span><input type="date" name="start_date" value="{{ search_form.start_date.value|default_if_none:'' }}"></label>
+        <label class="sm-search-field"><span>終了日</span><input type="date" name="end_date" value="{{ search_form.end_date.value|default_if_none:'' }}"></label>
+        <label class="sm-search-field"><span>並び順</span><select name="ordering"><option value="newest"{% if search_form.ordering.value != 'oldest' %} selected{% endif %}>新しい順</option><option value="oldest"{% if search_form.ordering.value == 'oldest' %} selected{% endif %}>古い順</option></select></label>
+        <button class="sm-button sm-button--secondary sm-filter-submit" type="submit">絞り込む</button>
+      {% elif tab == 'sent' %}
+        <fieldset class="sm-filter-status">
+          <legend>確認状態</legend>
+          <label class="sm-chip"><input type="radio" name="status" value=""{% if not search_form.status.value %} checked{% endif %}><span>すべて</span></label>
+          <label class="sm-chip sm-chip--warm"><input type="radio" name="status" value="未確認"{% if search_form.status.value == '未確認' %} checked{% endif %}><span>未確認</span></label>
+          <label class="sm-chip sm-chip--green"><input type="radio" name="status" value="確認済み"{% if search_form.status.value == '確認済み' %} checked{% endif %}><span>確認済み</span></label>
+        </fieldset>
+        <label class="sm-search-field"><span>利用者名</span><span class="sm-input-with-icon"><img src="{% static 'core/staff-insight/icons/search.svg' %}" alt="" aria-hidden="true"><input class="sm-search-input" type="search" name="facility_user_name" value="{{ search_form.facility_user_name.value|default_if_none:'' }}" placeholder="利用者名を入力"></span></label>
+        <label class="sm-search-field"><span>開始日</span><input type="date" name="start_date" value="{{ search_form.start_date.value|default_if_none:'' }}"></label>
+        <label class="sm-search-field"><span>終了日</span><input type="date" name="end_date" value="{{ search_form.end_date.value|default_if_none:'' }}"></label>
+        <label class="sm-search-field"><span>並び順</span><select name="ordering"><option value="newest"{% if search_form.ordering.value != 'oldest' %} selected{% endif %}>新しい順</option><option value="oldest"{% if search_form.ordering.value == 'oldest' %} selected{% endif %}>古い順</option></select></label>
+        <button class="sm-button sm-button--secondary sm-filter-submit" type="submit">絞り込む</button>
+      {% else %}
+        <label class="sm-search-field sm-order-only"><span>並び順</span><select name="ordering"><option value="newest"{% if search_form.ordering.value != 'oldest' %} selected{% endif %}>新しい順</option><option value="oldest"{% if search_form.ordering.value == 'oldest' %} selected{% endif %}>古い順</option></select></label>
+        <button class="sm-button sm-button--secondary sm-filter-submit" type="submit">並び替える</button>
+      {% endif %}
+    </form>
+
+    {% if tab == 'inbox' %}
+      <section class="sm-list" aria-label="受信メッセージ一覧">
+        {% for row in rows %}
+          <article class="sm-message-row{% if row.response_status == '未対応' %} is-unhandled{% endif %}">
+            <div class="sm-row-meta">
+              <time datetime="{{ row.sent_at|date:'c' }}">{{ row.sent_at|date:"Y年n月j日 H:i" }}</time>
+              <span class="sm-state{% if row.response_status == '未対応' %} sm-state--warm{% elif row.response_status == '対応中' %} sm-state--blue{% else %} sm-state--green{% endif %}">{{ row.response_status }}</span>
+            </div>
+            <div class="sm-row-content">
+              <a class="sm-person-link" href="{% url 'staff-message-user-detail' row.facility_user_id %}?return_to={{ return_to|urlencode }}">{{ row.facility_user.full_name }}</a>
+              <a class="sm-preview-link" href="{% url 'staff-message-user-detail' row.facility_user_id %}?message={{ row.pk }}&amp;return_to={{ return_to|urlencode }}" aria-label="{{ row.facility_user.full_name }}さんからのメッセージを開く">{{ row.content|truncatechars:120 }}</a>
+            </div>
+          </article>
+        {% empty %}
+          <div class="sm-empty-state"><span class="sm-empty-icon" aria-hidden="true">✉</span><h2>条件に合う記録はありません</h2><p>検索条件や対応状況を変えてご確認ください。</p></div>
+        {% endfor %}
+      </section>
+    {% elif tab == 'sent' %}
+      <section class="sm-list" aria-label="送信済みメッセージ一覧">
+        {% for row in rows %}
+          <article class="sm-message-row{% if row.is_broadcast and row.has_unconfirmed %} is-unhandled{% endif %}">
+            <div class="sm-row-meta">
+              <time datetime="{{ row.sent_at|date:'c' }}">{{ row.sent_at|date:"Y年n月j日 H:i" }}</time>
+              {% if row.is_broadcast and row.has_unconfirmed %}
+                <span class="sm-state sm-state--warm">確認済み {{ row.confirmed_count }}/{{ row.recipient_count }}</span>
+              {% elif row.is_broadcast %}
+                <span class="sm-state sm-state--green">確認済み {{ row.confirmed_count }}/{{ row.recipient_count }}</span>
+              {% elif row.confirmation_status == '未確認' %}
+                <span class="sm-state sm-state--warm">未確認</span>
+              {% else %}
+                <span class="sm-state sm-state--green">確認済み</span>
+              {% endif %}
+            </div>
+            <div class="sm-row-content">
+              {% if row.is_broadcast %}
+                <span class="sm-person-link">{{ row.display_name }}</span>
+                <button class="sm-preview-link sm-broadcast-open" type="button" data-dialog="broadcast-{{ forloop.counter }}">{{ row.content|truncatechars:120 }} <span class="sm-chevron" aria-hidden="true">›</span></button>
+                <dialog class="sm-dialog" id="broadcast-{{ forloop.counter }}" aria-labelledby="broadcast-title-{{ forloop.counter }}">
+                  <div class="sm-dialog-header"><h2 id="broadcast-title-{{ forloop.counter }}">一斉送信の詳細</h2><p><span>送信日時</span><time datetime="{{ row.sent_at|date:'c' }}">{{ row.sent_at|date:"Y年n月j日 H:i" }}</time></p><p><span>送信者</span><strong>{{ row.sender.full_name }}</strong></p></div>
+                  <div class="sm-dialog-body">
+                    <div class="sm-message-body">{{ row.content|linebreaksbr }}</div>
+                    <div class="sm-recipient-groups">
+                      {% if row.confirmed_count %}<details class="sm-recipient-group sm-recipient-group--confirmed"><summary><span>確認済み</span><strong>{{ row.confirmed_count }}名</strong></summary><ul>{% for item in row.confirmed_messages %}<li>{{ item.facility_user.full_name }}<time datetime="{{ item.confirmed_at|date:'c' }}">{{ item.confirmed_at|date:"Y年n月j日 H:i" }}</time></li>{% endfor %}</ul></details>{% endif %}
+                      {% if row.unconfirmed_count %}<details class="sm-recipient-group sm-recipient-group--unconfirmed"><summary><span>未確認</span><strong>{{ row.unconfirmed_count }}名</strong></summary><ul>{% for item in row.unconfirmed_messages %}<li>{{ item.facility_user.full_name }}</li>{% endfor %}</ul></details>{% endif %}
+                    </div>
+                    <button type="button" class="sm-button sm-button--primary sm-dialog-close" data-close-dialog autofocus>閉じる</button>
+                  </div>
+                </dialog>
+              {% else %}
+                <span class="sm-person-link">{{ row.display_name }}</span>
+                <a class="sm-preview-link" href="{% url 'staff-message-user-detail' row.facility_user_id %}?message={{ row.messages.0.pk }}&amp;return_to={{ return_to|urlencode }}">{{ row.content|truncatechars:120 }} <span class="sm-chevron" aria-hidden="true">›</span></a>
+              {% endif %}
+            </div>
+          </article>
+        {% empty %}
+          <div class="sm-empty-state"><span class="sm-empty-icon" aria-hidden="true">✉</span><h2>条件に合う記録はありません</h2><p>確認状態や期間を変えてご確認ください。</p></div>
+        {% endfor %}
+      </section>
+      <script>
+        (() => {
+          let activeDialog = null;
+          document.querySelectorAll('.sm-broadcast-open').forEach(button => button.addEventListener('click', () => {
+            const dialog = document.getElementById(button.dataset.dialog);
+            activeDialog = button;
+            dialog.showModal();
+          }));
+          document.querySelectorAll('[data-close-dialog]').forEach(button => button.addEventListener('click', () => button.closest('dialog').close()));
+          document.querySelectorAll('.sm-dialog').forEach(dialog => {
+            dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+            dialog.addEventListener('close', () => { if (activeDialog) activeDialog.focus(); });
+            dialog.querySelectorAll('.sm-recipient-group').forEach(group => group.addEventListener('toggle', () => {
+              if (group.open) dialog.querySelectorAll('.sm-recipient-group').forEach(other => { if (other !== group) other.open = false; });
+            }));
+          });
+        })();
+      </script>
+    {% else %}
+      <section class="sm-list sm-draft-list" aria-label="下書き一覧">
+        {% for row in rows %}
+          {% with first_recipient=row.recipients.all|first %}
+            <article class="sm-draft-row">
+              <time class="sm-draft-time" datetime="{{ row.last_updated_at|date:'c' }}">最終更新 {{ row.last_updated_at|date:"Y年n月j日 H:i" }}</time>
+              <div class="sm-draft-main">
+                {% if row.has_prior_success or row.recipient_count > 1 %}
+                  <a class="sm-person-link" href="{% url 'staff-message-new' %}?draft={{ row.pk }}">{{ first_recipient.facility_user.full_name }}{% if row.recipient_count > 1 %} ほか{{ row.recipient_count|add:"-1" }}名{% endif %}{% if row.has_prior_success %}<span class="sm-state sm-state--blue">一部送信済み</span>{% endif %}</a>
+                {% else %}
+                  <a class="sm-person-link" href="{% url 'staff-message-user-detail' first_recipient.facility_user_id %}?draft={{ row.pk }}&amp;return_to={{ return_to|urlencode }}">{{ first_recipient.facility_user.full_name }}</a>
+                {% endif %}
+                <p class="sm-draft-preview">{{ row.content|default_if_none:""|truncatechars:100 }}</p>
+              </div>
+              {% if can_delete and not row.has_prior_success %}
+                <form method="post" action="{% url 'staff-message-draft-delete' row.pk %}" onsubmit="return confirm('この未送信下書きを削除しますか？');">
+                  {% csrf_token %}<button class="sm-button sm-button--danger" type="submit">下書きを削除</button>
+                </form>
+              {% endif %}
+            </article>
+          {% endwith %}
+        {% empty %}
+          <div class="sm-empty-state"><span class="sm-empty-icon" aria-hidden="true">✎</span><h2>下書きはありません</h2><p>新規連絡を作成すると、途中保存した内容がここに表示されます。</p>{% if can_create %}<a class="sm-button sm-button--secondary" href="{% url 'staff-message-new' %}"><span class="sm-plus" aria-hidden="true">＋</span>新規連絡を作成</a>{% endif %}</div>
+        {% endfor %}
+      </section>
+    {% endif %}
+  </main>
+</body>
+</html>

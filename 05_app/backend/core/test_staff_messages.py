@@ -111,6 +111,74 @@ class StaffMessageViewTests(TestCase):
         self.assertTrue(ContactMessage.objects.filter(pk=other.pk).exists())
         self.assertTrue(ContactMessageDraft.objects.filter(pk=own_draft.pk).exists())
 
+    def test_message_queue_visual_controls_match_tab_and_preserve_search_values(self):
+        self.incoming(body="A2-3表示確認")
+        response = self.client.get("/staff/messages/", {
+            "tab": "inbox", "status": "未対応", "facility_user_name": self.facility_user.full_name,
+            "ordering": "oldest",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "core/staff-message/staff-message-theme.css?v=1.3")
+        self.assertContains(response, 'class="sm-search-input"')
+        self.assertContains(response, 'class="sm-tab is-active"')
+        self.assertContains(response, 'aria-current="page"')
+        self.assertContains(response, 'name="facility_user_name" value="%s"' % self.facility_user.full_name)
+        self.assertContains(response, "利用者名を入力")
+        self.assertContains(response, "sm-filter-status--inbox")
+        self.assertContains(response, "A2-3表示確認")
+        self.assertContains(response, "sm-message-row is-unhandled")
+        self.assertContains(response, "sm-state--warm")
+
+    def test_empty_draft_queue_shows_specific_empty_state_and_only_effective_filter(self):
+        response = self.client.get("/staff/messages/?tab=drafts")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "下書きはありません")
+        self.assertContains(response, 'name="ordering"')
+        self.assertNotContains(response, 'name="facility_user_name"')
+        self.assertNotContains(response, 'name="start_date"')
+        self.assertNotContains(response, 'name="end_date"')
+
+    def test_recipient_picker_has_fixed_selection_bar_and_disables_zero_recipient_submit(self):
+        response = self.client.get("/staff/messages/new/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "core/staff-message/staff-message-theme.css?v=1.3")
+        self.assertContains(response, 'class="sm-search-input"')
+        self.assertContains(response, 'class="sm-recipient-bar"')
+        self.assertContains(response, 'id="selected-count"')
+        self.assertContains(response, 'id="create-selected" disabled')
+
+    def test_inbox_search_uses_target_user_name_not_family_sender_name(self):
+        terada = self.make_facility_user("寺田デモ子")
+        family = self.make_family(terada, "PA-25FAMILY0003")
+        ContactMessage.objects.create(
+            facility_user=terada, sender=family,
+            message_type=ContactMessage.MessageType.GENERAL, content="寺田向けの連絡",
+            response_status=ContactMessage.ResponseStatus.UNHANDLED,
+            confirmation_status=None, confirmed_at=None, sent_at=timezone.now(),
+        )
+
+        response = self.client.get("/staff/messages/", {
+            "tab": "inbox", "facility_user_name": "寺田",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "寺田向けの連絡")
+        self.assertContains(response, "寺田デモ子")
+
+        sender_match = self.client.get("/staff/messages/", {
+            "tab": "inbox", "facility_user_name": family.full_name,
+        })
+        self.assertEqual(sender_match.status_code, 200)
+        self.assertNotContains(sender_match, "寺田向けの連絡")
+
+    def test_inbox_user_name_search_keeps_empty_state_when_no_recipient_matches(self):
+        self.incoming(body="別名の連絡")
+        response = self.client.get("/staff/messages/", {
+            "tab": "inbox", "facility_user_name": "該当なし",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "条件に合う記録はありません")
+        self.assertNotContains(response, "別名の連絡")
+
     def test_new_multiple_recipient_flow_autosaves_sends_and_groups_sent_list(self):
         response = self.client.post("/staff/messages/new/", {
             "action": "create_draft", "facility_user_ids": [str(self.facility_user.pk),
@@ -149,6 +217,8 @@ class StaffMessageViewTests(TestCase):
         self.assertContains(response, "ほか1名")
         self.assertContains(response, "確認済み 0/2")
         self.assertContains(response, "一斉送信の詳細")
+        self.assertContains(response, 'data-dialog="broadcast-1"')
+        self.assertContains(response, 'class="sm-recipient-group sm-recipient-group--unconfirmed"')
         family_client = Client()
         self.assertEqual(family_client.post("/family/login/", {
             "login_identifier": self.family.login_identifier, "password": PASSWORD,
@@ -380,9 +450,11 @@ class StaffMessageViewTests(TestCase):
 
     def test_user_history_back_link_preserves_safe_list_filters(self):
         self.incoming(body="検索条件引継ぎ確認")
+        today = timezone.localdate()
+        month_start = today.replace(day=1)
         queue = self.client.get("/staff/messages/", {
-            "tab": "inbox", "status": "未対応", "sender": "架空家族",
-            "start_date": "2026-11-01", "end_date": "2026-11-30", "ordering": "oldest",
+            "tab": "inbox", "status": "未対応", "facility_user_name": self.facility_user.full_name,
+            "start_date": month_start.isoformat(), "end_date": today.isoformat(), "ordering": "oldest",
         })
         self.assertEqual(queue.status_code, 200)
         self.assertContains(queue, "検索条件引継ぎ確認")
@@ -474,7 +546,7 @@ class StaffMessageViewTests(TestCase):
             type("Request", (), {"user": self.staff})(), content="返信本文",
             facility_user_id=self.facility_user.pk, reply_to_message_id=source.pk,
         )
-        return_to = "/staff/messages/?tab=inbox&sender=架空家族&ordering=oldest"
+        return_to = "/staff/messages/?tab=inbox&facility_user_name=対象利用者&ordering=oldest"
         response = self.client.post(f"/staff/messages/users/{self.facility_user.pk}/?draft={draft.pk}", {
             "action": "review", "draft_id": draft.pk, "facility_user_id": self.facility_user.pk,
             "content": "返信本文", "return_to": return_to,
@@ -488,7 +560,7 @@ class StaffMessageViewTests(TestCase):
             "return_to": return_to,
         })
         self.assertEqual(response.status_code, 302)
-        self.assertEqual(response["Location"], "/staff/messages/?tab=inbox&sender=%E6%9E%B6%E7%A9%BA%E5%AE%B6%E6%97%8F&ordering=oldest")
+        self.assertEqual(response["Location"], "/staff/messages/?tab=inbox&facility_user_name=%E5%AF%BE%E8%B1%A1%E5%88%A9%E7%94%A8%E8%80%85&ordering=oldest")
         source.refresh_from_db()
         reply = ContactMessage.objects.get(sender=self.staff)
         self.assertEqual(source.response_status, ContactMessage.ResponseStatus.COMPLETED)

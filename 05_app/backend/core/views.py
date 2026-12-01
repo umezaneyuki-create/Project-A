@@ -1208,7 +1208,7 @@ def _staff_message_filter(request):
     return form, {
         "tab": tab,
         "status": status,
-        "sender": values.get("sender") or None,
+        "facility_user_name": values.get("facility_user_name") or None,
         "start_date": values.get("start_date"),
         "end_date": values.get("end_date"),
         "ordering": values.get("ordering") or "newest",
@@ -1226,7 +1226,7 @@ def _staff_message_return_to(value, default="/staff/messages/"):
     except ValueError:
         return default
 
-    allowed = {"tab", "status", "sender", "start_date", "end_date", "ordering"}
+    allowed = {"tab", "status", "facility_user_name", "start_date", "end_date", "ordering"}
     values = {}
     for key, item in pairs:
         if key not in allowed or key in values:
@@ -1246,9 +1246,9 @@ def _staff_message_return_to(value, default="/staff/messages/"):
     }
     if status in permitted_statuses[effective_tab] and status:
         safe_values["status"] = status
-    sender = values.get("sender", "").strip()
-    if sender and len(sender) <= 200 and not any(ord(char) < 32 for char in sender):
-        safe_values["sender"] = sender
+    facility_user_name = values.get("facility_user_name", "").strip()
+    if facility_user_name and len(facility_user_name) <= 200 and not any(ord(char) < 32 for char in facility_user_name):
+        safe_values["facility_user_name"] = facility_user_name
     for key in ("start_date", "end_date"):
         raw_date = values.get(key, "")
         if raw_date:

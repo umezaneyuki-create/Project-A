@@ -565,7 +565,7 @@ def send_message_draft_batch(request, draft_id, *, submitted_content):
         raise ContactMessageError("一斉送信を確定できませんでした。下書きは保持されています。") from exc
 
 
-def list_staff_message_queue(request, *, tab="inbox", status=None, sender=None,
+def list_staff_message_queue(request, *, tab="inbox", status=None, facility_user_name=None,
                              start_date=None, end_date=None, ordering="newest"):
     """List the authorized single-recipient staff queue without mutating No.28."""
     actor = _current_actor(request, "view")
@@ -622,7 +622,9 @@ def list_staff_message_queue(request, *, tab="inbox", status=None, sender=None,
                 continue
             if status == "確認済み" and entry.has_unconfirmed:
                 continue
-            if sender and sender.casefold() not in entry.sender.full_name.casefold():
+            if facility_user_name and not any(
+                    facility_user_name.casefold() in message.facility_user.full_name.casefold()
+                    for message in messages):
                 continue
             local_sent_at = timezone.localtime(entry.sent_at)
             if start_date is not None and local_sent_at.date() < start_date:
@@ -632,8 +634,8 @@ def list_staff_message_queue(request, *, tab="inbox", status=None, sender=None,
             sent_items.append(entry)
         sent_items.sort(key=lambda item: (item.sent_at, item.messages[0].pk), reverse=ordering != "oldest")
         return actor, sent_items
-    if sender:
-        rows = rows.filter(sender__full_name__icontains=sender)
+    if facility_user_name:
+        rows = rows.filter(facility_user__full_name__icontains=facility_user_name)
     if start_date is not None:
         rows = rows.filter(sent_at__date__gte=start_date)
     if end_date is not None:

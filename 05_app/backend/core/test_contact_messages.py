@@ -145,6 +145,81 @@ class ContactMessageServiceTests(ContactMessageTestSupport, TestCase):
         self.other_family = self.make_family(self.other_no4, suffix=2)
         self.staff = SystemUser.objects.get(login_identifier="PA-STF000000090")
 
+    def test_staff_inbox_search_matches_target_user_name_not_family_name(self):
+        message = ContactMessage.objects.create(
+            facility_user=self.family_no4, sender=self.family,
+            message_type=ContactMessage.MessageType.GENERAL, content="受信検索対象",
+            response_status=ContactMessage.ResponseStatus.UNHANDLED,
+            confirmation_status=None, confirmed_at=None, sent_at=timezone.now(),
+        )
+        request = self.request_for(self.staff)
+
+        _actor, matches = list_staff_message_queue(
+            request, tab="inbox", facility_user_name="利用者1",
+        )
+        self.assertEqual(list(matches), [message])
+        _actor, sender_only = list_staff_message_queue(
+            request, tab="inbox", facility_user_name=self.family.full_name,
+        )
+        self.assertEqual(list(sender_only), [])
+        _actor, no_filter = list_staff_message_queue(request, tab="inbox", facility_user_name="")
+        self.assertEqual(list(no_filter), [message])
+
+    def test_staff_sent_single_search_matches_target_user_name(self):
+        sent = ContactMessage.objects.create(
+            facility_user=self.family_no4, sender=self.staff,
+            message_type=ContactMessage.MessageType.GENERAL, content="個別送信",
+            response_status=None, confirmation_status=ContactMessage.ConfirmationStatus.UNCONFIRMED,
+            confirmed_at=None, sent_at=timezone.now(),
+        )
+        _actor, matches = list_staff_message_queue(
+            self.request_for(self.staff), tab="sent", facility_user_name="利用者1",
+        )
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0].messages, [sent])
+        _actor, no_sender_match = list_staff_message_queue(
+            self.request_for(self.staff), tab="sent", facility_user_name="架空職員",
+        )
+        self.assertEqual(no_sender_match, [])
+
+    def test_broadcast_search_uses_all_successful_recipient_names_and_keeps_group_totals(self):
+        second_user = self.make_facility_user(3)
+        third_user = self.make_facility_user(4)
+        now = timezone.now()
+        group_id = "a23-search-broadcast-group"
+        first = ContactMessage.objects.create(
+            facility_user=self.family_no4, sender=self.staff,
+            message_type=ContactMessage.MessageType.GENERAL, content="同じ一斉送信",
+            response_status=None, confirmation_status=ContactMessage.ConfirmationStatus.CONFIRMED,
+            confirmed_at=now, sent_at=now, broadcast_group_id=group_id,
+        )
+        second = ContactMessage.objects.create(
+            facility_user=second_user, sender=self.staff,
+            message_type=ContactMessage.MessageType.GENERAL, content="同じ一斉送信",
+            response_status=None, confirmation_status=ContactMessage.ConfirmationStatus.UNCONFIRMED,
+            confirmed_at=None, sent_at=now, broadcast_group_id=group_id,
+        )
+
+        _actor, matches = list_staff_message_queue(
+            self.request_for(self.staff), tab="sent", status="未確認",
+            facility_user_name="利用者3",
+        )
+        self.assertEqual(len(matches), 1)
+        row = matches[0]
+        self.assertTrue(row.is_broadcast)
+        self.assertEqual(row.facility_user.full_name, self.family_no4.full_name)
+        self.assertEqual(row.display_name, f"{self.family_no4.full_name} ほか1名")
+        self.assertEqual(row.messages, [first, second])
+        self.assertEqual(row.recipient_count, 2)
+        self.assertEqual(row.confirmed_count, 1)
+        self.assertEqual(row.unconfirmed_count, 1)
+        self.assertEqual([item.facility_user_id for item in row.unconfirmed_messages], [second_user.pk])
+
+        _actor, failed_or_unsent_only = list_staff_message_queue(
+            self.request_for(self.staff), tab="sent", facility_user_name=third_user.full_name,
+        )
+        self.assertEqual(failed_or_unsent_only, [])
+
     def test_family_can_explicitly_save_reopen_edit_and_delete_own_empty_draft(self):
         request = self.request_for(self.family)
         draft = create_message_draft(request, content="", facility_user_id=self.family_no4.pk)

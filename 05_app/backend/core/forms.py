@@ -52,7 +52,7 @@ class StaffMessageSearchForm(forms.Form):
         ("inbox", "受信トレイ"), ("sent", "送信済み"), ("drafts", "下書き"),
     ), required=False)
     status = forms.CharField(required=False, strip=True)
-    sender = forms.CharField(required=False, strip=True)
+    facility_user_name = forms.CharField(required=False, strip=True, label="利用者名")
     start_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",))
     end_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",))
     ordering = forms.ChoiceField(choices=(("newest", "新しい順"), ("oldest", "古い順")), required=False)

@@ -458,7 +458,26 @@ class NotebookAIDraftTests(TransactionTestCase):
         self.assertIsNotNone(notebook.confirmed_at)
 
     @staticmethod
-    def _one_shot_ledger():
+    def _one_shot_test_dates():
+        return (
+            datetime(2026, 11, 30, 12, tzinfo=dt_timezone.utc),
+            datetime(2026, 12, 1, 12, tzinfo=dt_timezone.utc),
+            datetime(2027, 1, 1, 12, tzinfo=dt_timezone.utc),
+        )
+
+    @staticmethod
+    def _frozen_datetime(now):
+        class FrozenDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                if tz is None:
+                    return now.replace(tzinfo=None)
+                return now.astimezone(tz)
+
+        return FrozenDateTime
+
+    @staticmethod
+    def _one_shot_ledger(*, month_utc):
         rows = [
             {"fixture_id": "MM-AI-01", "attempt_kind": "initial", "model": "gpt-6-luna",
              "status": "unknown_spend", "provisional_reserved_usd": "0.022726"},
@@ -472,26 +491,32 @@ class NotebookAIDraftTests(TransactionTestCase):
              "model": "gpt-6-luna", "status": "unknown_spend", "provisional_reserved_usd": "0.022726"},
         ]
         return {
-            "month_utc": "2026-11", "request_count": 4, "estimated_usd": "0.000319",
+            "month_utc": month_utc, "request_count": 4, "estimated_usd": "0.000319",
             "estimated_since_dashboard_check_usd": "0", "dashboard_baseline_usd": "0.000319",
             "provisional_reserved_usd_total": "0.068178", "unknown_spend": True,
             "limited_exception_request_count": 2, "request_records": rows,
         }
 
-    def _run_one_shot(self, *, approval_id, path, api_side_effect=None):
-        target_date = date(2026, 11, 20)
+    def _run_one_shot(self, *, approval_id, path, now, api_side_effect=None):
+        target_date = now.date()
         self.target_date = target_date
         self._health()
-        now = datetime.now(dt_timezone.utc)
         context = {
             "approval_id": approval_id, "approved_project_id": "proj-test",
             "platform_mtd_usd": "0.00", "usage_checked_at": now.isoformat(),
             "hard_limit_verified": True, "model_access_verified": True,
             "model": "gpt-6-luna", "target_date": target_date.isoformat(),
         }
-        Path(path).write_text(json.dumps(self._one_shot_ledger()), encoding="utf-8")
+        month_utc = now.strftime("%Y-%m")
+        ledger = self._one_shot_ledger(month_utc=month_utc)
+        self.assertEqual(month_utc, context["usage_checked_at"][:7])
+        self.assertEqual(month_utc, ledger["month_utc"])
+        Path(path).write_text(json.dumps(ledger), encoding="utf-8")
+        frozen_datetime = self._frozen_datetime(now)
         with patch.dict(os.environ, {"OPENAI_PROJECT_ID": "proj-test"}), \
                 patch("core.services.notebook_ai._notebook_ledger_path", return_value=Path(path)), \
+                patch("core.services.notebook_ai.datetime", frozen_datetime), \
+                patch("core.services.ai_api_guard.datetime", frozen_datetime), \
                 patch("core.services.notebook_ai.urlopen", side_effect=api_side_effect or
                       [self._api_response("単件検証の下書き")]) as opener:
             result = generate_notebook_draft_once(
@@ -500,51 +525,88 @@ class NotebookAIDraftTests(TransactionTestCase):
         return result, opener
 
     def test_t07_one_shot_creates_private_draft_audit_and_cost_record(self):
-        with tempfile.TemporaryDirectory() as directory:
-            ledger_path = os.path.join(directory, "usage-2026-11.json")
-            notebook, opener = self._run_one_shot(
-                approval_id="DEC213-TEST-T07-0001", path=ledger_path,
-            )
-            self.assertEqual(1, opener.call_count)
-            self.assertEqual(Notebook.Status.DRAFT, notebook.notebook_status)
-            self.assertTrue(OperationHistory.objects.filter(
-                target_entity="No.26", target_record_id=notebook.pk,
-            ).exists())
-            ledger = json.loads(Path(ledger_path).read_text(encoding="utf-8"))
-            self.assertTrue(ledger["unknown_spend"])
-            self.assertEqual(5, ledger["request_count"])
-            self.assertEqual("created_private_draft", ledger["request_records"][-1]["db_outcome"])
+        for now in self._one_shot_test_dates():
+            with self.subTest(now=now.isoformat()), tempfile.TemporaryDirectory() as directory:
+                ledger_path = os.path.join(directory, f"usage-{now:%Y-%m}.json")
+                notebook, opener = self._run_one_shot(
+                    approval_id="DEC213-TEST-T07-0001", path=ledger_path, now=now,
+                )
+                self.assertEqual(1, opener.call_count)
+                self.assertEqual(Notebook.Status.DRAFT, notebook.notebook_status)
+                self.assertTrue(OperationHistory.objects.filter(
+                    target_entity="No.26", target_record_id=notebook.pk,
+                ).exists())
+                ledger = json.loads(Path(ledger_path).read_text(encoding="utf-8"))
+                self.assertTrue(ledger["unknown_spend"])
+                self.assertEqual(5, ledger["request_count"])
+                self.assertEqual("created_private_draft", ledger["request_records"][-1]["db_outcome"])
 
     def test_t09_api_cost_is_retained_and_atomic_db_failure_creates_no_partial_notebook(self):
+        for now in self._one_shot_test_dates():
+            with self.subTest(now=now.isoformat()), tempfile.TemporaryDirectory() as directory:
+                target_date = now.date()
+                self.target_date = target_date
+                self._health()
+                context = {
+                    "approval_id": "DEC213-TEST-T09-0001", "approved_project_id": "proj-test",
+                    "platform_mtd_usd": "0.00", "usage_checked_at": now.isoformat(),
+                    "hard_limit_verified": True, "model_access_verified": True,
+                    "model": "gpt-6-luna", "target_date": target_date.isoformat(),
+                }
+                month_utc = now.strftime("%Y-%m")
+                ledger_path = os.path.join(directory, f"usage-{month_utc}.json")
+                ledger = self._one_shot_ledger(month_utc=month_utc)
+                self.assertEqual(month_utc, context["usage_checked_at"][:7])
+                self.assertEqual(month_utc, ledger["month_utc"])
+                Path(ledger_path).write_text(json.dumps(ledger), encoding="utf-8")
+                frozen_datetime = self._frozen_datetime(now)
+                with patch.dict(os.environ, {"OPENAI_PROJECT_ID": "proj-test"}), \
+                        patch("core.services.notebook_ai._notebook_ledger_path", return_value=Path(ledger_path)), \
+                        patch("core.services.notebook_ai.datetime", frozen_datetime), \
+                        patch("core.services.ai_api_guard.datetime", frozen_datetime), \
+                        patch("core.services.notebook_ai.urlopen", return_value=self._api_response("単件検証")) as opener, \
+                        patch("core.services.notebooks._history", side_effect=DatabaseError("simulated audit failure")):
+                    with self.assertRaises(NotebookAIGenerationError):
+                        generate_notebook_draft_once(
+                            self.request, facility_user_id=self.user.pk, target_date=target_date, context=context,
+                        )
+                self.assertEqual(1, opener.call_count)
+                self.assertFalse(Notebook.objects.filter(facility_user=self.user, target_date=target_date).exists())
+                self.assertFalse(OperationHistory.objects.filter(target_entity="No.26").exists())
+                ledger = json.loads(Path(ledger_path).read_text(encoding="utf-8"))
+                row = ledger["request_records"][-1]
+                self.assertEqual("completed", row["status"])
+                self.assertIn("actual_usd", row)
+                self.assertEqual("failed_or_not_saved", row["db_outcome"])
+
+    def test_one_shot_rejects_mismatched_ledger_month_before_api_call(self):
+        now = datetime(2027, 1, 1, 12, tzinfo=dt_timezone.utc)
+        target_date = now.date()
+        self.target_date = target_date
+        self._health()
+        context = {
+            "approval_id": "DEC213-TEST-MONTH-MISMATCH", "approved_project_id": "proj-test",
+            "platform_mtd_usd": "0.00", "usage_checked_at": now.isoformat(),
+            "hard_limit_verified": True, "model_access_verified": True,
+            "model": "gpt-6-luna", "target_date": target_date.isoformat(),
+        }
         with tempfile.TemporaryDirectory() as directory:
-            ledger_path = os.path.join(directory, "usage-2026-11.json")
-            target_date = date(2026, 11, 20)
-            self.target_date = target_date
-            self._health()
-            now = datetime.now(dt_timezone.utc)
-            context = {
-                "approval_id": "DEC213-TEST-T09-0001", "approved_project_id": "proj-test",
-                "platform_mtd_usd": "0.00", "usage_checked_at": now.isoformat(),
-                "hard_limit_verified": True, "model_access_verified": True,
-                "model": "gpt-6-luna", "target_date": target_date.isoformat(),
-            }
-            Path(ledger_path).write_text(json.dumps(self._one_shot_ledger()), encoding="utf-8")
+            ledger_path = Path(directory) / "usage-2026-12.json"
+            ledger = self._one_shot_ledger(month_utc="2026-12")
+            original_ledger = json.loads(json.dumps(ledger))
+            ledger_path.write_text(json.dumps(ledger), encoding="utf-8")
+            frozen_datetime = self._frozen_datetime(now)
             with patch.dict(os.environ, {"OPENAI_PROJECT_ID": "proj-test"}), \
-                    patch("core.services.notebook_ai._notebook_ledger_path", return_value=Path(ledger_path)), \
-                    patch("core.services.notebook_ai.urlopen", return_value=self._api_response("単件検証")) as opener, \
-                    patch("core.services.notebooks._history", side_effect=DatabaseError("simulated audit failure")):
+                    patch("core.services.notebook_ai._notebook_ledger_path", return_value=ledger_path), \
+                    patch("core.services.notebook_ai.datetime", frozen_datetime), \
+                    patch("core.services.ai_api_guard.datetime", frozen_datetime), \
+                    patch("core.services.notebook_ai.urlopen") as opener:
                 with self.assertRaises(NotebookAIGenerationError):
                     generate_notebook_draft_once(
                         self.request, facility_user_id=self.user.pk, target_date=target_date, context=context,
                     )
-            self.assertEqual(1, opener.call_count)
-            self.assertFalse(Notebook.objects.filter(facility_user=self.user, target_date=target_date).exists())
-            self.assertFalse(OperationHistory.objects.filter(target_entity="No.26").exists())
-            ledger = json.loads(Path(ledger_path).read_text(encoding="utf-8"))
-            row = ledger["request_records"][-1]
-            self.assertEqual("completed", row["status"])
-            self.assertIn("actual_usd", row)
-            self.assertEqual("failed_or_not_saved", row["db_outcome"])
+            opener.assert_not_called()
+            self.assertEqual(original_ledger, json.loads(ledger_path.read_text(encoding="utf-8")))
 
 
 class NotebookAIRedirectTransportTests(__import__("unittest").TestCase):

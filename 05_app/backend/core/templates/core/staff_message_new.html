@@ -1,129 +1,172 @@
-<!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><title>新しい連絡</title></head><body>
-<main>
-  <p><a href="{% url 'staff-message-list' %}">メッセージ一覧へ戻る</a></p>
-  <h1>新しい連絡</h1>
-  {% if send_result %}
-    <section aria-live="polite">
-      <h2>送信結果</h2>
-      <p>送信成功 {{ send_result.succeeded|length }}件{% if send_result.failed %}／未送信 {{ send_result.failed|length }}件{% endif %}</p>
-      <ul>{% for item in send_result.succeeded %}<li>{{ item.facility_user_name }}：送信済み</li>{% endfor %}
-        {% for item in send_result.failed %}<li>{{ item.facility_user_name }}：{{ item.reason }}</li>{% endfor %}</ul>
-      {% if send_complete %}<p>すべて送信しました。</p><p><a href="{% url 'staff-message-list' %}?tab=sent">送信済み一覧へ</a></p>{% endif %}
-    </section>
-  {% endif %}
-  {% if form.errors %}<div role="alert">{{ form.non_field_errors }}{{ form.errors.facility_user_id }}{{ form.errors.facility_user_ids }}</div>{% endif %}
-  {% if draft %}
-    <h2>下書き編集・送信</h2>
-    {% if has_prior_success %}
-      <p>一部送信済みです。本文・宛先は変更できません。未送信宛先だけ再送できます。</p>
-      <p>送信済み宛先：</p><ul>{% for item in sent_rows %}<li>{{ item.facility_user.full_name }}</li>{% endfor %}</ul>
-      <p>未送信宛先：</p><ul>{% for row in draft_recipients %}<li>{{ row.facility_user.full_name }}{% if not row.sendable %}（{{ row.reason }}）{% endif %}</li>{% endfor %}</ul>
-    {% else %}
-      <p>本文・宛先は入力内容の変更後に自動保存されます。未保存・保存中・保存失敗中は送信できません。</p>
+{% load static %}<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>新しい連絡</title>
+  <link rel="stylesheet" href="{% static 'core/staff-notebook/staff-notebook-theme.css' %}">
+  <link rel="stylesheet" href="{% static 'core/staff-message/staff-message-theme.css' %}?v=1.3">
+</head>
+<body class="staff-notebook staff-message-page">
+  <header class="st-header sm-header sm-header--compact">
+    <a class="st-back" href="{% url 'staff-message-list' %}" aria-label="メッセージ一覧へ戻る">
+      <img class="st-icon" src="{% static 'core/notebook/icons/svg/back.svg' %}" alt="" aria-hidden="true">
+    </a>
+    <div class="sm-heading">
+      <div class="sm-heading__title">
+        <img class="sm-title-icon" src="{% static 'core/staff-insight/icons/message.svg' %}" alt="" aria-hidden="true">
+        <h1>新しい連絡</h1>
+      </div>
+      <p>{% if draft %}宛先と内容を確認して、下書きの保存・送信を行います。{% else %}連絡する利用者を選択してください。{% endif %}</p>
+    </div>
+  </header>
+
+  <main class="st-shell sm-shell sm-compose-shell">
+    {% if send_result %}
+      <section class="sm-send-result" aria-live="polite" aria-atomic="true">
+        <h2>送信結果</h2>
+        <p class="sm-result-summary">送信成功 {{ send_result.succeeded|length }}件{% if send_result.failed %}／未送信 {{ send_result.failed|length }}件{% endif %}</p>
+        <ul>{% for item in send_result.succeeded %}<li class="sm-result-success"><span class="sm-result-mark" aria-hidden="true">✓</span>{{ item.facility_user_name }}：送信済み</li>{% endfor %}{% for item in send_result.failed %}<li class="sm-result-failure"><span class="sm-result-mark" aria-hidden="true">!</span>{{ item.facility_user_name }}：{{ item.reason }}</li>{% endfor %}</ul>
+        {% if send_complete %}<p class="sm-result-complete">すべて送信しました。</p><a class="sm-button sm-button--secondary" href="{% url 'staff-message-list' %}?tab=sent">送信済み一覧へ</a>{% endif %}
+      </section>
     {% endif %}
-    <form method="post" id="draft-form">
-      {% csrf_token %}<input type="hidden" name="draft_id" value="{{ draft.pk }}">
-      <input type="hidden" name="expected_last_updated_at" id="expected-last-updated" value="{{ expected_last_updated_at }}">
-      <input type="hidden" name="action" value="send">
+    {% if form.errors %}<div class="sm-alert" role="alert">{{ form.non_field_errors }}{{ form.errors.facility_user_id }}{{ form.errors.facility_user_ids }}</div>{% endif %}
+
+    {% if draft %}
+      <section class="sm-compose-card">
+        <div class="sm-compose-card__heading"><div><h2>下書き編集・送信</h2><p>{% if has_prior_success %}部分送信後の下書きです。未送信の宛先だけに再送できます。{% else %}内容の変更は自動で保存されます。{% endif %}</p></div>
+          {% if has_prior_success %}<span class="sm-save-state sm-save-state--warning">一部送信済み</span>{% else %}<span class="sm-save-state" id="save-state" aria-live="polite">保存済み</span>{% endif %}
+        </div>
+        {% if has_prior_success %}
+          <div class="sm-recipient-status"><h3>送信済み宛先</h3><ul>{% for item in sent_rows %}<li>{{ item.facility_user.full_name }}<span class="sm-state sm-state--green">送信済み</span></li>{% endfor %}</ul></div>
+          <div class="sm-recipient-status sm-recipient-status--pending"><h3>未送信宛先</h3><ul>{% for row in draft_recipients %}<li>{{ row.facility_user.full_name }}{% if not row.sendable %}<span class="sm-state sm-state--warm">{{ row.reason }}</span>{% else %}<span class="sm-state sm-state--blue">再送可能</span>{% endif %}</li>{% endfor %}</ul></div>
+        {% endif %}
+        <form method="post" id="draft-form" class="sm-compose-form">
+          {% csrf_token %}<input type="hidden" name="draft_id" value="{{ draft.pk }}">
+          <input type="hidden" name="expected_last_updated_at" id="expected-last-updated" value="{{ expected_last_updated_at }}">
+          <input type="hidden" name="action" value="send">
+          {% if not has_prior_success %}
+            <fieldset id="draft-recipients" class="sm-recipient-status"><legend>宛先</legend>
+              <ul>{% for row in recipients %}<li><label class="sm-draft-recipient"><input type="checkbox" name="facility_user_ids" value="{{ row.facility_user.pk }}"{% if row.facility_user.pk in draft_recipient_ids %} checked{% endif %}{% if not row.sendable and row.facility_user.pk not in draft_recipient_ids %} disabled{% endif %}><span>{{ row.facility_user.full_name }}</span>{% if not row.sendable %}<small>{{ row.reason }}</small>{% endif %}</label></li>{% endfor %}</ul>
+            </fieldset>
+          {% else %}{% for row in draft_recipients %}<input type="hidden" name="facility_user_ids" value="{{ row.facility_user.pk }}">{% endfor %}{% endif %}
+          <label class="sm-body-field" for="draft-content"><span>メッセージ本文</span><textarea name="content" id="draft-content" rows="8"{% if has_prior_success %} readonly aria-readonly="true"{% endif %}>{{ draft.content|default_if_none:"" }}</textarea></label>
+          {% if not has_prior_success %}<div class="sm-save-tools"><button type="button" class="sm-button sm-button--secondary" id="retry-save" hidden>保存を再試行</button></div>{% endif %}
+          {% if has_prior_success %}<p class="sm-form-note">未送信 {{ draft_recipients|length }}名へ、保存済み本文を再送します。宛先・本文は変更できません。</p>
+          {% else %}<p class="sm-form-note">宛先 {{ draft_recipients|length }}名へ送信します。送信前に宛先と本文を確認してください。</p>{% endif %}
+          <button class="sm-button sm-button--primary sm-send-button" type="submit" id="send-draft"{% if not has_prior_success %} disabled{% endif %}>{% if has_prior_success %}未送信宛先へ再送を確定{% else %}送信を確定{% endif %}</button>
+        </form>
+        {% if can_delete and not has_prior_success %}
+          <form method="post" action="{% url 'staff-message-draft-delete' draft.pk %}" class="sm-delete-form" onsubmit="return confirm('この未送信下書きを削除しますか？');">
+            {% csrf_token %}<button class="sm-button sm-button--danger" type="submit">下書きを削除</button>
+          </form>
+        {% endif %}
+      </section>
       {% if not has_prior_success %}
-        <fieldset id="draft-recipients"><legend>宛先</legend>
-          {% for row in recipients %}<label><input type="checkbox" name="facility_user_ids" value="{{ row.facility_user.pk }}" {% if row.facility_user.pk in draft_recipient_ids %}checked{% endif %} {% if not row.sendable and row.facility_user.pk not in draft_recipient_ids %}disabled{% endif %}>{{ row.facility_user.full_name }}{% if not row.sendable %}（現在送信不可：{{ row.reason }}）{% endif %}</label><br>{% endfor %}
-        </fieldset>
-      {% else %}{% for row in draft_recipients %}<input type="hidden" name="facility_user_ids" value="{{ row.facility_user.pk }}">{% endfor %}{% endif %}
-      <label>本文<textarea name="content" id="draft-content" rows="8" {% if has_prior_success %}readonly{% endif %}>{{ draft.content|default_if_none:"" }}</textarea></label>
-      {% if not has_prior_success %}<p id="save-state" aria-live="polite">保存済み</p><button type="button" id="retry-save" hidden>保存を再試行</button>{% endif %}
-      {% if has_prior_success %}<p>未送信 {{ draft_recipients|length }}名へ、保存済み本文を再送します。</p>
-      {% else %}<p>宛先 {{ draft_recipients|length }}名へ、保存済み本文を送信します。送信前に宛先を確認してください。</p>{% endif %}
-      <button type="submit" id="send-draft" {% if not has_prior_success %}disabled{% endif %}>{% if has_prior_success %}未送信宛先へ再送を確定{% else %}送信を確定{% endif %}</button>
-    </form>
-    {% if can_delete and not has_prior_success %}
-      <form method="post" action="{% url 'staff-message-draft-delete' draft.pk %}" id="delete-draft-form" onsubmit="return confirm('この未送信下書きを削除しますか？');">
-        {% csrf_token %}<button type="submit">下書きを削除</button>
-      </form>
-    {% endif %}
-    {% if not has_prior_success %}
+        <script>
+          (() => {
+            const form = document.getElementById('draft-form');
+            const state = document.getElementById('save-state');
+            const content = document.getElementById('draft-content');
+            const expected = document.getElementById('expected-last-updated');
+            const send = document.getElementById('send-draft');
+            const retry = document.getElementById('retry-save');
+            let timer;
+            let saving = false;
+            let revision = 0;
+            let savedRevision = 0;
+            let saveFailed = false;
+            const syncSendState = () => { send.disabled = saving || saveFailed || revision !== savedRevision; };
+            const save = async () => {
+              if (saving || revision === savedRevision) return;
+              saving = true; saveFailed = false; retry.hidden = true;
+              const requestRevision = revision;
+              state.textContent = '保存中…'; syncSendState();
+              const data = new FormData();
+              data.set('draft_id', form.elements.draft_id.value);
+              data.set('recipient_selection_present', '1');
+              data.set('content', content.value);
+              data.set('expected_last_updated_at', expected.value);
+              form.querySelectorAll('input[name="facility_user_ids"]:checked').forEach(item => data.append('facility_user_ids', item.value));
+              try {
+                const response = await fetch('{% url "staff-message-draft-autosave" %}', {
+                  method: 'POST', headers: {'X-CSRFToken': form.querySelector('[name=csrfmiddlewaretoken]').value},
+                  body: data, credentials: 'same-origin'
+                });
+                const result = await response.json();
+                if (!response.ok || !result.ok) throw new Error(result.error || '保存できませんでした。');
+                expected.value = result.last_updated_at;
+                savedRevision = requestRevision;
+                state.textContent = revision === requestRevision ? '保存済み' : '入力に続きがあり、保存待ちです';
+              } catch (error) {
+                saveFailed = true; retry.hidden = false;
+                state.textContent = `未保存：${error.message}`;
+              } finally {
+                saving = false; syncSendState();
+                if (!saveFailed && savedRevision !== revision) { clearTimeout(timer); timer = setTimeout(save, 0); }
+              }
+            };
+            const changed = () => { revision += 1; saveFailed = false; retry.hidden = true; state.textContent = '未保存'; syncSendState(); clearTimeout(timer); timer = setTimeout(save, 700); };
+            content.addEventListener('input', changed);
+            form.querySelectorAll('input[name="facility_user_ids"]').forEach(item => item.addEventListener('change', changed));
+            form.addEventListener('submit', event => {
+              if (revision !== savedRevision || saving || saveFailed) { event.preventDefault(); state.textContent = saveFailed ? state.textContent : '下書きを保存しています。保存完了後にもう一度送信してください。'; if (!saving && !saveFailed) save(); }
+            });
+            retry.addEventListener('click', () => { saveFailed = false; save(); });
+            syncSendState();
+          })();
+        </script>
+      {% endif %}
+    {% else %}
+      <section class="sm-recipient-card">
+        <form method="get" class="sm-recipient-search">
+          <label class="sm-search-field"><span>氏名</span><span class="sm-input-with-icon"><img src="{% static 'core/staff-insight/icons/search.svg' %}" alt="" aria-hidden="true"><input class="sm-search-input" type="search" name="search" value="{{ search }}" placeholder="利用者名"></span></label>
+          <label class="sm-search-field"><span>来所予定日</span><input type="date" name="visit_date" value="{{ visit_date }}"></label>
+          <button type="submit" class="sm-button sm-button--secondary">検索</button>
+        </form>
+        <form method="post" id="recipient-form" class="sm-recipient-form">
+          {% csrf_token %}<input type="hidden" name="action" value="create_draft">
+          <input type="hidden" name="search" value="{{ search }}"><input type="hidden" name="visit_date" value="{{ visit_date }}">
+          <label class="sm-select-all"><input type="checkbox" id="select-visible">表示中の送信可能な全員を選択</label>
+          <ul class="sm-recipient-list">
+            {% for row in recipients %}
+              <li class="sm-recipient-option{% if not row.sendable %} is-unavailable{% endif %}">
+                <label>
+                  <input type="checkbox" name="facility_user_ids" value="{{ row.facility_user.pk }}"{% if not row.sendable %} disabled{% endif %}>
+                  <span class="sm-recipient-check" aria-hidden="true"></span>
+                  <span class="sm-recipient-name">{{ row.facility_user.full_name }}</span>
+                  <span class="sm-recipient-context">{{ row.facility_status }}{% if row.visit_status %}／{{ row.visit_status }}{% endif %}</span>
+                  {% if row.sendable %}<span class="sm-recipient-availability sm-recipient-availability--yes">送信可能</span>{% else %}<span class="sm-recipient-availability">{{ row.reason }}</span>{% endif %}
+                </label>
+              </li>
+            {% empty %}<li class="sm-list-empty">該当する施設利用者はいません。</li>{% endfor %}
+          </ul>
+          <div class="sm-recipient-bar" role="region" aria-label="選択した宛先">
+            <p>選択中 <strong><output id="selected-count" aria-live="polite">0</output>名</strong></p>
+            <button type="submit" class="sm-button sm-button--primary" id="create-selected" disabled>選択した宛先で作成</button>
+          </div>
+        </form>
+      </section>
       <script>
         (() => {
-          const form = document.getElementById('draft-form');
-          const state = document.getElementById('save-state');
-          const content = document.getElementById('draft-content');
-          const expected = document.getElementById('expected-last-updated');
-          const send = document.getElementById('send-draft');
-          const retry = document.getElementById('retry-save');
-          let timer;
-          let saving = false;
-          let revision = 0;
-          let savedRevision = 0;
-          let saveFailed = false;
-          const syncSendState = () => { send.disabled = saving || saveFailed || revision !== savedRevision; };
-          const save = async () => {
-            if (saving || revision === savedRevision) return;
-            saving = true; saveFailed = false; retry.hidden = true;
-            const requestRevision = revision;
-            state.textContent = '保存中…'; syncSendState();
-            const data = new FormData();
-            data.set('draft_id', form.elements.draft_id.value);
-            data.set('recipient_selection_present', '1');
-            data.set('content', content.value);
-            data.set('expected_last_updated_at', expected.value);
-            form.querySelectorAll('input[name="facility_user_ids"]:checked').forEach(item => data.append('facility_user_ids', item.value));
-            try {
-              const response = await fetch('{% url "staff-message-draft-autosave" %}', {
-                method: 'POST', headers: {'X-CSRFToken': form.querySelector('[name=csrfmiddlewaretoken]').value},
-                body: data, credentials: 'same-origin'
-              });
-              const result = await response.json();
-              if (!response.ok || !result.ok) throw new Error(result.error || '保存できませんでした。');
-              expected.value = result.last_updated_at;
-              savedRevision = requestRevision;
-              state.textContent = revision === requestRevision ? '保存済み' : '入力に続きがあり、保存待ちです';
-            } catch (error) {
-              saveFailed = true; retry.hidden = false;
-              state.textContent = `未保存：${error.message}`;
-            } finally {
-              saving = false; syncSendState();
-              if (!saveFailed && savedRevision !== revision) { clearTimeout(timer); timer = setTimeout(save, 0); }
-            }
+          const boxes = [...document.querySelectorAll('input[name="facility_user_ids"]')];
+          const all = document.getElementById('select-visible');
+          const count = document.getElementById('selected-count');
+          const create = document.getElementById('create-selected');
+          const update = () => {
+            const sendable = boxes.filter(box => !box.disabled);
+            const selected = boxes.filter(box => box.checked).length;
+            count.value = selected;
+            create.disabled = selected === 0;
+            all.checked = sendable.length > 0 && sendable.every(box => box.checked);
+            all.indeterminate = sendable.some(box => box.checked) && !all.checked;
           };
-          const changed = () => { revision += 1; saveFailed = false; retry.hidden = true; state.textContent = '未保存'; syncSendState(); clearTimeout(timer); timer = setTimeout(save, 700); };
-          content.addEventListener('input', changed);
-          form.querySelectorAll('input[name="facility_user_ids"]').forEach(item => item.addEventListener('change', changed));
-          form.addEventListener('submit', event => {
-            if (revision !== savedRevision || saving || saveFailed) { event.preventDefault(); state.textContent = saveFailed ? state.textContent : '下書きを保存しています。保存完了後にもう一度送信してください。'; if (!saving && !saveFailed) save(); }
-          });
-          retry.addEventListener('click', () => { saveFailed = false; save(); });
-          syncSendState();
+          boxes.forEach(box => box.addEventListener('change', update));
+          all.addEventListener('change', () => { boxes.filter(box => !box.disabled).forEach(box => { box.checked = all.checked; }); update(); });
+          update();
         })();
       </script>
     {% endif %}
-  {% else %}
-    <p>宛先を複数選択すると一斉送信できます。1名選択時は個別連絡画面を開きます。</p>
-    <form method="get">
-      <label>氏名で検索 <input name="search" value="{{ search }}"></label>
-      <label>実際の来所予定日 <input type="date" name="visit_date" value="{{ visit_date }}"></label>
-      <button type="submit">検索</button>
-    </form>
-    <form method="post" id="recipient-form">
-      {% csrf_token %}<input type="hidden" name="action" value="create_draft">
-      <input type="hidden" name="search" value="{{ search }}"><input type="hidden" name="visit_date" value="{{ visit_date }}">
-      <p><label><input type="checkbox" id="select-visible">表示中の送信可能な全員を選択</label> 選択：<output id="selected-count">0</output>名</p>
-      <ul>
-      {% for row in recipients %}<li>
-        <label><input type="checkbox" name="facility_user_ids" value="{{ row.facility_user.pk }}" {% if not row.sendable %}disabled{% endif %}>
-          {{ row.facility_user.full_name }}（{{ row.facility_status }}{% if row.visit_status %}／{{ row.visit_status }}{% endif %}）
-        </label>
-        {% if row.sendable %}<span>送信可能</span>{% else %}<span>{{ row.reason }}</span>{% endif %}
-      </li>{% empty %}<li>該当する施設利用者はいません。</li>{% endfor %}
-      </ul>
-      <button type="submit">選択した宛先で作成</button>
-    </form>
-    <script>
-      (() => { const boxes = [...document.querySelectorAll('input[name="facility_user_ids"]')];
-        const all = document.getElementById('select-visible'); const count = document.getElementById('selected-count');
-        const update = () => { count.value = boxes.filter(box => box.checked).length; all.checked = boxes.length > 0 && boxes.filter(box => !box.disabled).every(box => box.checked); };
-        boxes.forEach(box => box.addEventListener('change', update)); all.addEventListener('change', () => { boxes.filter(box => !box.disabled).forEach(box => box.checked = all.checked); update(); }); update();
-      })();
-    </script>
-  {% endif %}
-</main></body></html>
+  </main>
+</body>
+</html>
