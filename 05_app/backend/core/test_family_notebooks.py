@@ -211,6 +211,18 @@ class FamilyNotebookTests(TestCase):
         self.assertNotContains(response, "下書き本文")
         self.assertNotContains(response, f"notebooks/{other.pk}/")
 
+    def test_family_home_reuses_the_completed_notebook_theme_and_keeps_primary_actions(self):
+        notebook = self.make_notebook()
+        response = self.client.get("/family/")
+        self.assertContains(response, "core/notebook/notebook-theme.css")
+        self.assertContains(response, "core/message-experience.css?v=1.3")
+        self.assertContains(response, 'class="notebook-theme mx-family-home"')
+        self.assertContains(response, 'href="/family/messages/"')
+        self.assertContains(response, 'action="/family/logout/"')
+        self.assertContains(response, f'href="/family/notebooks/{notebook.pk}/"')
+        self.assertContains(response, 'class="nb-reply mx-home-read"')
+        self.assertContains(response, 'name="date"')
+
     def test_person_account_can_list_own_published_notebook(self):
         self.client.post("/family/logout/")
         self.account.account_type = SystemUser.AccountType.PERSON
@@ -224,41 +236,67 @@ class FamilyNotebookTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, f"/family/notebooks/{notebook.pk}/")
 
-    def test_list_is_newest_first_and_displays_only_ten_rows_per_page(self):
+    def test_home_shows_only_newest_published_notebook_and_ignores_page_parameter(self):
         days = [timezone.localdate() - timedelta(days=offset) for offset in range(12)]
         notebooks = [self.make_notebook(day=day, body=f"本文-{offset}") for offset, day in enumerate(days)]
 
         first = self.client.get("/family/")
         first_html = first.content.decode()
-        self.assertEqual(first_html.count('class="button" href="/family/notebooks/'), 10)
-        formatted_new = f"{days[0].year}年{days[0].month}月{days[0].day}日"
-        formatted_old = f"{days[1].year}年{days[1].month}月{days[1].day}日"
-        self.assertLess(first_html.index(formatted_new), first_html.index(formatted_old))
-        self.assertContains(first, "さらに表示（10件）")
-        self.assertNotContains(first, f"/family/notebooks/{notebooks[10].pk}/")
+        self.assertEqual(first_html.count('class="nb-reply mx-home-read" href="/family/notebooks/'), 1)
+        self.assertContains(first, f"/family/notebooks/{notebooks[0].pk}/")
+        self.assertNotContains(first, f"/family/notebooks/{notebooks[1].pk}/")
+        self.assertNotContains(first, "さらに表示")
+        self.assertLess(first_html.index("最新の連絡帳"), first_html.index("日付で探す"))
 
-        second = self.client.get("/family/?page=1")
-        self.assertEqual(second.status_code, 200)
-        self.assertContains(second, f"/family/notebooks/{notebooks[10].pk}/")
-        self.assertContains(second, f"/family/notebooks/{notebooks[11].pk}/")
-        self.assertNotContains(second, "さらに表示（10件）")
+        legacy_page = self.client.get("/family/?page=1")
+        self.assertEqual(legacy_page.status_code, 200)
+        self.assertContains(legacy_page, f"/family/notebooks/{notebooks[0].pk}/")
+        self.assertNotContains(legacy_page, f"/family/notebooks/{notebooks[1].pk}/")
+
+    def test_home_latest_is_by_target_date_and_excludes_newer_unpublished_record(self):
+        older_published = self.make_notebook(day=timezone.localdate() - timedelta(days=10))
+        latest_published = self.make_notebook(day=timezone.localdate() - timedelta(days=3))
+        newer_draft = self.make_notebook(day=timezone.localdate(), status=Notebook.Status.DRAFT)
+        older_published.updated_at = timezone.now() + timedelta(days=30)
+        older_published.save(update_fields=("updated_at",))
+
+        response = self.client.get("/family/")
+
+        self.assertContains(response, f"/family/notebooks/{latest_published.pk}/")
+        self.assertNotContains(response, f"/family/notebooks/{older_published.pk}/")
+        self.assertNotContains(response, f"/family/notebooks/{newer_draft.pk}/")
 
     def test_date_search_returns_only_the_selected_published_date(self):
         old = self.make_notebook(day=timezone.localdate() - timedelta(days=2))
         selected_day = timezone.localdate() - timedelta(days=1)
         selected = self.make_notebook(day=selected_day)
-        self.make_notebook(day=timezone.localdate())
+        latest = self.make_notebook(day=timezone.localdate())
 
         response = self.client.get(f"/family/?date={selected_day.isoformat()}")
 
         self.assertContains(response, f"/family/notebooks/{selected.pk}/")
         self.assertNotContains(response, f"/family/notebooks/{old.pk}/")
-        self.assertNotContains(response, "さらに表示")
+        self.assertContains(response, "検索結果")
+        self.assertLess(response.content.index("検索結果".encode()),
+                        response.content.index("日付で探す".encode()))
+
+        cleared = self.client.get("/family/")
+        self.assertContains(cleared, f"/family/notebooks/{latest.pk}/")
+        self.assertContains(cleared, "最新の連絡帳")
+
+    def test_home_without_any_published_notebooks_shows_initial_empty_state(self):
+        self.make_notebook(status=Notebook.Status.DRAFT)
+        self.make_notebook(status=Notebook.Status.CONFIRMED)
+
+        response = self.client.get("/family/")
+
+        self.assertContains(response, "公開済みの連絡帳はありません")
+        self.assertNotContains(response, "連絡帳を読む")
 
     def test_date_search_with_no_rows_shows_empty_state_without_other_counts(self):
         self.make_notebook()
         response = self.client.get("/family/?date=2020-01-01")
-        self.assertContains(response, "公開済みの連絡帳はありません")
+        self.assertContains(response, "選択した日付の公開済み連絡帳はありません")
         self.assertNotContains(response, "1件")
 
     def test_invalid_date_is_rejected_without_falling_back_to_latest_rows(self):

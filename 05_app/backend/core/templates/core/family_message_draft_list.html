@@ -1,15 +1,33 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>下書き | Project A</title></head>
-<body><main>
-  <a href="{% url 'family-message-list' %}">メッセージへ戻る</a><h1>自分の下書き</h1>
-  {% for draft in drafts %}
-    <article>
-      <p>最終更新：{{ draft.last_updated_at|date:"Y年n月j日 H:i" }}</p>
-      <p>{{ draft.content|default:"（本文未入力）"|truncatechars:100 }}</p>
-      {% if draft.notebook_id %}<p>公開済み連絡帳への返信</p>{% elif draft.reply_to_message_id %}<p>メッセージへの返信</p>{% else %}<p>新しい連絡</p>{% endif %}
-      <a href="{% url 'family-message-draft-detail' draft.pk %}">下書きを開く</a>
-    </article>
-  {% empty %}<p>下書きはありません。</p>{% endfor %}
-</main></body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>下書き | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/message-experience.css' %}?v=1.3">
+</head>
+<body class="mx-theme mx-theme--family">
+  <header class="mx-header">
+    <div class="mx-header__inner">
+      <a class="mx-back" href="{% url 'family-message-list' %}">‹ メッセージへ戻る</a>
+      <div class="mx-heading"><h1>自分の下書き</h1><p>保存したメッセージを確認できます。</p></div>
+    </div>
+  </header>
+  <main class="mx-shell">
+    <section class="mx-panel mx-panel--soft" aria-label="下書き一覧">
+      <ol class="mx-history-list">
+      {% for draft in drafts %}
+        <li class="mx-history-item">
+          <div class="mx-history-item__meta"><span class="mx-draft-type">{% if draft.notebook_id %}公開済み連絡帳への返信{% elif draft.reply_to_message_id %}メッセージへの返信{% else %}新しい連絡{% endif %}</span><time datetime="{{ draft.last_updated_at|date:'c' }}">最終更新：{{ draft.last_updated_at|date:"Y年n月j日 H:i" }}</time></div>
+          <div class="mx-history-item__body"><span class="mx-history-item__preview">{{ draft.content|default:"（本文未入力）"|truncatechars:100 }}</span></div>
+          <a class="mx-history-item__open" href="{% url 'family-message-draft-detail' draft.pk %}" aria-label="下書きを開く">›</a>
+        </li>
+      {% empty %}
+        <li class="mx-empty">下書きはありません。</li>
+      {% endfor %}
+      </ol>
+    </section>
+  </main>
+</body>
 </html>

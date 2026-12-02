@@ -1,113 +1,230 @@
+{% load static %}
 <!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><title>{{ facility_user.full_name }}さんの連絡</title></head><body>
-<main>
-  <p><a href="{{ return_to }}">メッセージ一覧へ戻る</a> · <a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-  <h1>{{ facility_user.full_name }}さんの連絡履歴</h1>
-  <form method="get">
-    <input type="hidden" name="return_to" value="{{ return_to }}">
-    <label>送信者 <input name="sender" value="{{ sender_filter }}"></label>
-    <label>対応状況 <select name="response_status"><option value="">すべて</option><option value="未対応" {% if response_status_filter == '未対応' %}selected{% endif %}>未対応</option><option value="対応中" {% if response_status_filter == '対応中' %}selected{% endif %}>対応中</option><option value="対応済み" {% if response_status_filter == '対応済み' %}selected{% endif %}>対応済み</option></select></label>
-    <label>開始日 <input type="date" name="from" value="{{ start_date }}"></label>
-    <label>終了日 <input type="date" name="to" value="{{ end_date }}"></label>
-    <label>順序 <select name="ordering"><option value="newest">新しい順</option><option value="oldest" {% if ordering == 'oldest' %}selected{% endif %}>古い順</option></select></label>
-    <button type="submit">絞り込む</button>
-  </form>
-  {% if date_error %}<p role="alert">期間を確認してください。</p>{% endif %}
-  {% if status_error %}<p role="alert">対応状況を確認してください。</p>{% endif %}
-  <ol>
-  {% for item in messages_list %}<li>
-    <a href="?message={{ item.pk }}&amp;sender={{ sender_filter|urlencode }}&amp;response_status={{ response_status_filter|urlencode }}&amp;from={{ start_date|urlencode }}&amp;to={{ end_date|urlencode }}&amp;ordering={{ ordering }}&amp;return_to={{ return_to|urlencode }}">{{ item.sent_at }} — {{ item.sender.full_name }} — {{ item.content|truncatechars:80 }}</a>
-    {% if item.hidden_by_family %}<span>本人側非表示</span>{% endif %}
-    {% if item.response_status %}<span>対応状況：{{ item.response_status }}</span>{% else %}<span>確認状態：{{ item.confirmation_status }}</span>{% endif %}
-  </li>{% empty %}<li>該当する記録はありません。</li>{% endfor %}
-  </ol>
-  {% if selected_message %}
-    <section aria-labelledby="message-heading"><h2 id="message-heading">メッセージ詳細</h2>
-      <p>送信者：{{ selected_message.sender.full_name }}（{{ selected_message.sent_at }}）</p>
-      <div>{{ selected_message.content|linebreaksbr }}</div>
-      {% if selected_message.notebook_id and can_view_notebooks %}<p><a href="{% url 'notebook-detail' selected_message.facility_user_id %}">関連する連絡帳</a></p>{% endif %}
-      {% if selected_message.response_status and can_edit %}
-      <form method="post" action="{% url 'staff-message-response-status' selected_message.pk %}">{% csrf_token %}
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ facility_user.full_name }}さんの連絡履歴 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-notebook/staff-notebook-theme.css' %}">
+  <link rel="stylesheet" href="{% static 'core/staff-message/staff-message-theme.css' %}?v=1.3">
+  <link rel="stylesheet" href="{% static 'core/message-experience.css' %}?v=1.3">
+</head>
+<body class="staff-notebook staff-message-page mx-theme mx-theme--staff">
+  <header class="st-header sm-header mx-header">
+    <a class="st-back" href="{% if composer_visible %}{{ history_url }}{% else %}{{ return_to }}{% endif %}" aria-label="{% if composer_visible %}連絡履歴へ戻る{% else %}メッセージ一覧へ戻る{% endif %}">
+      <img class="st-icon" src="{% static 'core/notebook/icons/svg/back.svg' %}" alt="" aria-hidden="true">
+    </a>
+    <div class="sm-heading">
+      <div class="sm-heading__title">
+        <img class="sm-title-icon" src="{% static 'core/staff-insight/icons/message.svg' %}" alt="" aria-hidden="true">
+        <h1>{% if composer_visible %}{% if reply_source %}返信{% else %}新規連絡{% endif %}{% else %}{{ facility_user.full_name }}さんの連絡履歴{% endif %}</h1>
+      </div>
+      <p>{% if composer_visible %}対象利用者・送信先：{{ facility_user.full_name }}{% else %}ご家族・施設とのメッセージ履歴です。{% endif %}</p>
+    </div>
+    {% if can_create and not composer_visible %}<a class="sm-button sm-button--primary sm-header-action mx-button mx-button--primary" href="{{ compose_url }}" data-history-url="{{ history_url }}">新規連絡</a>{% endif %}
+  </header>
+  <main class="st-shell sm-shell mx-shell{% if composer_visible %} mx-staff-composer{% endif %}">
+    {% if not composer_visible %}
+    <nav class="mx-nav" aria-label="職員ナビゲーション">
+      <a href="{% url 'staff-home' %}">職員ページへ戻る</a>
+    </nav>
+
+    <section class="mx-panel" aria-labelledby="history-filter-heading">
+      <h2 id="history-filter-heading">履歴を絞り込む</h2>
+      <form method="get" class="mx-filter-form mx-staff-filters">
         <input type="hidden" name="return_to" value="{{ return_to }}">
-        <label>対応状況 <select name="response_status"><option value="未対応" {% if selected_message.response_status == '未対応' %}selected{% endif %}>未対応</option><option value="対応中" {% if selected_message.response_status == '対応中' %}selected{% endif %}>対応中</option><option value="対応済み" {% if selected_message.response_status == '対応済み' %}selected{% endif %}>対応済み</option></select></label>
-        <button type="submit">対応状況を更新</button>
+        <fieldset class="mx-status-filter">
+          <legend>対応状況</legend>
+          <label class="mx-chip"><input type="radio" name="response_status" value=""{% if not response_status_filter %} checked{% endif %}><span>すべて</span></label>
+          <label class="mx-chip mx-chip--warm"><input type="radio" name="response_status" value="未対応"{% if response_status_filter == '未対応' %} checked{% endif %}><span>未対応</span></label>
+          <label class="mx-chip mx-chip--blue"><input type="radio" name="response_status" value="対応中"{% if response_status_filter == '対応中' %} checked{% endif %}><span>対応中</span></label>
+          <label class="mx-chip mx-chip--green"><input type="radio" name="response_status" value="対応済み"{% if response_status_filter == '対応済み' %} checked{% endif %}><span>対応済み</span></label>
+        </fieldset>
+        <label class="mx-field mx-search-field">送信者
+          <span class="mx-input-with-icon"><img src="{% static 'core/staff-insight/icons/search.svg' %}" alt="" aria-hidden="true"><input class="mx-control" type="search" name="sender" value="{{ sender_filter }}" autocomplete="off"></span>
+        </label>
+        <label class="mx-field mx-field--date">開始日
+          <input type="date" name="from" value="{{ start_date }}">
+        </label>
+        <label class="mx-field mx-field--date">終了日
+          <input type="date" name="to" value="{{ end_date }}">
+        </label>
+        <label class="mx-field mx-field--ordering">並び順
+          <select name="ordering">
+            <option value="newest" {% if ordering != 'oldest' %}selected{% endif %}>新しい順</option>
+            <option value="oldest" {% if ordering == 'oldest' %}selected{% endif %}>古い順</option>
+          </select>
+        </label>
+        <div class="mx-filter-actions">
+          <button class="mx-button--outline" type="submit">絞り込む</button>
+        </div>
       </form>
-      {% endif %}
-      {% if selected_message.response_status and can_create %}<p><a href="?reply_to={{ selected_message.pk }}&amp;return_to={{ return_to|urlencode }}">返信する</a></p>{% endif %}
+      {% if date_error %}<p class="mx-error" role="alert">期間を確認してください。</p>{% endif %}
+      {% if status_error %}<p class="mx-error" role="alert">対応状況を確認してください。</p>{% endif %}
     </section>
-  {% endif %}
-  {% if can_create %}<p><a href="?compose=1&amp;return_to={{ return_to|urlencode }}">新しい連絡を作成</a></p>{% endif %}
-  {% if composer_visible %}
-    <section aria-labelledby="compose-heading"><h2 id="compose-heading">{% if reply_source %}返信{% else %}新しい連絡{% endif %}</h2>
-      {% if operation_error %}<p role="alert">{{ operation_error }}</p>{% endif %}
-      {% if review %}
-        <form method="post">{% csrf_token %}
-          <input type="hidden" name="return_to" value="{{ return_to }}">
-          <input type="hidden" name="action" value="final_send"><input type="hidden" name="draft_id" value="{{ draft.pk }}">
-          <input type="hidden" name="content" value="{{ form.content.value|default:'' }}">
-          <p>送信内容を確認してください。</p><blockquote>{{ form.content.value|default:''|linebreaksbr }}</blockquote>
-          {% if reply_source %}
-            <input type="hidden" name="expected_response_status" value="{{ expected_response_status }}">
-            <label>送信後の対応状況 <select name="response_status" required><option value="">選択してください</option><option value="対応中">対応中</option><option value="対応済み">対応済み</option></select></label>
+
+    <section class="mx-panel mx-panel--soft" aria-labelledby="history-list-heading">
+      <h2 id="history-list-heading">メッセージ履歴</h2>
+      <ol class="mx-history-list">
+      {% for item in messages_list %}
+        <li class="mx-history-item{% if item.response_status == '未対応' %} mx-history-item--unhandled{% endif %}">
+          <details class="mx-message-disclosure" name="staff-message-detail" data-message-id="{{ item.pk }}"{% if selected_message and selected_message.pk == item.pk %} open{% endif %}>
+            <summary class="mx-message-summary">
+              <span class="mx-history-item__meta">
+                <time datetime="{{ item.sent_at|date:'c' }}">{{ item.sent_at|date:"Y年n月j日 H:i" }}</time>
+                {% if item.response_status %}<span class="mx-state{% if item.response_status == '未対応' %} mx-state--unhandled{% elif item.response_status == '対応中' %} mx-state--progress{% endif %}">対応状況：{{ item.response_status }}</span>
+                {% else %}<span class="mx-state mx-state--confirmed">確認状態：{{ item.confirmation_status }}</span>{% endif %}
+                {% if item.notebook_id %}<span class="mx-draft-type">連絡帳返信</span>{% endif %}
+              </span>
+              <span class="mx-history-item__body">
+                <span class="mx-history-item__sender">{{ item.sender.full_name }}</span>
+                <span class="mx-history-item__preview">{{ item.content|truncatechars:240 }}</span>
+              </span>
+              <span class="mx-detail-toggle" aria-hidden="true"><span class="mx-toggle-open">詳細</span><span class="mx-toggle-close">閉じる</span><span class="mx-toggle-chevron">⌄</span></span>
+            </summary>
+            <div class="mx-card-detail" id="staff-message-detail-{{ item.pk }}">
+              <div class="mx-detail-message"><p class="mx-detail-message__content">{{ item.content|linebreaksbr }}</p></div>
+              {% if item.notebook_id and can_view_notebooks %}<a class="mx-related-link" href="{% url 'notebook-detail' item.facility_user_id %}">連絡帳を開く</a>{% endif %}
+              {% if item.response_status and can_edit %}
+                <form method="post" action="{% url 'staff-message-response-status' item.pk %}" class="mx-inline-form">
+                  {% csrf_token %}<input type="hidden" name="return_to" value="{{ return_to }}">
+                  <label class="mx-field">対応状況<select name="response_status"><option value="未対応"{% if item.response_status == '未対応' %} selected{% endif %}>未対応</option><option value="対応中"{% if item.response_status == '対応中' %} selected{% endif %}>対応中</option><option value="対応済み"{% if item.response_status == '対応済み' %} selected{% endif %}>対応済み</option></select></label>
+                  <button class="mx-button--outline" type="submit">対応状況を更新</button>
+                </form>
+              {% endif %}
+              {% if item.response_status and can_create %}<a class="mx-button mx-button--primary" href="?message={{ item.pk }}&amp;reply_to={{ item.pk }}&amp;sender={{ sender_filter|urlencode }}&amp;response_status={{ response_status_filter|urlencode }}&amp;from={{ start_date|urlencode }}&amp;to={{ end_date|urlencode }}&amp;ordering={{ ordering }}&amp;return_to={{ return_to|urlencode }}" data-history-url="{{ history_url }}">返信する</a>{% endif %}
+            </div>
+          </details>
+        </li>
+      {% empty %}
+        <li class="mx-empty">該当する記録はありません。</li>
+      {% endfor %}
+      </ol>
+    </section>
+    {% endif %}
+
+    {% if composer_visible %}
+      <section class="mx-panel" aria-labelledby="compose-heading">
+        <h2 id="compose-heading">{% if reply_source %}返信内容{% else %}新規連絡の内容{% endif %}</h2>
+        {% if operation_error %}<p class="mx-error" role="alert">{{ operation_error }}</p>{% endif %}
+        {% if reply_source %}
+          <details class="mx-compose-source" open>
+            <summary class="mx-compose-source__title">返信元のメッセージ</summary>
+            <p>送信者：{{ reply_source.sender.full_name }}</p>
+            <p>送信日時：{{ reply_source.sent_at|date:"Y年n月j日 H:i" }}</p>
+            <p class="mx-compose-source__content">{{ reply_source.content }}</p>
+          </details>
+        {% endif %}
+        {% if review %}
+          <form method="post" class="mx-compose-stack">
+            {% csrf_token %}
+            <input type="hidden" name="return_to" value="{{ return_to }}">
+            <input type="hidden" name="action" value="final_send">
+            <input type="hidden" name="draft_id" value="{{ draft.pk }}">
+            <input type="hidden" name="content" value="{{ form.content.value|default:'' }}">
+            <p>送信内容を確認してください。</p>
+            <blockquote class="mx-detail-message">{{ form.content.value|default:''|linebreaksbr }}</blockquote>
+            {% if reply_source %}
+              <input type="hidden" name="expected_response_status" value="{{ expected_response_status }}">
+              <label class="mx-field">送信後の対応状況
+                <select name="response_status" required>
+                  <option value="">選択してください</option>
+                  <option value="対応中">対応中</option>
+                  <option value="対応済み">対応済み</option>
+                </select>
+              </label>
+            {% endif %}
+            <div class="mx-form-actions"><button type="submit">{% if reply_source %}確認して送信{% else %}送信{% endif %}</button></div>
+          </form>
+        {% else %}
+          <form method="post" id="staff-message-form" class="mx-compose-stack" data-autosave="{% url 'staff-message-draft-autosave' %}">
+            {% csrf_token %}
+            <input type="hidden" name="return_to" value="{{ return_to }}">
+            <input type="hidden" name="facility_user_id" value="{{ facility_user.pk }}">
+            <input type="hidden" name="reply_to_message_id" value="{{ reply_source.pk|default:'' }}">
+            <input type="hidden" name="draft_id" id="draft-id" value="{{ draft.pk|default:'' }}">
+            <input type="hidden" name="expected_last_updated_at" id="draft-version" value="{{ draft.last_updated_at|date:'c'|default:'' }}">
+            <input type="hidden" name="action" id="form-action" value="">
+            <label class="mx-field">本文
+              <textarea class="mx-textarea" name="content" id="message-content" rows="8">{{ form.content.value|default:'' }}</textarea>
+            </label>
+            <p id="save-status" class="mx-saved-status" role="status">{% if draft %}保存済み{% else %}未保存{% endif %}</p>
+            <div class="mx-form-actions">
+              <button class="mx-button--outline" type="button" id="save-draft">下書きを保存</button>
+              <button type="submit" name="action" value="review" id="review-send" {% if not draft %}disabled{% endif %}>送信</button>
+            </div>
+          </form>
+          {% if draft and can_delete %}
+            <form method="post" action="{% url 'staff-message-draft-delete' draft.pk %}" class="mx-draft-delete" onsubmit="return confirm('下書きを削除しますか？');">
+              {% csrf_token %}<button class="mx-button--outline" type="submit">下書きを削除</button>
+            </form>
           {% endif %}
-          <button type="submit">{% if reply_source %}確認して送信{% else %}送信{% endif %}</button>
-        </form>
-      {% else %}
-        <form method="post" id="staff-message-form" data-autosave="{% url 'staff-message-draft-autosave' %}">{% csrf_token %}
-          <input type="hidden" name="return_to" value="{{ return_to }}">
-          <input type="hidden" name="facility_user_id" value="{{ facility_user.pk }}">
-          <input type="hidden" name="reply_to_message_id" value="{{ reply_source.pk|default:'' }}">
-          <input type="hidden" name="draft_id" id="draft-id" value="{{ draft.pk|default:'' }}">
-          <input type="hidden" name="expected_last_updated_at" id="draft-version" value="{{ draft.last_updated_at|date:'c'|default:'' }}">
-          <input type="hidden" name="action" id="form-action" value="">
-          <label>本文 <textarea name="content" id="message-content" rows="8">{{ form.content.value|default:'' }}</textarea></label>
-          <p id="save-status" role="status">{% if draft %}保存済み{% else %}未保存{% endif %}</p>
-          <button type="button" id="save-draft">下書きを保存</button>
-          <button type="submit" name="action" value="review" id="review-send" {% if not draft %}disabled{% endif %}>送信</button>
-        </form>
-        {% if draft and can_delete %}<form method="post" action="{% url 'staff-message-draft-delete' draft.pk %}" onsubmit="return confirm('下書きを削除しますか？');">{% csrf_token %}<button type="submit">下書きを削除</button></form>{% endif %}
-        <script>
-        (() => {
-          const form = document.getElementById('staff-message-form');
-          if (!form) return;
-          const body = document.getElementById('message-content');
-          const draftId = document.getElementById('draft-id');
-          const version = document.getElementById('draft-version');
-          const status = document.getElementById('save-status');
-          const review = document.getElementById('review-send');
-          let timer = null, busy = false, failed = false, serial = 0, savedText = body.value;
-          const save = async () => {
-            if (busy) return false;
-            busy = true; failed = false; status.textContent = '保存中'; review.disabled = true;
-            const text = body.value;
-            const data = new FormData(form); data.delete('action');
-            try {
-              const response = await fetch(form.dataset.autosave, {method:'POST', body:data, headers:{'X-Requested-With':'XMLHttpRequest'}});
-              const result = await response.json();
-              if (!response.ok || !result.ok) throw new Error(result.error || '保存できませんでした');
-              draftId.value = result.draft_id; version.value = result.last_updated_at;
-              savedText = text;
-              if (body.value === savedText) status.textContent = '保存済み';
-              else { status.textContent = '未保存'; clearTimeout(timer); timer = setTimeout(save, 2000); }
-            } catch (error) { failed = true; status.textContent = error.message; }
-            finally { busy = false; review.disabled = failed || !draftId.value || body.value !== savedText; }
-            return !failed;
-          };
-          document.getElementById('save-draft').addEventListener('click', save);
-          body.addEventListener('input', () => { serial++; status.textContent = '未保存'; review.disabled = true; clearTimeout(timer); timer = setTimeout(save, 2000); });
-          form.addEventListener('submit', async event => {
-            if (event.submitter?.id !== 'review-send') return;
-            event.preventDefault(); clearTimeout(timer);
-            if (!draftId.value || body.value !== savedText) {
-              const ok = await save();
-              if (!ok || body.value !== savedText) return;
-            }
-            document.getElementById('form-action').value = 'review';
-            form.submit();
-          });
-        })();
-        </script>
-      {% endif %}
-    </section>
-  {% endif %}
-</main></body></html>
+          <script>
+          (() => {
+            const form = document.getElementById('staff-message-form');
+            if (!form) return;
+            const body = document.getElementById('message-content');
+            const draftId = document.getElementById('draft-id');
+            const version = document.getElementById('draft-version');
+            const status = document.getElementById('save-status');
+            const review = document.getElementById('review-send');
+            let timer = null, busy = false, failed = false, serial = 0, savedText = body.value;
+            const save = async () => {
+              if (busy) return false;
+              busy = true; failed = false; status.textContent = '保存中'; review.disabled = true;
+              const text = body.value;
+              const data = new FormData(form); data.delete('action');
+              try {
+                const response = await fetch(form.dataset.autosave, {method:'POST', body:data, headers:{'X-Requested-With':'XMLHttpRequest'}});
+                const result = await response.json();
+                if (!response.ok || !result.ok) throw new Error(result.error || '保存できませんでした');
+                draftId.value = result.draft_id; version.value = result.last_updated_at;
+                savedText = text;
+                if (body.value === savedText) status.textContent = '保存済み';
+                else { status.textContent = '未保存'; clearTimeout(timer); timer = setTimeout(save, 2000); }
+              } catch (error) { failed = true; status.textContent = error.message; }
+              finally { busy = false; review.disabled = failed || !draftId.value || body.value !== savedText; }
+              return !failed;
+            };
+            document.getElementById('save-draft').addEventListener('click', save);
+            body.addEventListener('input', () => { serial++; status.textContent = '未保存'; review.disabled = true; clearTimeout(timer); timer = setTimeout(save, 2000); });
+            form.addEventListener('submit', async event => {
+              if (event.submitter?.id !== 'review-send') return;
+              event.preventDefault(); clearTimeout(timer);
+              if (!draftId.value || body.value !== savedText) {
+                const ok = await save();
+                if (!ok || body.value !== savedText) return;
+              }
+              document.getElementById('form-action').value = 'review';
+              form.submit();
+            });
+          })();
+          </script>
+        {% endif %}
+      </section>
+    {% endif %}
+  </main>
+  <script>
+    document.querySelectorAll('a[data-history-url]').forEach(link => {
+      link.addEventListener('click', () => {
+        try { sessionStorage.setItem('mx-staff-history-scroll:' + link.dataset.historyUrl, String(window.scrollY)); }
+        catch (_) { /* browser storage may be unavailable */ }
+      });
+    });
+    try {
+      const restoreKey = 'mx-staff-history-scroll:' + (location.pathname + location.search);
+      const savedScroll = sessionStorage.getItem(restoreKey);
+      if (savedScroll !== null) {
+        sessionStorage.removeItem(restoreKey);
+        window.scrollTo(0, Number(savedScroll) || 0);
+      } else {
+        const selectedCard = document.querySelector('.mx-message-disclosure[open]');
+        if (selectedCard) selectedCard.scrollIntoView({block: 'nearest'});
+      }
+    } catch (_) {
+      const selectedCard = document.querySelector('.mx-message-disclosure[open]');
+      if (selectedCard) selectedCard.scrollIntoView({block: 'nearest'});
+    }
+  </script>
+</body>
+</html>

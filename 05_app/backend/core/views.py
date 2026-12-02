@@ -12,6 +12,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from django.core.paginator import Paginator
 from django.core import signing
 from django.conf import settings
+from django.contrib.sessions.backends.db import SessionStore
+from django.contrib.sessions.models import Session
 from django.db import DatabaseError, transaction
 from django.http import FileResponse, Http404, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -643,23 +645,22 @@ def family_home(request):
             date_error = True
 
     page_error = False
-    try:
-        page = int(request.GET.get("page", "0")) if not target_date and not date_error else 0
-    except (TypeError, ValueError):
-        page = 0
-        page_error = True
-    page = min(max(page, 0), 100000)
+    if "page" in request.GET and not target_date and not date_error:
+        try:
+            int(request.GET.get("page", ""))
+        except (TypeError, ValueError):
+            page_error = True
+
     if date_error:
         rows = []
-        has_more = False
     else:
         rows = list_family_published_notebooks(
             facility_user_id=facility_user.pk,
             target_date=target_date,
-            page=page,
+            page=0,
+            page_size=1,
         )
-        has_more = target_date is None and len(rows) > 10
-        rows = rows[:10]
+        rows = rows[:1]
         if not page_error:
             mark_family_session_activity(request)
     return render(request, "core/family_home.html", {
@@ -668,9 +669,7 @@ def family_home(request):
         "notebooks": rows,
         "requested_date": requested_date,
         "date_error": date_error,
-        "has_more": has_more,
-        "next_page": page + 1,
-        "page": page,
+        "search_active": bool(requested_date),
     })
 
 
@@ -773,11 +772,106 @@ def _family_message_source_id(value):
     return parsed
 
 
-@require_GET
-def family_message_list(request):
-    denied = _family_message_access(request)
-    if denied:
-        return denied
+_FAMILY_MESSAGE_REVIEW_SESSION_KEY = "family_message_pending_send_reviews"
+
+
+def _mutate_family_message_reviews(request, callback):
+    """Update short-lived confirmation payloads under the existing DB session lock."""
+    if settings.SESSION_ENGINE != "django.contrib.sessions.backends.db":
+        raise ContactMessageError("送信確認の一時情報を安全に管理できません。")
+    session_key = request.session.session_key
+    if not session_key:
+        raise ContactMessageError("ログイン状態を確認してください。")
+    try:
+        with transaction.atomic():
+            session = Session.objects.select_for_update().get(
+                session_key=session_key, expire_date__gt=timezone.now(),
+            )
+            store = SessionStore(session_key=session_key)
+            data = store.decode(session.session_data)
+            if not isinstance(data, dict):
+                data = {}
+            pending = data.get(_FAMILY_MESSAGE_REVIEW_SESSION_KEY)
+            if not isinstance(pending, dict):
+                pending = {}
+            result = callback(pending)
+            if pending:
+                data[_FAMILY_MESSAGE_REVIEW_SESSION_KEY] = pending
+            else:
+                data.pop(_FAMILY_MESSAGE_REVIEW_SESSION_KEY, None)
+            session.session_data = store.encode(data)
+            session.save(update_fields=("session_data",))
+            # Keep SessionMiddleware from writing a stale pre-lock snapshot later.
+            request.session._session_cache = data
+            request.session.modified = False
+            return result
+    except Session.DoesNotExist as exc:
+        raise ContactMessageError("送信確認の有効期限が切れました。入力を確認してください。") from exc
+
+
+def _store_family_message_review(request, *, content, notebook_id, reply_to_message_id,
+                                 draft_id=None, expected_last_updated_at=None):
+    token = uuid.uuid4().hex
+    payload = {
+        "actor_id": request.user.pk,
+        "content": content,
+        "notebook_id": notebook_id,
+        "reply_to_message_id": reply_to_message_id,
+        "facility_user_id": request.user.facility_user_id,
+        "draft_id": draft_id,
+        "expected_last_updated_at": expected_last_updated_at,
+        "created_at": timezone.now().timestamp(),
+    }
+
+    def store(pending):
+        cutoff = timezone.now().timestamp() - settings.SESSION_COOKIE_AGE
+        for key, value in tuple(pending.items()):
+            if not isinstance(value, dict) or value.get("created_at", 0) < cutoff:
+                pending.pop(key, None)
+        pending[token] = payload
+        return token
+
+    return _mutate_family_message_reviews(request, store)
+
+
+def _take_family_message_review(request, token, *, expected_draft_id=None):
+    if not isinstance(token, str) or len(token) != 32:
+        raise ContactMessageError("送信確認の情報を確認できません。入力画面へ戻ってください。")
+
+    def take(pending):
+        payload = pending.get(token)
+        if not isinstance(payload, dict) or payload.get("actor_id") != request.user.pk:
+            raise ContactMessageError("送信確認の情報を確認できません。入力画面へ戻ってください。")
+        if payload.get("draft_id") != expected_draft_id:
+            raise ContactMessageError("送信対象の下書きが画面と一致しません。")
+        if payload.get("created_at", 0) < timezone.now().timestamp() - settings.SESSION_COOKIE_AGE:
+            pending.pop(token, None)
+            raise ContactMessageError("送信確認の有効期限が切れました。入力画面へ戻ってください。")
+        pending.pop(token)
+        return payload
+
+    return _mutate_family_message_reviews(request, take)
+
+
+def _peek_family_message_review(request, token, *, expected_draft_id=None):
+    session_key = request.session.session_key
+    if not session_key or settings.SESSION_ENGINE != "django.contrib.sessions.backends.db":
+        return None
+    try:
+        session = Session.objects.get(session_key=session_key, expire_date__gt=timezone.now())
+    except Session.DoesNotExist:
+        return None
+    data = SessionStore(session_key=session_key).decode(session.session_data)
+    pending = data.get(_FAMILY_MESSAGE_REVIEW_SESSION_KEY, {}) if isinstance(data, dict) else {}
+    payload = pending.get(token) if isinstance(pending, dict) and isinstance(token, str) else None
+    if (not isinstance(payload, dict) or payload.get("actor_id") != request.user.pk
+            or payload.get("draft_id") != expected_draft_id
+            or payload.get("created_at", 0) < timezone.now().timestamp() - settings.SESSION_COOKIE_AGE):
+        return None
+    return payload
+
+
+def _family_message_list_context(request, *, expanded_message=None):
     raw_start = request.GET.get("from", "").strip()
     raw_end = request.GET.get("to", "").strip()
     try:
@@ -788,10 +882,15 @@ def family_message_list(request):
                 or (start_date and end_date and start_date > end_date)):
             raise ValueError
     except ValueError:
-        return render(request, "core/family_message_list.html", {
+        return {
             "messages_list": (), "draft_count": 0, "start_date": raw_start,
             "end_date": raw_end, "date_error": True,
-        })
+            "expanded_message": expanded_message,
+            "expanded_sender_label": (
+                "施設" if expanded_message and expanded_message.sender.account_type == SystemUser.AccountType.STAFF
+                else "あなた"
+            ),
+        }
     try:
         _actor, rows = list_family_messages(
             request, start_date=start_date, end_date=end_date,
@@ -801,13 +900,29 @@ def family_message_list(request):
     except ContactMessageError as exc:
         raise Http404 from exc
     mark_family_session_activity(request)
-    return render(request, "core/family_message_list.html", {
+    return {
         "messages_list": messages_list,
         "draft_count": drafts.count(),
         "start_date": raw_start,
         "end_date": raw_end,
         "date_error": False,
-    })
+        "expanded_message": expanded_message,
+        "expanded_sender_label": (
+            "施設" if expanded_message and expanded_message.sender.account_type == SystemUser.AccountType.STAFF
+            else "あなた"
+        ),
+    }
+
+
+@require_GET
+def family_message_list(request):
+    denied = _family_message_access(request)
+    if denied:
+        return denied
+    return render(
+        request, "core/family_message_list.html",
+        _family_message_list_context(request),
+    )
 
 
 @require_GET
@@ -819,11 +934,10 @@ def family_message_detail(request, message_id):
         message = get_family_message_detail(request, message_id)
     except ContactMessageError as exc:
         raise Http404 from exc
-    mark_family_session_activity(request)
-    return render(request, "core/family_message_detail.html", {
-        "message": message,
-        "sender_label": "施設" if message.sender.account_type == SystemUser.AccountType.STAFF else "あなた",
-    })
+    return render(
+        request, "core/family_message_list.html",
+        _family_message_list_context(request, expanded_message=message),
+    )
 
 
 @require_POST
@@ -836,7 +950,19 @@ def family_message_hide(request, message_id):
     except ContactMessageError as exc:
         raise Http404 from exc
     mark_family_session_activity(request)
-    return redirect("family-message-list")
+    raw_start = request.POST.get("from", "").strip()
+    raw_end = request.POST.get("to", "").strip()
+    try:
+        start_date = date.fromisoformat(raw_start) if raw_start else None
+        end_date = date.fromisoformat(raw_end) if raw_end else None
+        if ((start_date and start_date.isoformat() != raw_start)
+                or (end_date and end_date.isoformat() != raw_end)
+                or (start_date and end_date and start_date > end_date)):
+            raise ValueError
+    except ValueError:
+        return redirect("family-message-list")
+    params = {key: value for key, value in (("from", raw_start), ("to", raw_end)) if value}
+    return redirect(f"{reverse('family-message-list')}?{urlencode(params)}" if params else "family-message-list")
 
 
 @require_http_methods(["GET", "POST"])
@@ -844,6 +970,112 @@ def family_message_new(request):
     denied = _family_message_access(request)
     if denied:
         return denied
+    action = request.POST.get("action", "") if request.method == "POST" else ""
+    error = None
+    review_payload = None
+    review_token = ""
+
+    if action == "send_confirmed":
+        review_token = request.POST.get("review_token", "")
+        try:
+            with transaction.atomic():
+                SystemUser.objects.select_for_update(of=("self",)).get(pk=request.user.pk)
+                review_payload = _take_family_message_review(request, review_token)
+                if review_payload.get("facility_user_id") != request.user.facility_user_id:
+                    raise ContactMessageError("宛先が現在のアカウントと一致しません。")
+                notebook_id = review_payload.get("notebook_id")
+                reply_to_message_id = review_payload.get("reply_to_message_id")
+                validate_family_message_source(
+                    request, notebook_id=notebook_id,
+                    reply_to_message_id=reply_to_message_id,
+                )
+                draft = create_message_draft(
+                    request, content=review_payload.get("content", ""),
+                    facility_user_id=request.user.facility_user_id,
+                    notebook_id=notebook_id,
+                    reply_to_message_id=reply_to_message_id,
+                )
+                message = send_message_draft(request, draft.pk)
+        except ContactMessageError as exc:
+            error = str(exc)
+            review_payload = _peek_family_message_review(request, review_token)
+        else:
+            mark_family_session_activity(request)
+            return redirect("family-message-detail", message_id=message.pk)
+
+        if review_payload is not None:
+            notebook = reply_to_message = None
+            try:
+                _actor, notebook, reply_to_message = validate_family_message_source(
+                    request, notebook_id=review_payload.get("notebook_id"),
+                    reply_to_message_id=review_payload.get("reply_to_message_id"),
+                )
+            except ContactMessageError:
+                pass
+            form = FamilyMessageDraftForm(initial={"content": review_payload.get("content", "")})
+            return render(request, "core/family_message_form.html", {
+                "form": form, "notebook": notebook,
+                "reply_to_message": reply_to_message,
+                "page_title": "返信" if notebook or reply_to_message else "新しいメッセージ",
+                "notebook_id": review_payload.get("notebook_id") or "",
+                "reply_to_message_id": review_payload.get("reply_to_message_id") or "",
+                "review": True, "review_payload": review_payload,
+                "review_token": review_token, "operation_error": error,
+            })
+
+        notebook_id = _family_message_source_id(request.POST.get("notebook_id"))
+        reply_to_message_id = _family_message_source_id(request.POST.get("reply_to_message_id"))
+        try:
+            _actor, notebook, reply_to_message = validate_family_message_source(
+                request, notebook_id=notebook_id,
+                reply_to_message_id=reply_to_message_id,
+            )
+        except ContactMessageError as exc:
+            raise Http404 from exc
+        form = FamilyMessageDraftForm({"content": request.POST.get("content", "")})
+        form.is_valid()
+        form.add_error(None, error or "送信確認を確認できません。内容を確認して再度お進みください。")
+        return render(request, "core/family_message_form.html", {
+            "form": form, "notebook": notebook,
+            "reply_to_message": reply_to_message,
+            "page_title": "返信" if notebook or reply_to_message else "新しいメッセージ",
+            "notebook_id": notebook_id or "",
+            "reply_to_message_id": reply_to_message_id or "",
+        })
+
+    if action == "return_to_input":
+        review_token = request.POST.get("review_token", "")
+        try:
+            review_payload = _take_family_message_review(request, review_token)
+        except ContactMessageError as exc:
+            error = str(exc)
+        if review_payload is None:
+            notebook_id = _family_message_source_id(request.POST.get("notebook_id"))
+            reply_to_message_id = _family_message_source_id(request.POST.get("reply_to_message_id"))
+            content = request.POST.get("content", "")
+        else:
+            notebook_id = review_payload.get("notebook_id")
+            reply_to_message_id = review_payload.get("reply_to_message_id")
+            content = review_payload.get("content", "")
+        try:
+            _actor, notebook, reply_to_message = validate_family_message_source(
+                request, notebook_id=notebook_id,
+                reply_to_message_id=reply_to_message_id,
+            )
+        except ContactMessageError as exc:
+            raise Http404 from exc
+        form = FamilyMessageDraftForm(initial={"content": content})
+        if error:
+            form.add_error(None, error)
+        mark_family_session_activity(request)
+        return render(request, "core/family_message_form.html", {
+            "form": form, "notebook": notebook,
+            "reply_to_message": reply_to_message,
+            "page_title": "返信" if notebook or reply_to_message else "新しいメッセージ",
+            "notebook_id": notebook_id or "",
+            "reply_to_message_id": reply_to_message_id or "",
+        })
+
     notebook_id = request.POST.get("notebook_id") if request.method == "POST" else request.GET.get("notebook_id")
     reply_to_message_id = request.POST.get("reply_to_message_id") if request.method == "POST" else request.GET.get("reply_to_message_id")
     notebook_id = _family_message_source_id(notebook_id)
@@ -858,19 +1090,50 @@ def family_message_new(request):
     if request.method == "POST":
         form = FamilyMessageDraftForm(request.POST)
         if form.is_valid():
-            try:
-                draft = create_message_draft(
-                    request,
-                    content=form.cleaned_data["content"],
-                    facility_user_id=request.user.facility_user_id,
-                    notebook_id=notebook_id,
-                    reply_to_message_id=reply_to_message_id,
-                )
-            except ContactMessageError as exc:
-                form.add_error(None, str(exc))
+            if action == "review":
+                if not form.cleaned_data["content"].strip():
+                    form.add_error("content", "送信する本文を入力してください。")
+                else:
+                    try:
+                        review_token = _store_family_message_review(
+                            request, content=form.cleaned_data["content"],
+                            notebook_id=notebook_id,
+                            reply_to_message_id=reply_to_message_id,
+                        )
+                    except ContactMessageError as exc:
+                        form.add_error(None, str(exc))
+                    else:
+                        mark_family_session_activity(request)
+                        return render(request, "core/family_message_form.html", {
+                            "form": form, "notebook": notebook,
+                            "reply_to_message": reply_to_message,
+                            "page_title": "返信" if notebook or reply_to_message else "新しいメッセージ",
+                            "notebook_id": notebook_id or "",
+                            "reply_to_message_id": reply_to_message_id or "",
+                            "review": True,
+                            "review_payload": {
+                                "content": form.cleaned_data["content"],
+                                "notebook_id": notebook_id,
+                                "reply_to_message_id": reply_to_message_id,
+                            },
+                            "review_token": review_token,
+                        })
+            elif action in {"", "save"}:
+                try:
+                    draft = create_message_draft(
+                        request,
+                        content=form.cleaned_data["content"],
+                        facility_user_id=request.user.facility_user_id,
+                        notebook_id=notebook_id,
+                        reply_to_message_id=reply_to_message_id,
+                    )
+                except ContactMessageError as exc:
+                    form.add_error(None, str(exc))
+                else:
+                    mark_family_session_activity(request)
+                    return redirect("family-message-draft-detail", draft_id=draft.pk)
             else:
-                mark_family_session_activity(request)
-                return redirect("family-message-draft-detail", draft_id=draft.pk)
+                form.add_error(None, "操作を確認してください。")
     else:
         form = FamilyMessageDraftForm()
     if request.method == "GET":
@@ -879,7 +1142,7 @@ def family_message_new(request):
         "form": form,
         "notebook": notebook,
         "reply_to_message": reply_to_message,
-        "page_title": "新しいメッセージ",
+        "page_title": "返信" if notebook or reply_to_message else "新しいメッセージ",
         "notebook_id": notebook_id or "",
         "reply_to_message_id": reply_to_message_id or "",
     })
@@ -911,6 +1174,11 @@ def family_message_draft_detail(request, draft_id):
             ContactMessageDraftRecipient.MultipleObjectsReturned) as exc:
         raise Http404 from exc
     error = None
+    review = False
+    review_payload = None
+    review_token = ""
+    notebook = reply_to_message = None
+
     if request.method == "POST":
         action = request.POST.get("action")
         if action == "save":
@@ -923,31 +1191,78 @@ def family_message_draft_detail(request, draft_id):
                 else:
                     mark_family_session_activity(request)
                     return redirect("family-message-draft-detail", draft_id=draft.pk)
-        elif action == "send":
+        elif action == "review":
             form = FamilyMessageDraftForm(request.POST)
-            if "content" not in request.POST:
-                error = "本文を確認できません。下書きを保存してから送信してください。"
-                form = FamilyMessageDraftForm(initial={"content": draft.content or ""})
-            elif not form.is_valid():
+            if not form.is_valid():
                 error = "本文の形式を確認してください。"
+            elif not form.cleaned_data["content"].strip():
+                form.add_error("content", "送信する本文を入力してください。")
             else:
                 try:
-                    with transaction.atomic():
-                        # Match the common send service's actor-then-draft lock order.
-                        SystemUser.objects.select_for_update(of=("self",)).get(pk=request.user.pk)
-                        locked_draft = ContactMessageDraft.objects.select_for_update(of=("self",)).get(
-                            pk=draft.pk, author_id=request.user.pk,
-                        )
-                        if form.cleaned_data["content"] != (locked_draft.content or ""):
-                            error = "下書きを保存してから送信してください。"
-                        else:
-                            message = send_message_draft(request, locked_draft.pk)
+                    review_token = _store_family_message_review(
+                        request, content=form.cleaned_data["content"],
+                        notebook_id=draft.notebook_id,
+                        reply_to_message_id=draft.reply_to_message_id,
+                        draft_id=draft.pk,
+                        expected_last_updated_at=draft.last_updated_at.isoformat(),
+                    )
                 except ContactMessageError as exc:
                     error = str(exc)
                 else:
-                    if error is None:
-                        mark_family_session_activity(request)
-                        return redirect("family-message-detail", message_id=message.pk)
+                    review = True
+                    review_payload = {
+                        "content": form.cleaned_data["content"],
+                        "notebook_id": draft.notebook_id,
+                        "reply_to_message_id": draft.reply_to_message_id,
+                    }
+                    mark_family_session_activity(request)
+        elif action == "return_to_input":
+            review_token = request.POST.get("review_token", "")
+            try:
+                review_payload = _take_family_message_review(
+                    request, review_token, expected_draft_id=draft.pk,
+                )
+            except ContactMessageError as exc:
+                error = str(exc)
+            form = FamilyMessageDraftForm(initial={
+                "content": (review_payload.get("content") if review_payload
+                            else request.POST.get("content", draft.content or "")),
+            })
+        elif action == "send_confirmed":
+            review_token = request.POST.get("review_token", "")
+            try:
+                with transaction.atomic():
+                    SystemUser.objects.select_for_update(of=("self",)).get(pk=request.user.pk)
+                    review_payload = _take_family_message_review(
+                        request, review_token, expected_draft_id=draft.pk,
+                    )
+                    locked_draft = ContactMessageDraft.objects.select_for_update(of=("self",)).get(
+                        pk=draft.pk, author_id=request.user.pk,
+                    )
+                    if review_payload.get("expected_last_updated_at") != locked_draft.last_updated_at.isoformat():
+                        raise ContactMessageError("別の画面で下書きが更新されています。最新内容を確認してください。")
+                    if review_payload.get("content") != (locked_draft.content or ""):
+                        update_message_draft(
+                            request, locked_draft.pk,
+                            content=review_payload.get("content", ""),
+                            expected_last_updated_at=review_payload.get("expected_last_updated_at"),
+                        )
+                    message = send_message_draft(request, locked_draft.pk)
+            except ContactMessageError as exc:
+                error = str(exc)
+                review_payload = _peek_family_message_review(
+                    request, review_token, expected_draft_id=draft.pk,
+                )
+                if review_payload is None:
+                    form = FamilyMessageDraftForm(initial={
+                        "content": request.POST.get("content", draft.content or ""),
+                    })
+                else:
+                    review = True
+                    form = FamilyMessageDraftForm(initial={"content": review_payload.get("content", "")})
+            else:
+                mark_family_session_activity(request)
+                return redirect("family-message-detail", message_id=message.pk)
         else:
             form = FamilyMessageDraftForm(initial={"content": draft.content or ""})
             error = "操作を確認できません。"
@@ -955,9 +1270,20 @@ def family_message_draft_detail(request, draft_id):
         form = FamilyMessageDraftForm(initial={"content": draft.content or ""})
     if request.method == "GET":
         mark_family_session_activity(request)
+    try:
+        _actor, notebook, reply_to_message = validate_family_message_source(
+            request, notebook_id=draft.notebook_id,
+            reply_to_message_id=draft.reply_to_message_id,
+        )
+    except ContactMessageError:
+        if error is None:
+            raise Http404
     return render(request, "core/family_message_draft_detail.html", {
         "draft": draft, "form": form, "recipient": recipient,
-        "error": error,
+        "error": error, "notebook": notebook,
+        "reply_to_message": reply_to_message,
+        "review": review, "review_payload": review_payload,
+        "review_token": review_token,
     })
 
 
@@ -1546,6 +1872,32 @@ def staff_message_user_detail(request, facility_user_id):
     ordering = request.GET.get("ordering", "newest")
     if ordering not in {"newest", "oldest"}:
         ordering = "newest"
+    history_values = {}
+    if sender_filter:
+        history_values["sender"] = sender_filter
+    if response_status_filter:
+        history_values["response_status"] = response_status_filter
+    if start_date:
+        history_values["from"] = start_date.isoformat()
+    if end_date:
+        history_values["to"] = end_date.isoformat()
+    history_values["ordering"] = ordering
+    if return_to != "/staff/messages/":
+        history_values["return_to"] = return_to
+    history_url = reverse("staff-message-user-detail", args=(facility_user_id,))
+    if selected_for_history := request.GET.get("message"):
+        try:
+            selected_for_history = int(selected_for_history)
+        except (TypeError, ValueError):
+            selected_for_history = None
+        if selected_for_history and ContactMessage.objects.filter(
+            pk=selected_for_history, facility_user_id=facility_user_id,
+        ).exists():
+            history_values["message"] = selected_for_history
+    history_url += "?" + urlencode(history_values) if history_values else ""
+    compose_values = dict(history_values)
+    compose_values["compose"] = "1"
+    compose_url = f"{reverse('staff-message-user-detail', args=(facility_user_id,))}?{urlencode(compose_values)}"
     try:
         _actor, facility_user, query = list_staff_facility_messages(
             request, facility_user_id, sender=sender_filter or None,
@@ -1711,6 +2063,8 @@ def staff_message_user_detail(request, facility_user_id):
         "end_date": end_raw,
         "ordering": ordering,
         "return_to": return_to,
+        "history_url": history_url,
+        "compose_url": compose_url,
         "operation_error": operation_error,
         "review": review,
         "expected_response_status": expected_response_status,

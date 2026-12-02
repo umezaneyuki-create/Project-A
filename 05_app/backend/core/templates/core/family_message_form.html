@@ -1,34 +1,78 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ page_title }} | Project A</title>
-  <style>
-    :root { color-scheme: light; font-family: system-ui, sans-serif; }
-    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; }
-    main { max-width: 48rem; margin: 0 auto; }
-    header, section { background: #fff; border: 1px solid #d7dde3; border-radius: .5rem; padding: 1rem; margin-bottom: 1rem; }
-    textarea { box-sizing: border-box; width: 100%; min-height: 12rem; font: inherit; padding: .75rem; }
-    button, a { font: inherit; min-height: 2.75rem; padding: .55rem .8rem; }
-  </style>
+  <link rel="stylesheet" href="{% static 'core/message-experience.css' %}?v=1.3">
 </head>
-<body><main>
-  <header><a href="{% url 'family-message-list' %}">メッセージへ戻る</a><h1>{{ page_title }}</h1>
-    {% if notebook %}<p>返信先：{{ notebook.target_date|date:"Y年n月j日" }}の公開済み連絡帳</p>{% endif %}
-    {% if reply_to_message %}<p>返信先：施設からのメッセージ（{{ reply_to_message.sent_at|date:"Y年n月j日 H:i" }}）</p>{% endif %}
+<body class="mx-theme mx-theme--family">
+  <header class="mx-header">
+    <div class="mx-header__inner">
+      <a class="mx-back" href="{% url 'family-message-list' %}">‹ メッセージへ戻る</a>
+      <div class="mx-heading">
+        <h1>{{ page_title }}</h1>
+        {% if notebook %}<p>返信先：{{ notebook.target_date|date:"Y年n月j日" }}の公開済み連絡帳</p>{% endif %}
+        {% if reply_to_message %}<p>施設からのメッセージへの返信です。</p>{% endif %}
+      </div>
+    </div>
   </header>
-  <section>
-    <p>入力中の内容は保存されません。［下書き保存］を押したときに保存されます。</p>
-    <form method="post">
-      {% csrf_token %}
-      <input type="hidden" name="notebook_id" value="{{ notebook_id }}">
-      <input type="hidden" name="reply_to_message_id" value="{{ reply_to_message_id }}">
-      {{ form.non_field_errors }}
-      <label for="id_content">{{ form.content.label }}</label>
-      {{ form.content }}{{ form.content.errors }}
-      <button type="submit">下書き保存</button>
-    </form>
-  </section>
-</main></body>
+  <main class="mx-shell">
+    {% if operation_error %}<p class="mx-error" role="alert">{{ operation_error }}</p>{% endif %}
+    {% if review %}
+      <section class="mx-panel" aria-labelledby="send-review-heading">
+        <h2 id="send-review-heading">送信内容の確認</h2>
+        <p class="mx-state-line">宛先：施設</p>
+        {% if reply_to_message %}
+          <details class="mx-compose-source" open>
+            <summary class="mx-compose-source__title">返信元のメッセージ</summary>
+            <p>送信者：{{ reply_to_message.sender.full_name }}</p>
+            <p>送信日時：{{ reply_to_message.sent_at|date:"Y年n月j日 H:i" }}</p>
+            <p class="mx-compose-source__content">{{ reply_to_message.content }}</p>
+          </details>
+        {% elif notebook %}<p class="mx-compose-source__title">返信先：{{ notebook.target_date|date:"Y年n月j日" }}の公開済み連絡帳</p>{% endif %}
+        <div class="mx-detail-message"><p class="mx-detail-message__content">{{ review_payload.content|linebreaksbr }}</p></div>
+        <form method="post" class="mx-compose-stack">
+          {% csrf_token %}
+          <input type="hidden" name="review_token" value="{{ review_token }}">
+          <input type="hidden" name="content" value="{{ review_payload.content }}">
+          <input type="hidden" name="notebook_id" value="{{ notebook_id }}">
+          <input type="hidden" name="reply_to_message_id" value="{{ reply_to_message_id }}">
+          <div class="mx-form-actions mx-form-actions--confirm">
+            <button class="mx-button--outline" type="submit" name="action" value="return_to_input">入力に戻る</button>
+            <button class="mx-button--primary" type="submit" name="action" value="send_confirmed">送信する</button>
+          </div>
+        </form>
+      </section>
+    {% else %}
+      <section class="mx-panel" aria-labelledby="compose-heading">
+        <h2 id="compose-heading">メッセージ本文</h2>
+        <p class="mx-state-line">入力中の内容は保存されません。下書き保存または送信確認を選んでください。</p>
+        {% if reply_to_message %}
+          <details class="mx-compose-source" open>
+            <summary class="mx-compose-source__title">返信元のメッセージ</summary>
+            <p>送信者：{{ reply_to_message.sender.full_name }}</p>
+            <p>送信日時：{{ reply_to_message.sent_at|date:"Y年n月j日 H:i" }}</p>
+            <p class="mx-compose-source__content">{{ reply_to_message.content }}</p>
+          </details>
+        {% elif notebook %}<p class="mx-compose-source__title">返信先：{{ notebook.target_date|date:"Y年n月j日" }}の公開済み連絡帳</p>{% endif %}
+        <form method="post" class="mx-compose-stack">
+          {% csrf_token %}
+          <input type="hidden" name="notebook_id" value="{{ notebook_id }}">
+          <input type="hidden" name="reply_to_message_id" value="{{ reply_to_message_id }}">
+          {{ form.non_field_errors }}
+          <label class="mx-field" for="id_content">{{ form.content.label }}
+            {{ form.content }}
+          </label>
+          {{ form.content.errors }}
+          <div class="mx-form-actions mx-form-actions--confirm">
+            <button class="mx-button--outline" type="submit" name="action" value="save">下書き保存</button>
+            <button class="mx-button--primary" type="submit" name="action" value="review">送信確認へ</button>
+          </div>
+        </form>
+      </section>
+    {% endif %}
+  </main>
+</body>
 </html>

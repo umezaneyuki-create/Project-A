@@ -247,7 +247,7 @@ class StaffFamilyNotebookE2ETests(TestCase):
             close_image_file()
         self.assertTrue(image_bytes)
 
-        # Family sends a direct notebook reply, then staff receives it and records its response status.
+        # Family confirms a notebook reply before sending; staff receives it and records its response status.
         reply_body = "連絡帳を確認しました。ありがとうございます。"
         draft_page = family_client.post("/family/messages/new/", {
             "notebook_id": notebook.pk,
@@ -255,8 +255,15 @@ class StaffFamilyNotebookE2ETests(TestCase):
         })
         self.assertEqual(draft_page.status_code, 302)
         draft = ContactMessageDraft.objects.get(author=self.family, notebook=notebook)
+        review = family_client.post(f"/family/messages/drafts/{draft.pk}/", {
+            "action": "review", "content": reply_body,
+        })
+        self.assertEqual(review.status_code, 200)
+        self.assertFalse(ContactMessage.objects.filter(sender=self.family).exists())
         sent = family_client.post(f"/family/messages/drafts/{draft.pk}/", {
-            "action": "send", "content": reply_body,
+            "action": "send_confirmed",
+            "review_token": review.context["review_token"],
+            "content": reply_body,
         })
         self.assertEqual(sent.status_code, 302)
         message = ContactMessage.objects.get(sender=self.family, notebook=notebook)

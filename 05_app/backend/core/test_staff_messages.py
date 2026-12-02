@@ -111,6 +111,55 @@ class StaffMessageViewTests(TestCase):
         self.assertTrue(ContactMessage.objects.filter(pk=other.pk).exists())
         self.assertTrue(ContactMessageDraft.objects.filter(pk=own_draft.pk).exists())
 
+    def test_single_recipient_composer_hides_history_and_returns_to_filtered_selection(self):
+        source = self.incoming(body="返信元全文をここで確認")
+        return_to = "/staff/messages/?tab=inbox&ordering=oldest"
+        filtered = self.client.get(
+            f"/staff/messages/users/{self.facility_user.pk}/",
+            {"sender": "架空家族", "response_status": "未対応", "from": timezone.localdate().isoformat(),
+             "to": timezone.localdate().isoformat(), "ordering": "oldest", "message": source.pk,
+             "return_to": return_to},
+        )
+        self.assertEqual(filtered.status_code, 200)
+        self.assertContains(filtered, "新規連絡")
+        self.assertContains(filtered, "data-history-url=")
+
+        reply_draft = create_message_draft(
+            type("Request", (), {"user": self.staff})(), content="返信本文",
+            facility_user_id=self.facility_user.pk, reply_to_message_id=source.pk,
+        )
+        composer = self.client.get(
+            f"/staff/messages/users/{self.facility_user.pk}/",
+            {"draft": reply_draft.pk, "sender": "架空家族", "response_status": "未対応",
+             "from": timezone.localdate().isoformat(), "to": timezone.localdate().isoformat(), "ordering": "oldest",
+             "message": source.pk, "return_to": return_to},
+        )
+        self.assertEqual(composer.status_code, 200)
+        self.assertContains(composer, "<h1>返信</h1>", html=True)
+        self.assertContains(composer, "対象利用者・送信先：対象利用者")
+        self.assertContains(composer, "返信元全文をここで確認")
+        self.assertContains(composer, 'id="save-status"')
+        self.assertContains(composer, 'data-autosave="/staff/messages/drafts/autosave/"')
+        self.assertNotContains(composer, "履歴を絞り込む")
+        self.assertNotContains(composer, "メッセージ履歴")
+        self.assertNotContains(composer, 'class="mx-nav"')
+        self.assertContains(composer, "sender=%E6%9E%B6%E7%A9%BA%E5%AE%B6%E6%97%8F")
+        self.assertContains(composer, "response_status=%E6%9C%AA%E5%AF%BE%E5%BF%9C")
+        self.assertContains(composer, "ordering=oldest")
+        self.assertContains(composer, "tab=inbox")
+
+    def test_new_single_recipient_composer_has_no_reply_source_and_keeps_existing_controls(self):
+        response = self.client.get(
+            f"/staff/messages/users/{self.facility_user.pk}/?compose=1"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "<h1>新規連絡</h1>", html=True)
+        self.assertContains(response, "下書きを保存")
+        self.assertContains(response, "送信")
+        self.assertNotContains(response, "返信元のメッセージ")
+        self.assertNotContains(response, "履歴を絞り込む")
+        self.assertNotContains(response, "メッセージ履歴")
+
     def test_message_queue_visual_controls_match_tab_and_preserve_search_values(self):
         self.incoming(body="A2-3表示確認")
         response = self.client.get("/staff/messages/", {
@@ -447,6 +496,30 @@ class StaffMessageViewTests(TestCase):
         self.assertEqual(response.context["return_to"], "/staff/messages/")
         self.assertContains(response, 'href="/staff/messages/"')
         self.assertContains(response, 'href="/staff/">職員ページへ戻る</a>')
+        self.assertContains(response, "core/message-experience.css?v=1.3")
+        self.assertContains(response, 'class="staff-notebook staff-message-page mx-theme mx-theme--staff"')
+        self.assertContains(response, "履歴を絞り込む")
+
+    def test_user_history_opens_selected_message_inside_its_card(self):
+        first = self.incoming(body="選択した本文をカード内に表示")
+        self.incoming(body="別カードは閉じたまま")
+        return_to = "/staff/messages/?tab=inbox&status=未対応&ordering=oldest"
+        response = self.client.get(
+            f"/staff/messages/users/{self.facility_user.pk}/",
+            {"message": first.pk, "sender": "家族", "response_status": "未対応",
+             "from": "2026-01-01", "to": "2026-12-31", "ordering": "oldest",
+             "return_to": return_to},
+        )
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode()
+        self.assertIn(f'data-message-id="{first.pk}" open', html)
+        self.assertEqual(html.count(" data-message-id="), 2)
+        self.assertEqual(html.count(" open>"), 1)
+        self.assertContains(response, "選択した本文をカード内に表示")
+        self.assertContains(response, "mx-detail-toggle")
+        self.assertContains(response, "閉じる")
+        self.assertContains(response, "mx-search-field")
+        self.assertContains(response, 'name="response_status" value="対応中"')
 
     def test_user_history_back_link_preserves_safe_list_filters(self):
         self.incoming(body="検索条件引継ぎ確認")
