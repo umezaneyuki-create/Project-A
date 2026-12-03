@@ -571,7 +571,8 @@ class MealMenuWorkflowIntegrationTests(TransactionTestCase):
     def test_t09_ai_reading_is_unavailable_and_has_no_application_route(self):
         response = self.client.get("/staff/meal-menus/?date=2026-11-08")
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "今後対応予定です。現在は未実装のため、AI読取は実行できません。")
+        self.assertContains(response, "AI読取（準備中）")
+        self.assertContains(response, "現在、通常のAI読取は実行できません。")
         self.assertNotContains(response, "AI読取を開始")
         self.assertNotContains(response, "AI読取を実行")
         self.assertNotContains(response, "開発用：既存原本から模擬候補を確認")

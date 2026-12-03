@@ -1,38 +1,59 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CSVデータから食事メニューを作成 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0">
+  <link rel="stylesheet" href="{% static 'core/meal-menu-experience.css' %}?v=1.1">
 </head>
-<body>
-  <main>
-    <p><a href="{% url 'meal-menu-list' %}?month={{ target_month }}">A-3食事メニュー管理へ戻る</a></p>
-    <h1>CSVデータから食事メニューを作成</h1>
-    <p>読み込み段階ではNo.7・No.8へ保存しません。</p>
+<body class="activity-page meal-menu-page meal-csv-page">
+  <header class="activity-header">
+    <a class="activity-back" href="{% url 'meal-menu-list' %}?month={{ target_month }}" aria-label="食事メニュー管理へ戻る"><span aria-hidden="true">‹</span><span class="meal-menu-back-label">食事メニュー管理へ戻る</span></a>
+    <h1>CSVデータから食事メニューを作成</h1><span aria-hidden="true"></span>
+  </header>
+  <main class="activity-shell meal-subpage-shell">
+    <ol class="meal-flow" aria-label="CSV取込の進行状況">
+      <li{% if not form_ready %} aria-current="step"{% endif %} data-step="1">開始</li>
+      <li{% if form_ready %} aria-current="step"{% endif %} data-step="2">読込条件</li>
+      <li data-step="3">候補確認</li>
+      <li data-step="4">確定登録</li>
+    </ol>
+    {% if error_message %}<p class="activity-alert" role="alert">{{ error_message }}</p>{% endif %}
     {% if not form_ready %}
-      <p>{{ target_month }}のCSV取込候補を作成します。</p>
-      <form method="post">
-        {% csrf_token %}
-        <input type="hidden" name="action" value="begin">
-        <button type="submit">はじめる</button>
-      </form>
+      <section class="activity-group meal-subpage-card meal-csv-intro" aria-labelledby="csv-start-heading">
+        <div class="activity-group__header"><div><h2 id="csv-start-heading">CSV取込をはじめる</h2><p>対象年月：{{ target_month }}</p></div><span class="activity-status">開始</span></div>
+        <p>読み込み後に候補・要確認事項・重複を確認してから確定します。</p>
+        <p class="activity-help">ファイルを読み込んだだけでは、献立表原本や食事メニューは保存されません。</p>
+        <form class="meal-form-submit" method="post">{% csrf_token %}<input type="hidden" name="action" value="begin"><button class="activity-button activity-button--primary" type="submit">はじめる</button></form>
+      </section>
     {% else %}
-      {% if error_message %}<p role="alert">{{ error_message }}</p>{% endif %}
-      <form method="post" enctype="multipart/form-data">
-        {% csrf_token %}
-        <input type="hidden" name="import_token" value="{{ import_token }}">
-        {{ form.as_p }}
-        <button type="submit">ファイルを読み込む</button>
-      </form>
+      <section class="activity-group meal-subpage-card" aria-labelledby="csv-conditions-heading">
+        <div class="activity-group__header"><div><h2 id="csv-conditions-heading">読込条件を指定</h2><p>{{ target_month }}のCSV取込候補を作成します。読み込み時点では正式登録されません。</p></div><span class="activity-status">読込条件</span></div>
+        <form class="meal-csv-form" method="post" enctype="multipart/form-data" data-csv-import-form>
+          {% csrf_token %}<input type="hidden" name="import_token" value="{{ import_token }}">
+          {% if form.non_field_errors %}<div class="activity-alert" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+          <div class="meal-form-fields">{% for field in form %}<div class="meal-form-field field--{{ field.name }}{% if field.errors %} has-error{% endif %}"><label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required-mark">必須</span>{% else %}<span class="optional-mark">任意</span>{% endif %}</label>{{ field }}{% if field.errors %}<div class="field-error" role="alert">{{ field.errors }}</div>{% endif %}{% if field.name == 'csv_file' %}<ul class="meal-csv-facts"><li>CSV・5MB以下</li><li>データ行1,000件まで</li><li>UTF-8／BOM付きUTF-8／CP932</li></ul>{% endif %}{% if field.name == 'target_month' %}<span class="helptext">表示中の月から設定されています。</span>{% endif %}</div>{% endfor %}</div>
+          <div class="meal-form-submit"><button class="activity-button activity-button--secondary" type="submit" name="action" value="back" formnovalidate>戻る</button><button class="activity-button activity-button--primary" type="submit" name="action" value="read" data-csv-read-button>ファイルを読み込む</button></div>
+        </form>
+      </section>
       <script>
-        const csvFile = document.getElementById("id_csv_file");
-        const documentName = document.getElementById("id_document_name");
+      (() => {
+        const form = document.querySelector("[data-csv-import-form]");
+        if (!form) return;
+        const csvFile = form.querySelector("#id_csv_file");
+        const documentName = form.querySelector("#id_document_name");
+        const mealType = form.querySelector("#id_meal_type");
+        const readButton = form.querySelector("[data-csv-read-button]");
+        const updateReadiness = () => { if (readButton) readButton.disabled = !(csvFile?.files?.length && mealType?.value); };
         csvFile?.addEventListener("change", () => {
-          if (csvFile.files.length && !documentName.value.trim()) {
-            documentName.value = csvFile.files[0].name;
-          }
+          if (csvFile.files.length && documentName && !documentName.value.trim()) documentName.value = csvFile.files[0].name;
+          updateReadiness();
         });
+        mealType?.addEventListener("change", updateReadiness);
+        updateReadiness();
+      })();
       </script>
     {% endif %}
   </main>

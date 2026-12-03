@@ -1,84 +1,78 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>CSV取込候補確認 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0">
+  <link rel="stylesheet" href="{% static 'core/meal-menu-experience.css' %}?v=1.0">
 </head>
-<body>
-  <main>
-    <p><a href="{% url 'meal-menu-list' %}?month={{ state.target_month }}">A-3食事メニュー管理へ戻る</a></p>
-    <h1>CSV取込候補確認</h1>
-    {% if error_message %}<p role="alert">{{ error_message }}</p>{% endif %}
-    <dl>
-      <dt>対象年月</dt><dd>{{ state.target_month }}</dd>
-      <dt>食事区分</dt><dd>{{ state.meal_type }}</dd>
-      <dt>CSVファイル</dt><dd>{{ state.file_name }}</dd>
-      <dt>文字コード</dt><dd>{{ state.encoding }}</dd>
-      <dt>データ行数</dt><dd>{{ rows|length }}</dd>
-    </dl>
+<body class="activity-page meal-menu-page meal-csv-page">
+  <header class="activity-header">
+    <a class="activity-back" href="{% url 'meal-menu-list' %}?month={{ state.target_month }}" aria-label="食事メニュー管理へ戻る"><span aria-hidden="true">‹</span><span class="meal-menu-back-label">食事メニュー管理へ戻る</span></a>
+    <h1>CSV取込候補確認</h1><span aria-hidden="true"></span>
+  </header>
+  <main class="activity-shell meal-subpage-shell">
+    <ol class="meal-flow" aria-label="CSV取込の進行状況">
+      <li data-step="1">開始</li><li data-step="2">読込条件</li>
+      <li{% if mode == 'review' %} aria-current="step"{% endif %} data-step="3">候補確認</li>
+      <li{% if mode == 'confirm' %} aria-current="step"{% endif %} data-step="4">確定登録</li>
+    </ol>
+    {% if error_message %}<p class="activity-alert" role="alert">{{ error_message }}</p>{% endif %}
+    {% if errors %}<section class="meal-warning-list" role="alert"><h2>確認が必要です</h2><ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul></section>{% endif %}
+
+    <section class="activity-group meal-subpage-card" aria-labelledby="csv-summary-heading">
+      <div class="activity-group__header"><div><h2 id="csv-summary-heading">取込内容</h2><p>候補の内容と重複状態を確認してください。</p></div><span class="activity-status">{{ rows|length }}行</span></div>
+      <dl class="meal-source-info meal-csv-meta">
+        <div><dt>対象年月</dt><dd>{{ state.target_month }}</dd></div><div><dt>食事区分</dt><dd>{{ state.meal_type }}</dd></div>
+        <div><dt>CSVファイル</dt><dd>{{ state.file_name }}</dd></div><div><dt>文字コード</dt><dd>{{ state.encoding }}</dd></div>
+      </dl>
+    </section>
 
     {% if mode == "confirm" %}
-      <h2>確定内容の最終確認</h2>
-      <ul>
-        <li>新規登録：{{ counts.new }}件</li>
-        <li>上書き：{{ counts.overwrite }}件</li>
-        <li>既存保持：{{ counts.keep }}件</li>
-        <li>取込対象外：{{ counts.excluded }}件</li>
-      </ul>
-      <p>確定時はCSV原本をNo.7へ登録し、新規・上書き対象のNo.8へ関連付けます。既存保持・対象外の行は変更しません。</p>
-      <table>
-        <thead><tr><th>#</th><th>判定</th><th>対象日</th><th>食事区分</th><th>料理名・内容</th><th>備考</th><th>処理</th></tr></thead>
-        <tbody>{% for row in rows %}<tr>
-          <td>{{ forloop.counter }}</td><td>{{ row.classification }}</td><td>{{ row.target_date }}</td>
-          <td>{{ state.meal_type }}</td><td>{{ row.menu_content }}</td><td>{{ row.notes }}</td>
-          <td>{% if row.disposition == "exclude" %}取込対象外{% elif row.classification == "新規登録" %}新規登録{% elif row.duplicate_action == "overwrite" %}上書き{% else %}既存保持{% endif %}</td>
-        </tr>{% endfor %}</tbody>
-      </table>
-      <form method="post" action="{% url 'meal-menu-csv-commit' %}">
-        {% csrf_token %}
-        <input type="hidden" name="commit_token" value="{{ commit_token }}">
-        <button type="submit">確定登録</button>
-      </form>
-      <form method="post">
-        {% csrf_token %}
-        <input type="hidden" name="action" value="back">
-        <input type="hidden" name="review_token" value="{{ back_token }}">
-        <button type="submit">候補へ戻る</button>
-      </form>
-    {% else %}
-      <h2>候補を確認・修正</h2>
-      {% if errors %}<div role="alert"><p>確定前に以下を解消してください。</p><ul>{% for error in errors %}<li>{{ error }}</li>{% endfor %}</ul></div>{% endif %}
-      <form method="post">
-        {% csrf_token %}
-        <input type="hidden" name="action" value="review">
-        <input type="hidden" name="review_token" value="{{ review_token }}">
-        <input type="hidden" name="confirm_token" value="{{ confirm_token }}">
-        <table>
-          <thead><tr><th>#</th><th>判定・理由</th><th>取込／対象外</th><th>対象日</th><th>食事区分</th><th>料理名・内容</th><th>備考</th><th>既存メニュー</th><th>重複処理</th></tr></thead>
+      <section class="activity-group meal-subpage-card" aria-labelledby="csv-confirm-heading">
+        <div class="activity-group__header"><div><h2 id="csv-confirm-heading">確定内容の最終確認</h2><p>以下の件数・処理内容で確定します。</p></div><span class="activity-status">確定前</span></div>
+        <dl class="meal-csv-summary">
+          <div><dt>新規登録</dt><dd>{{ counts.new }}件</dd></div><div><dt>上書き</dt><dd>{{ counts.overwrite }}件</dd></div>
+          <div><dt>既存保持</dt><dd>{{ counts.keep }}件</dd></div><div><dt>対象外</dt><dd>{{ counts.excluded }}件</dd></div>
+          <div><dt>確認行数</dt><dd>{{ rows|length }}件</dd></div>
+        </dl>
+        <p class="activity-help meal-confirm-note">確定時はCSV原本をNo.7へ登録し、新規・上書き対象のNo.8へ関連付けます。既存保持・対象外の行は変更しません。</p>
+        <div class="meal-csv-table-wrap"><table class="meal-csv-table">
+          <thead><tr><th scope="col">行</th><th scope="col">判定</th><th scope="col">対象日</th><th scope="col">食事区分</th><th scope="col">料理名・内容</th><th scope="col">備考</th><th scope="col">処理</th></tr></thead>
           <tbody>{% for row in rows %}<tr>
-            <td>{{ forloop.counter }}</td>
-            <td>{{ row.classification }}{% if row.errors %}<ul>{% for error in row.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}{% if row.protected_reason %}<p>{{ row.protected_reason }}</p>{% endif %}</td>
-            <td><select name="row_{{ forloop.counter0 }}_disposition" aria-label="{{ forloop.counter }}行目の処理">
-              <option value=""{% if row.disposition == None or row.disposition == "" %} selected{% endif %}>選択してください</option>
-              <option value="include"{% if row.disposition == "include" %} selected{% endif %}>取り込む</option>
-              <option value="exclude"{% if row.disposition == "exclude" %} selected{% endif %}>取込対象外</option>
-            </select></td>
-            <td><input name="row_{{ forloop.counter0 }}_target_date" value="{{ row.target_date }}" aria-label="{{ forloop.counter }}行目の対象日"></td>
-            <td>{{ state.meal_type }}</td>
-            <td><textarea name="row_{{ forloop.counter0 }}_menu_content" aria-label="{{ forloop.counter }}行目の料理名・内容">{{ row.menu_content }}</textarea></td>
-            <td><textarea name="row_{{ forloop.counter0 }}_notes" aria-label="{{ forloop.counter }}行目の備考">{{ row.notes }}</textarea></td>
-            <td>{% if can_view and row.existing_menu_id %}<strong>{{ row.existing_menu_content }}</strong><p>{{ row.existing_notes|default:"－" }}</p>{% elif row.existing_menu_id %}既存メニューがあります（内容は閲覧権限がないため非表示）{% else %}－{% endif %}</td>
-            <td>{% if row.classification == "重複確認" and not row.protected_reason %}<select name="row_{{ forloop.counter0 }}_duplicate_action" aria-label="{{ forloop.counter }}行目の重複処理">
-              <option value=""{% if not row.duplicate_action %} selected{% endif %}>選択してください</option>
-              <option value="keep"{% if row.duplicate_action == "keep" %} selected{% endif %}>既存メニューを保持</option>
-              {% if can_edit %}<option value="overwrite"{% if row.duplicate_action == "overwrite" %} selected{% endif %}>取込内容で上書き</option>{% endif %}
-            </select>{% elif row.classification == "重複確認" %}既存メニューを保持{% else %}－{% endif %}</td>
+            <td>{{ forloop.counter }}</td><td>{{ row.classification }}</td><td>{{ row.target_date }}</td><td>{{ state.meal_type }}</td>
+            <td class="meal-preserve-lines">{{ row.menu_content }}</td><td class="meal-preserve-lines">{{ row.notes }}</td>
+            <td>{% if row.disposition == "exclude" %}<span class="meal-state meal-state--muted">取込対象外</span>{% elif row.classification == "新規登録" %}<span class="meal-state">新規登録</span>{% elif row.duplicate_action == "overwrite" %}<span class="meal-state meal-state--warning">上書き</span>{% else %}<span class="meal-state meal-state--muted">既存保持</span>{% endif %}</td>
           </tr>{% endfor %}</tbody>
-        </table>
-        <button type="submit">候補を再判定</button>
-        <button type="submit" name="action" value="confirm">確定内容を確認</button>
-      </form>
+        </table></div>
+        <div class="meal-csv-actions">
+          <form method="post">{% csrf_token %}<input type="hidden" name="action" value="back"><input type="hidden" name="review_token" value="{{ back_token }}"><button class="activity-button activity-button--secondary" type="submit">候補へ戻る</button></form>
+          <form method="post" action="{% url 'meal-menu-csv-commit' %}">{% csrf_token %}<input type="hidden" name="commit_token" value="{{ commit_token }}"><button class="activity-button activity-button--primary" type="submit" {% if errors %}disabled{% endif %}>確定登録</button></form>
+        </div>
+      </section>
+    {% else %}
+      <section class="activity-group meal-subpage-card" aria-labelledby="csv-review-heading">
+        <div class="activity-group__header"><div><h2 id="csv-review-heading">候補を確認・修正</h2><p>要確認や重複が残る場合は、すべて解消するまで確定できません。</p></div><span class="activity-status">候補確認</span></div>
+        <form method="post" class="meal-csv-review-form">
+          {% csrf_token %}<input type="hidden" name="action" value="review"><input type="hidden" name="review_token" value="{{ review_token }}"><input type="hidden" name="confirm_token" value="{{ confirm_token }}">
+          <div class="meal-csv-table-wrap"><table class="meal-csv-table">
+            <thead><tr><th scope="col">行・判定／理由</th><th scope="col">取込</th><th scope="col">対象日</th><th scope="col">食事区分</th><th scope="col">料理名・内容</th><th scope="col">備考</th><th scope="col">既存メニュー</th><th scope="col">重複処理</th></tr></thead>
+            <tbody>{% for row in rows %}<tr>
+              <td><strong>{{ forloop.counter }}｜{{ row.classification }}</strong>{% if row.errors %}<ul class="meal-row-errors">{% for error in row.errors %}<li>{{ error }}</li>{% endfor %}</ul>{% endif %}{% if row.protected_reason %}<p class="meal-protected-reason">{{ row.protected_reason }}</p>{% endif %}</td>
+              <td><label class="visually-hidden" for="row-{{ forloop.counter0 }}-disposition">{{ forloop.counter }}行目の処理</label><select id="row-{{ forloop.counter0 }}-disposition" name="row_{{ forloop.counter0 }}_disposition" aria-label="{{ forloop.counter }}行目の処理"><option value=""{% if row.disposition == None or row.disposition == "" %} selected{% endif %}>選択してください</option><option value="include"{% if row.disposition == "include" %} selected{% endif %}>取り込む</option><option value="exclude"{% if row.disposition == "exclude" %} selected{% endif %}>対象外</option></select></td>
+              <td><label class="visually-hidden" for="row-{{ forloop.counter0 }}-date">{{ forloop.counter }}行目の対象日</label><input id="row-{{ forloop.counter0 }}-date" name="row_{{ forloop.counter0 }}_target_date" value="{{ row.target_date }}" aria-label="{{ forloop.counter }}行目の対象日"></td>
+              <td>{{ state.meal_type }}</td>
+              <td><label class="visually-hidden" for="row-{{ forloop.counter0 }}-content">{{ forloop.counter }}行目の料理名・内容</label><textarea id="row-{{ forloop.counter0 }}-content" name="row_{{ forloop.counter0 }}_menu_content" aria-label="{{ forloop.counter }}行目の料理名・内容">{{ row.menu_content }}</textarea></td>
+              <td><label class="visually-hidden" for="row-{{ forloop.counter0 }}-notes">{{ forloop.counter }}行目の備考</label><textarea id="row-{{ forloop.counter0 }}-notes" name="row_{{ forloop.counter0 }}_notes" aria-label="{{ forloop.counter }}行目の備考">{{ row.notes }}</textarea></td>
+              <td>{% if can_view and row.existing_menu_id %}<strong class="meal-preserve-lines">{{ row.existing_menu_content }}</strong><p>{{ row.existing_notes|default:"－" }}</p>{% elif row.existing_menu_id %}<span>既存メニューがあります（内容は閲覧権限がないため非表示）</span>{% else %}－{% endif %}</td>
+              <td>{% if row.classification == "重複確認" and not row.protected_reason %}<label class="visually-hidden" for="row-{{ forloop.counter0 }}-duplicate">{{ forloop.counter }}行目の重複処理</label><select id="row-{{ forloop.counter0 }}-duplicate" name="row_{{ forloop.counter0 }}_duplicate_action" aria-label="{{ forloop.counter }}行目の重複処理"><option value=""{% if not row.duplicate_action %} selected{% endif %}>選択してください</option><option value="keep"{% if row.duplicate_action == "keep" %} selected{% endif %}>既存メニューを保持</option>{% if can_edit %}<option value="overwrite"{% if row.duplicate_action == "overwrite" %} selected{% endif %}>取込内容で上書き</option>{% endif %}</select>{% elif row.classification == "重複確認" %}<span class="meal-state meal-state--warning">既存保持（上書き不可）</span>{% else %}－{% endif %}</td>
+            </tr>{% endfor %}</tbody>
+          </table></div>
+          <div class="meal-csv-actions"><button class="activity-button activity-button--secondary" type="submit">候補を再判定</button><button class="activity-button activity-button--primary" type="submit" name="action" value="confirm">確定内容を確認</button></div>
+        </form>
+      </section>
     {% endif %}
   </main>
 </body>

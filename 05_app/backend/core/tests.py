@@ -7351,6 +7351,153 @@ class MealMenuTests(TestCase):
             menu_content=content, notes="架空テスト",
         )
 
+    def test_meal_menu_visual_page_keeps_month_selection_and_disabled_ai_entry(self):
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/meal-menus/?month=2026-11&date=2026-11-07")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "meal-menu-experience.css?v=1.0")
+        self.assertContains(response, "data-month-calendar")
+        self.assertContains(response, "月曜日始まり")
+        self.assertContains(response, "AI読取（準備中）")
+        self.assertContains(response, "disabled aria-disabled=\"true\"")
+        self.assertContains(response, "data-open-dialog=\"meal-create-dialog\"")
+
+    def test_meal_menu_create_modal_keeps_existing_signed_post_fields(self):
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/meal-menus/?month=2026-11&date=2026-11-07")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "meal-create-dialog")
+        self.assertContains(response, 'name="menu_token"')
+        self.assertContains(response, 'name="meal_type"')
+        self.assertContains(response, 'name="menu_content"')
+        self.assertContains(response, 'name="notes"')
+        self.assertContains(response, "対象日は選択中の日付です")
+
+    def test_meal_menu_edit_page_retains_existing_tokenized_form_in_modal_markup(self):
+        item = self._create().meal_menu
+        self.client.force_login(self.staff)
+        list_response = self.client.get("/staff/meal-menus/?month=2026-11&date=2026-11-07")
+        edit_response = self.client.get(f"/staff/meal-menus/{item.pk}/edit/")
+
+        self.assertEqual(list_response.status_code, 200)
+        self.assertContains(list_response, f'data-edit-url="/staff/meal-menus/{item.pk}/edit/"')
+        self.assertEqual(edit_response.status_code, 200)
+        self.assertContains(edit_response, "data-meal-edit-content")
+        self.assertContains(edit_response, 'name="menu_token"')
+        self.assertContains(edit_response, 'name="menu_content"')
+
+    def test_meal_source_and_csv_start_pages_use_shared_visual_theme(self):
+        self.client.force_login(self.staff)
+        source_response = self.client.get("/staff/meal-menu-sources/")
+        csv_response = self.client.get("/staff/meal-menu-csv/?month=2026-11")
+
+        self.assertEqual(source_response.status_code, 200)
+        self.assertContains(source_response, "meal-menu-experience.css?v=1.0")
+        self.assertContains(source_response, "PDF・JPEG・PNG")
+        self.assertContains(source_response, "登録済みの献立表原本はありません")
+        self.assertEqual(csv_response.status_code, 200)
+        self.assertContains(csv_response, "meal-menu-experience.css?v=1.1")
+        self.assertContains(csv_response, "meal-flow")
+        self.assertContains(csv_response, "読み込んだだけでは")
+
+    def test_meal_csv_conditions_place_document_name_encoding_and_notes_in_approved_grid(self):
+        from pathlib import Path
+
+        self.client.force_login(self.staff)
+        start = self.client.get("/staff/meal-menu-csv/?month=2026-12")
+        self.assertEqual(start.status_code, 200)
+        self.assertContains(start, "開始")
+        self.assertContains(start, "対象年月：2026-12")
+        begin = self.client.post("/staff/meal-menu-csv/?month=2026-12", {"action": "begin"})
+        self.assertEqual(begin.status_code, 302)
+        conditions = self.client.get(begin.url)
+        self.assertEqual(conditions.status_code, 200)
+        self.assertContains(conditions, "meal-menu-experience.css?v=1.1")
+        self.assertContains(conditions, 'class="meal-form-field field--document_name"')
+        self.assertContains(conditions, 'class="meal-form-field field--encoding"')
+        self.assertContains(conditions, 'class="meal-form-field field--notes"')
+
+        stylesheet = Path(__file__).resolve().parent / "static" / "core" / "meal-menu-experience.css"
+        css = stylesheet.read_text(encoding="utf-8")
+        self.assertIn('grid-template-areas:"target_month meal_type" "provider_name provider_name_new" "csv_file csv_file" "document_name encoding" "notes notes"', css)
+        self.assertIn(".meal-csv-page .meal-csv-form .field--notes{grid-area:notes}", css)
+
+    def test_meal_csv_start_back_and_reentry_reset_only_ready_session_state(self):
+        self.client.force_login(self.staff)
+        session = self.client.session
+        session["meal_menu_csv_form_ready"] = True
+        session["unrelated_session_value"] = "preserve-me"
+        session.save()
+        baseline = (MealMenu.objects.count(), MealMenuSource.objects.count(), OperationHistory.objects.count())
+
+        start = self.client.get("/staff/meal-menu-csv/?month=2026-12")
+        self.assertEqual(start.status_code, 200)
+        self.assertFalse(start.context["form_ready"])
+        self.assertContains(start, "対象年月：2026-12")
+        self.assertEqual(self.client.session.get("unrelated_session_value"), "preserve-me")
+        self.assertNotIn("meal_menu_csv_form_ready", self.client.session)
+        self.assertEqual(self.client.session.get("_auth_user_id"), str(self.staff.pk))
+
+        begin = self.client.post("/staff/meal-menu-csv/?month=2026-12", {"action": "begin"})
+        self.assertEqual(begin.status_code, 302)
+        self.assertEqual(begin.url, "/staff/meal-menu-csv/?month=2026-12&stage=conditions")
+        conditions = self.client.get(begin.url)
+        self.assertEqual(conditions.status_code, 200)
+        self.assertTrue(conditions.context["form_ready"])
+        self.assertContains(conditions, 'name="action" value="back"')
+        self.assertEqual(self.client.session.get("unrelated_session_value"), "preserve-me")
+
+        back = self.client.post(begin.url, {"action": "back"})
+        self.assertEqual(back.status_code, 302)
+        self.assertEqual(back.url, "/staff/meal-menu-csv/?month=2026-12")
+        self.assertNotIn("meal_menu_csv_form_ready", self.client.session)
+        self.assertEqual(self.client.session.get("unrelated_session_value"), "preserve-me")
+        start_again = self.client.get(back.url)
+        self.assertEqual(start_again.status_code, 200)
+        self.assertFalse(start_again.context["form_ready"])
+
+        begin_again = self.client.post(back.url, {"action": "begin"})
+        self.assertEqual(begin_again.status_code, 302)
+        self.assertEqual(self.client.get(begin_again.url).context["form_ready"], True)
+        dashboard = self.client.get("/staff/meal-menus/?month=2026-12")
+        self.assertEqual(dashboard.status_code, 200)
+        reentry = self.client.get("/staff/meal-menu-csv/?month=2026-12")
+        self.assertEqual(reentry.status_code, 200)
+        self.assertFalse(reentry.context["form_ready"])
+        self.assertNotIn("meal_menu_csv_form_ready", self.client.session)
+        self.assertEqual(self.client.session.get("unrelated_session_value"), "preserve-me")
+        self.assertEqual(self.client.session.get("_auth_user_id"), str(self.staff.pk))
+        self.assertEqual(
+            (MealMenu.objects.count(), MealMenuSource.objects.count(), OperationHistory.objects.count()),
+            baseline,
+        )
+
+    def test_meal_csv_validation_error_keeps_conditions_stage_and_unrelated_session(self):
+        self.client.force_login(self.staff)
+        session = self.client.session
+        session["unrelated_session_value"] = "preserve-me"
+        session.save()
+        begin = self.client.post("/staff/meal-menu-csv/?month=2026-12", {"action": "begin"})
+        self.assertEqual(begin.status_code, 302)
+
+        response = self.client.post(begin.url, {
+            "action": "read",
+            "target_month": "2026-12",
+            "meal_type": "",
+            "provider_name": "",
+            "provider_name_new": "",
+            "document_name": "",
+            "notes": "",
+            "encoding": "auto",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["form_ready"])
+        self.assertTrue(response.context["form"].errors)
+        self.assertTrue(self.client.session.get("meal_menu_csv_form_ready"))
+        self.assertEqual(self.client.session.get("unrelated_session_value"), "preserve-me")
+
     def test_create_stores_no7_reference_as_null_and_writes_no29_history(self):
         result = self._create()
         self.assertTrue(result.created)

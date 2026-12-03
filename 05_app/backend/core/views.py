@@ -5202,11 +5202,23 @@ def meal_menu_csv_start(request):
         initial={"target_month": raw_month, "encoding": "auto"},
     )
     error_message = None
-    if request.method == "POST" and request.POST.get("action") == "begin":
-        request.session[form_ready_key] = True
+    stage = request.GET.get("stage", "start")
+    if request.method == "POST":
+        action = request.POST.get("action")
+        if action == "begin":
+            request.session[form_ready_key] = True
+            request.session.modified = True
+            return redirect(f"/staff/meal-menu-csv/?month={raw_month}&stage=conditions")
+        if action == "back":
+            request.session.pop(form_ready_key, None)
+            request.session.modified = True
+            return redirect(f"/staff/meal-menu-csv/?month={raw_month}")
+    elif stage != "conditions":
+        request.session.pop(form_ready_key, None)
         request.session.modified = True
-        return redirect(f"/staff/meal-menu-csv/?month={raw_month}")
-    form_ready = bool(request.session.get(form_ready_key))
+    form_ready = bool(request.session.get(form_ready_key)) and (
+        request.method == "POST" or stage == "conditions"
+    )
     if not form_ready:
         return render(request, "core/meal_menu_csv_import.html", {
             "form": None,

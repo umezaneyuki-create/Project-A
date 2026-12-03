@@ -1,25 +1,39 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ source.document_name }} | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0">
+  <link rel="stylesheet" href="{% static 'core/meal-menu-experience.css' %}?v=1.0">
 </head>
-<body>
-  <main>
-    <p><a href="{% url 'meal-menu-source-list' %}?month={{ source.target_month }}">原本一覧へ戻る</a></p>
-    <h1>{{ source.document_name }}</h1>
-    {% if message %}<p role="status">{{ message }}</p>{% endif %}
-    <dl>
-      <dt>対象年月</dt><dd>{{ source.target_month }}</dd>
-      <dt>提供元名称</dt><dd>{{ source.provider_name|default:"－" }}</dd>
-      <dt>原本登録方法</dt><dd>{{ source.get_registration_method_display }}</dd>
-      <dt>備考</dt><dd>{{ source.notes|default:"－" }}</dd>
-      <dt>登録日時</dt><dd>{{ source.created_at }}</dd>
-      <dt>更新日時</dt><dd>{{ source.updated_at }}</dd>
-    </dl>
-    <p><a href="{% url 'meal-menu-source-file' source.pk %}" target="_blank" rel="noopener">原本をアプリ内で閲覧</a></p>
-    {% if ai_mock_ui_enabled and ai_mock_source_supported %}<p><a href="{% url 'meal-menu-ai-mock-start' source.pk %}">開発用・模擬候補確認</a>（実AI解析ではありません）</p>{% endif %}
+<body class="activity-page meal-menu-page meal-source-page">
+  <header class="activity-header">
+    <a class="activity-back" href="{% url 'meal-menu-source-list' %}?month={{ source.target_month }}" aria-label="原本一覧へ戻る"><span aria-hidden="true">‹</span><span class="meal-menu-back-label">原本一覧へ戻る</span></a>
+    <h1>献立表原本の詳細</h1><span aria-hidden="true"></span>
+  </header>
+  <main class="activity-shell meal-subpage-shell">
+    {% if message %}<p class="activity-notice" role="status">{{ message }}</p>{% endif %}
+    <section class="activity-group meal-subpage-card" aria-labelledby="source-detail-heading">
+      <div class="activity-group__header"><div><h2 id="source-detail-heading">{{ source.document_name }}</h2><p>登録された原本の情報</p></div><span class="activity-status">{{ source.get_registration_method_display }}</span></div>
+      <dl class="meal-source-info">
+        <div><dt>対象年月</dt><dd>{{ source.target_month }}</dd></div>
+        <div><dt>提供元名称</dt><dd>{{ source.provider_name|default:"－" }}</dd></div>
+        <div><dt>資料名</dt><dd>{{ source.document_name }}</dd></div>
+        <div><dt>原本登録方法</dt><dd>{{ source.get_registration_method_display }}</dd></div>
+        <div><dt>備考</dt><dd>{{ source.notes|default:"－" }}</dd></div>
+        <div><dt>登録日時</dt><dd>{{ source.created_at }}</dd></div>
+        <div><dt>更新日時</dt><dd>{{ source.updated_at }}</dd></div>
+      </dl>
+      <div class="meal-source-actions">
+        <a class="activity-button activity-button--primary" href="{% url 'meal-menu-source-file' source.pk %}" target="_blank" rel="noopener">原本をアプリ内で閲覧</a>
+        <a class="activity-button activity-button--secondary" href="{% url 'meal-menu-source-list' %}?month={{ source.target_month }}">原本一覧へ戻る</a>
+        <a class="activity-button activity-button--secondary" href="{% url 'meal-menu-list' %}?month={{ source.target_month }}">食事メニュー管理へ戻る</a>
+        {% if ai_mock_ui_enabled and ai_mock_source_supported %}<a class="meal-dev-action" href="{% url 'meal-menu-ai-mock-start' source.pk %}">開発用・模擬候補確認</a><span class="activity-muted">実AI解析ではありません。</span>{% endif %}
+      </div>
+    </section>
+    <p class="activity-help">献立表原本の登録・参照は、No.8食事メニューの登録・変更とは別に管理されます。</p>
   </main>
 </body>
 </html>

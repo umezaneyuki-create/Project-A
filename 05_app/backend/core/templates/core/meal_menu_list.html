@@ -1,95 +1,257 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>食事メニュー管理 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0">
+  <link rel="stylesheet" href="{% static 'core/meal-menu-experience.css' %}?v=1.0">
 </head>
-<body>
-  <main>
-    <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
+<body class="activity-page meal-menu-page">
+  <header class="activity-header">
+    <a class="activity-back" href="{% url 'staff-home' %}" aria-label="職員ページへ戻る"><span aria-hidden="true">‹</span><span class="meal-menu-back-label">職員ページへ戻る</span></a>
     <h1>食事メニュー管理</h1>
-    <aside aria-labelledby="meal-menu-ai-status" role="note">
-      <h2 id="meal-menu-ai-status">AI読取</h2>
-      <p>今後対応予定です。現在は未実装のため、AI読取は実行できません。</p>
-      {% if ai_mock_ui_enabled and can_view_sources %}<p><a href="{% url 'meal-menu-source-list' %}">開発用：既存原本から模擬候補を確認</a>（実AI解析ではありません）</p>{% endif %}
-    </aside>
-    {% if can_view_sources or can_create_sources %}
-      <p><a href="{% url 'meal-menu-source-list' %}">献立表原本一覧・登録</a></p>
-    {% endif %}
-    {% if can_create_sources %}
-      <p><a href="{% url 'meal-menu-csv-start' %}?month={{ target_month }}">CSVデータから食事メニューを作成</a></p>
-    {% endif %}
-    {% if can_view_sources %}
-      <form method="get">
-        <label for="menu-month">対象月</label>
-        <input id="menu-month" type="month" name="month" value="{{ target_month }}" required>
-        <button type="submit">月間献立を見る</button>
-      </form>
-      <table>
-        <caption>{{ target_month }} 月間献立</caption>
-        <thead><tr><th>日</th><th>月</th><th>火</th><th>水</th><th>木</th><th>金</th><th>土</th></tr></thead>
-        <tbody>
-        {% for week in month_days %}<tr>{% for cell in week %}
-          <td{% if not cell.in_month %} aria-disabled="true"{% endif %}{% if cell.selected %} aria-current="date"{% endif %}>
-            {% if cell.in_month %}<a href="?date={{ cell.date|date:'Y-m-d' }}&month={{ target_month }}">{{ cell.date.day }}</a>{% else %}{{ cell.date.day }}{% endif %}
-            {% for item in cell.items %}<div>{{ item.get_meal_type_display }}：{{ item.menu_content|truncatechars:28 }}</div>{% empty %}{% if cell.in_month %}<div>未登録</div>{% endif %}{% endfor %}
-          </td>
-        {% endfor %}</tr>{% endfor %}
-        </tbody>
-      </table>
-    {% endif %}
-    <form method="get">
-      <input type="hidden" name="month" value="{{ target_month }}">
-      <label for="menu-date">対象日の詳細</label>
-      <input id="menu-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
-      <button type="submit">この日のメニューを見る</button>
-    </form>
-    <p>{{ target_date|date:"Y年n月j日" }}</p>
-    {% if message %}<p role="status">{{ message }}</p>{% endif %}
+    <span aria-hidden="true"></span>
+  </header>
+  <main class="activity-shell meal-menu-shell">
+    {% if message %}<p class="activity-notice" role="status">{{ message }}</p>{% endif %}
+    {% if form.errors %}<div class="activity-alert" role="alert">入力内容を確認してください。エラーのある項目は修正後、もう一度登録してください。</div>{% endif %}
 
-    {% if can_create_meal_menus %}
-      <h2>施設作成メニューを登録</h2>
-      <p>登録対象日は上の日付選択で決まります。登録フォームでは変更できません。</p>
-      <form method="post">
-        {% csrf_token %}
-        <input type="hidden" name="menu_token" value="{{ create_token }}">
-        {{ form.as_p }}
-        <button type="submit">食事メニューを登録</button>
-      </form>
-    {% endif %}
+    <nav class="meal-menu-actions" aria-label="食事メニュー関連操作">
+      {% if can_view_sources or can_create_sources %}<a class="activity-button activity-button--secondary" href="{% url 'meal-menu-source-list' %}">献立表原本一覧・登録</a>{% endif %}
+      {% if can_create_sources %}<a class="activity-button activity-button--primary" href="{% url 'meal-menu-csv-start' %}?month={{ target_month }}">CSVデータから食事メニューを作成</a>{% endif %}
+      <div class="meal-menu-ai" role="note" aria-labelledby="meal-menu-ai-status">
+        <button class="activity-button activity-button--secondary" type="button" disabled aria-disabled="true" id="meal-menu-ai-status">AI読取（準備中）</button>
+        <span>現在、通常のAI読取は実行できません。</span>
+        {% if ai_mock_ui_enabled and can_view_sources %}<a class="meal-menu-dev-link" href="{% url 'meal-menu-source-list' %}">開発用：既存原本から模擬候補を確認</a>{% endif %}
+      </div>
+    </nav>
 
-    {% if can_view_meal_menus %}
-      <h2>登録済みメニュー</h2>
-      {% if menus %}
-        <table>
-          <thead><tr><th>食事区分</th><th>料理名・内容</th><th>備考</th><th>登録元</th><th>操作</th></tr></thead>
-          <tbody>
-          {% for row in menus %}
-            <tr{% if row.item.pk == existing_menu_id %} id="existing-menu"{% endif %}>
-              <td>{{ row.item.get_meal_type_display }}</td>
-              <td>{{ row.item.menu_content }}</td>
-              <td>{{ row.item.notes|default:"－" }}</td>
-              <td>{% if row.item.source_document %}<a href="{% url 'meal-menu-source-detail' row.item.source_document.pk %}">{{ row.item.source_document.provider_name|default:row.item.source_document.document_name }}</a>{% else %}施設作成{% endif %}</td>
-              <td>
-                {% if can_edit_meal_menus %}<a href="{% url 'meal-menu-edit' row.item.pk %}">編集</a>{% endif %}
-                {% if can_delete_meal_menus %}
-                  <form method="post" action="{% url 'meal-menu-delete' row.item.pk %}">
-                    {% csrf_token %}
-                    <input type="hidden" name="menu_token" value="{{ row.delete_token }}">
-                    <label><input type="checkbox" name="confirm_delete" value="yes" required> このメニューを削除することを確認</label>
-                    <button type="submit">削除</button>
-                  </form>
-                {% endif %}
-              </td>
-            </tr>
-          {% endfor %}
-          </tbody>
-        </table>
-      {% else %}
-        <p>この日の食事メニューは登録されていません。</p>
+    <div class="meal-menu-layout">
+      {% if can_view_sources %}
+      <section class="activity-group meal-menu-calendar" aria-labelledby="meal-calendar-heading">
+        <div class="activity-group__header">
+          <div><h2 id="meal-calendar-heading">月間カレンダー</h2><p>日付を選ぶと、右側にその日の献立を表示します。</p></div>
+          <span class="activity-status">月曜日始まり</span>
+        </div>
+        <div class="meal-calendar-controls">
+          <a class="activity-button activity-button--secondary activity-button--small" href="?month={{ target_month }}" data-month-shift="-1" aria-label="前月へ">‹ 前月</a>
+          <strong>{{ target_month }}</strong>
+          <a class="activity-button activity-button--secondary activity-button--small" href="?month={{ target_month }}" data-month-shift="1" aria-label="翌月へ">翌月 ›</a>
+        </div>
+        <form class="meal-month-form" method="get">
+          <input type="hidden" name="date" value="{{ target_month }}-01">
+          <label for="menu-month">対象月を指定</label>
+          <input id="menu-month" type="month" name="month" value="{{ target_month }}" required>
+          <button class="activity-button activity-button--secondary activity-button--small" type="submit">月を表示</button>
+        </form>
+        <div class="meal-calendar-scroll">
+          <table class="meal-calendar-table" data-month-calendar data-month="{{ target_month }}" data-selected="{{ target_date|date:'Y-m-d' }}">
+            <caption class="visually-hidden">{{ target_month }}の食事メニュー登録状況</caption>
+            <thead><tr><th scope="col">月</th><th scope="col">火</th><th scope="col">水</th><th scope="col">木</th><th scope="col">金</th><th scope="col" class="is-saturday">土</th><th scope="col" class="is-sunday">日</th></tr></thead>
+            <tbody>
+              {% for week in month_days %}<tr>{% for cell in week %}
+                <td data-date="{{ cell.date|date:'Y-m-d' }}"{% if not cell.in_month %} aria-disabled="true"{% endif %}{% if cell.selected %} aria-current="date"{% endif %} class="{% if not cell.in_month %}is-outside{% endif %}{% if cell.selected %} is-selected{% endif %}">
+                  <div class="meal-day-number">{% if cell.in_month %}<a href="?date={{ cell.date|date:'Y-m-d' }}&amp;month={{ target_month }}" aria-label="{{ cell.date|date:'Y年n月j日' }}の献立">{{ cell.date.day }}</a>{% else %}<span>{{ cell.date.day }}</span>{% endif %}</div>
+                  {% for item in cell.items %}<div class="meal-calendar-item"><span>{{ item.get_meal_type_display }}</span><span>{{ item.menu_content|truncatechars:28 }}</span></div>{% empty %}{% if cell.in_month %}<div class="meal-calendar-empty">未登録</div>{% endif %}{% endfor %}
+                </td>
+              {% endfor %}</tr>{% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="activity-muted meal-calendar-note">当日・選択日・対象月外は背景色と枠で区別します。</p>
+      </section>
       {% endif %}
-    {% endif %}
+
+      <section class="activity-group meal-menu-detail" aria-labelledby="meal-detail-heading">
+        <div class="activity-group__header">
+          <div><h2 id="meal-detail-heading">選択日の献立</h2><p>{{ target_date|date:"Y年n月j日（D）" }}</p></div>
+          {% if can_view_meal_menus %}<span class="activity-status">{{ menus|length }}件登録</span>{% endif %}
+        </div>
+        <form class="meal-date-form" method="get">
+          <input type="hidden" name="month" value="{{ target_month }}">
+          <label for="menu-date">日付を指定</label>
+          <input id="menu-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
+          <button class="activity-button activity-button--secondary activity-button--small" type="submit">この日の献立を見る</button>
+        </form>
+        {% if can_view_meal_menus %}
+          <div class="meal-type-list">
+            {% for meal_type_value, meal_type_label in meal_types %}
+              <article class="meal-type-card{% if meal_type_value == '昼食' %} meal-type-card--lunch{% elif meal_type_value == 'おやつ' %} meal-type-card--snack{% endif %}" data-meal-type-card>
+                <div class="meal-type-card__heading"><h3>{{ meal_type_label }}</h3></div>
+                {% for row in menus %}{% if row.item.meal_type == meal_type_value %}
+                  <div class="meal-menu-entry" data-meal-entry>
+                    <p class="meal-menu-content">{{ row.item.menu_content }}</p>
+                    {% if row.item.notes %}<p class="meal-menu-notes">{{ row.item.notes }}</p>{% endif %}
+                    <div class="meal-menu-meta"><span>登録元</span>{% if row.item.source_document %}<a href="{% url 'meal-menu-source-detail' row.item.source_document.pk %}">{{ row.item.source_document.provider_name|default:row.item.source_document.document_name }}</a>{% else %}<strong>施設作成</strong>{% endif %}</div>
+                    {% if can_edit_meal_menus %}<a class="activity-button activity-button--secondary activity-button--small meal-edit-link" href="{% url 'meal-menu-edit' row.item.pk %}" data-edit-url="{% url 'meal-menu-edit' row.item.pk %}" data-return-url="{% url 'meal-menu-list' %}?date={{ target_date|date:'Y-m-d' }}&amp;month={{ target_month }}">編集</a>{% endif %}
+                    {% if can_delete_meal_menus %}
+                      <form class="meal-delete-form" method="post" action="{% url 'meal-menu-delete' row.item.pk %}">
+                        {% csrf_token %}<input type="hidden" name="menu_token" value="{{ row.delete_token }}">
+                        <label><input type="checkbox" name="confirm_delete" value="yes" required> このメニューを削除することを確認</label>
+                        <button class="activity-button activity-button--danger activity-button--small" type="submit">削除</button>
+                      </form>
+                    {% endif %}
+                  </div>
+                {% endif %}{% endfor %}
+                <p class="meal-type-empty" data-meal-empty>未登録です</p>
+              </article>
+            {% endfor %}
+          </div>
+        {% else %}
+          <p class="activity-help">登録できる区分は、既存の登録条件に従って選択できます。</p>
+        {% endif %}
+        {% if can_create_meal_menus %}
+          <button class="activity-button activity-button--primary meal-create-open" type="button" data-open-dialog="meal-create-dialog">＋ 食事メニューを登録</button>
+        {% endif %}
+      </section>
+    </div>
   </main>
+
+  {% if can_create_meal_menus %}
+  <dialog class="meal-dialog" id="meal-create-dialog" aria-labelledby="meal-create-title">
+    <form class="meal-dialog__form" method="post">
+      {% csrf_token %}<input type="hidden" name="menu_token" value="{{ create_token }}">
+      <header class="meal-dialog__header"><div><h2 id="meal-create-title">食事メニューを登録</h2><p>対象日：{{ target_date|date:"Y年n月j日" }}</p></div><button class="meal-dialog__close" type="button" data-close-dialog aria-label="閉じる">×</button></header>
+      <div class="meal-dialog__body">
+        <p class="activity-help">対象日は選択中の日付です。登録元は「施設作成」として記録されます。</p>
+        {% if form.non_field_errors %}<div class="activity-alert" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+        <div class="meal-form-fields">{% for field in form %}<div class="meal-form-field{% if field.errors %} has-error{% endif %}"><label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required-mark">必須</span>{% else %}<span class="optional-mark">任意</span>{% endif %}</label>{{ field }}{% if field.errors %}<div class="field-error" role="alert">{{ field.errors }}</div>{% endif %}</div>{% endfor %}</div>
+      </div>
+      <footer class="meal-dialog__actions"><button class="activity-button activity-button--secondary" type="button" data-close-dialog>キャンセル</button><button class="activity-button activity-button--primary" type="submit">登録する</button></footer>
+    </form>
+  </dialog>
+  {% endif %}
+
+  {% if can_edit_meal_menus %}
+  <dialog class="meal-dialog meal-edit-dialog" id="meal-edit-dialog" aria-label="食事メニュー編集">
+    <header class="meal-dialog__header"><div><h2>食事メニューを編集</h2><p>既存の編集条件を確認して保存してください。</p></div><button class="meal-dialog__close" type="button" data-close-dialog aria-label="閉じる">×</button></header>
+    <div class="meal-dialog__body" id="meal-edit-content" aria-live="polite"><p class="activity-help">編集フォームを読み込んでいます。</p></div>
+  </dialog>
+  {% endif %}
+
+  <script>
+  (() => {
+    const calendar = document.querySelector("[data-month-calendar]");
+    if (calendar) {
+      const body = calendar.tBodies[0];
+      const cells = [...body.querySelectorAll("td[data-date]")];
+      const byDate = new Map(cells.map((cell) => [cell.dataset.date, cell]));
+      const [year, month] = calendar.dataset.month.split("-").map(Number);
+      const first = new Date(Date.UTC(year, month - 1, 1));
+      const last = new Date(Date.UTC(year, month, 0));
+      const mondayOffset = (first.getUTCDay() + 6) % 7;
+      const endOffset = (7 - ((last.getUTCDay() + 6) % 7) - 1) % 7;
+      first.setUTCDate(first.getUTCDate() - mondayOffset);
+      last.setUTCDate(last.getUTCDate() + endOffset);
+      const rows = [];
+      let row = document.createElement("tr");
+      for (let day = new Date(first); day <= last; day.setUTCDate(day.getUTCDate() + 1)) {
+        const key = day.toISOString().slice(0, 10);
+        let cell = byDate.get(key);
+        if (!cell) {
+          cell = document.createElement("td");
+          cell.dataset.date = key;
+          cell.className = "is-outside";
+          cell.setAttribute("aria-disabled", "true");
+          const number = document.createElement("div");
+          number.className = "meal-day-number";
+          const label = document.createElement("span");
+          label.textContent = String(day.getUTCDate());
+          number.append(label);
+          cell.append(number);
+        }
+        const dayIndex = (day.getUTCDay() + 6) % 7;
+        if (key === calendar.dataset.selected) {
+          cell.classList.add("is-selected");
+          cell.setAttribute("aria-current", "date");
+        } else {
+          cell.classList.remove("is-selected");
+          cell.removeAttribute("aria-current");
+        }
+        if (dayIndex === 0) row = document.createElement("tr");
+        cell.dataset.weekday = String((day.getUTCDay() + 6) % 7);
+        const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+        cell.classList.toggle("is-today", key === today);
+        row.append(cell);
+        if (dayIndex === 6) rows.push(row);
+      }
+      body.replaceChildren(...rows);
+    }
+
+    document.querySelectorAll("[data-month-shift]").forEach((link) => {
+      const [year, month] = "{{ target_month }}".split("-").map(Number);
+      const date = new Date(Date.UTC(year, month - 1 + Number(link.dataset.monthShift), 1));
+      const nextMonth = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, "0")}`;
+      link.href = `?month=${nextMonth}&date=${nextMonth}-01`;
+    });
+    document.querySelectorAll("[data-meal-type-card]").forEach((card) => {
+      const entries = card.querySelectorAll("[data-meal-entry]");
+      const empty = card.querySelector("[data-meal-empty]");
+      if (empty) empty.hidden = entries.length > 0;
+    });
+
+    document.querySelectorAll("[data-open-dialog]").forEach((button) => {
+      button.addEventListener("click", () => document.getElementById(button.dataset.openDialog)?.showModal());
+    });
+    document.querySelectorAll("[data-close-dialog]").forEach((button) => {
+      button.addEventListener("click", () => button.closest("dialog")?.close());
+    });
+
+    const editDialog = document.getElementById("meal-edit-dialog");
+    const editContent = document.getElementById("meal-edit-content");
+    if (editDialog && editContent) {
+      document.querySelectorAll("[data-edit-url]").forEach((link) => {
+        link.addEventListener("click", async (event) => {
+          event.preventDefault();
+          editContent.innerHTML = '<p class="activity-help">編集フォームを読み込んでいます。</p>';
+          editDialog.dataset.editUrl = link.dataset.editUrl;
+          editDialog.dataset.returnUrl = link.dataset.returnUrl;
+          editDialog.showModal();
+          try {
+            const response = await fetch(link.dataset.editUrl, { credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" } });
+            if (!response.ok) throw new Error("編集画面を開けませんでした。");
+            const page = new DOMParser().parseFromString(await response.text(), "text/html");
+            const content = page.querySelector("[data-meal-edit-content]");
+            if (!content) throw new Error("編集フォームを確認できませんでした。");
+            editContent.innerHTML = content.innerHTML;
+            bindEditForm();
+          } catch (error) {
+            const errorText = document.createElement("p");
+            errorText.className = "activity-alert";
+            errorText.setAttribute("role", "alert");
+            errorText.textContent = error.message;
+            editContent.replaceChildren(errorText);
+            const fallback = document.createElement("a");
+            fallback.className = "activity-button activity-button--secondary";
+            fallback.href = link.href;
+            fallback.textContent = "編集画面を開く";
+            editContent.append(fallback);
+          }
+        });
+      });
+      function bindEditForm() {
+        const form = editContent.querySelector("form");
+        if (!form) return;
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          const response = await fetch(editDialog.dataset.editUrl, {
+            method: "POST", credentials: "same-origin", body: new URLSearchParams(new FormData(form)),
+            headers: { "X-Requested-With": "XMLHttpRequest", "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" }
+          });
+          if (response.redirected && new URL(response.url).searchParams.get("result") === "updated") {
+            window.location.assign(`${editDialog.dataset.returnUrl}&result=updated`);
+            return;
+          }
+          const updated = new DOMParser().parseFromString(await response.text(), "text/html").querySelector("[data-meal-edit-content]");
+          if (updated) { editContent.innerHTML = updated.innerHTML; bindEditForm(); }
+          else { editContent.innerHTML = '<p class="activity-alert" role="alert">編集結果を確認できませんでした。画面を再読み込みしてください。</p>'; }
+        }, { once: true });
+      }
+    }
+    {% if form.errors %}document.getElementById("meal-create-dialog")?.showModal();{% endif %}
+  })();
+  </script>
 </body>
 </html>

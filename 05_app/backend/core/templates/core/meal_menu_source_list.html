@@ -1,38 +1,49 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>献立表原本 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0">
+  <link rel="stylesheet" href="{% static 'core/meal-menu-experience.css' %}?v=1.0">
 </head>
-<body>
-  <main>
-    <p><a href="{% url 'meal-menu-list' %}">食事メニュー管理へ戻る</a></p>
-    <h1>献立表原本</h1>
-    {% if message %}<p role="status">{{ message }}</p>{% endif %}
+<body class="activity-page meal-menu-page meal-source-page">
+  <header class="activity-header">
+    <a class="activity-back" href="{% url 'meal-menu-list' %}" aria-label="食事メニュー管理へ戻る"><span aria-hidden="true">‹</span><span class="meal-menu-back-label">食事メニュー管理へ戻る</span></a>
+    <h1>献立表原本</h1><span aria-hidden="true"></span>
+  </header>
+  <main class="activity-shell meal-subpage-shell">
+    {% if message %}<p class="activity-notice" role="status">{{ message }}</p>{% endif %}
     {% if can_create %}
-      <h2>原本を登録</h2>
-      <form method="post" enctype="multipart/form-data">
-        {% csrf_token %}
-        <input type="hidden" name="source_token" value="{{ source_token }}">
-        {{ form.as_p }}
-        <button type="submit">原本を登録</button>
-      </form>
+      <section class="activity-group meal-subpage-card" aria-labelledby="source-create-heading">
+        <div class="activity-group__header"><div><h2 id="source-create-heading">原本を登録</h2><p>原本の保存は、食事メニューの登録・変更を行いません。</p></div><span class="activity-status">1ファイル</span></div>
+        <form class="meal-source-form" method="post" enctype="multipart/form-data">
+          {% csrf_token %}<input type="hidden" name="source_token" value="{{ source_token }}">
+          {% if form.non_field_errors %}<div class="activity-alert" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+          <div class="meal-form-fields">{% for field in form %}<div class="meal-form-field field--{{ field.name }}{% if field.errors %} has-error{% endif %}"><label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="required-mark">必須</span>{% else %}<span class="optional-mark">任意</span>{% endif %}</label>{{ field }}{% if field.help_text %}<span class="helptext">{{ field.help_text }}</span>{% endif %}{% if field.name == 'original_file' %}<ul class="meal-csv-facts"><li>PDF・JPEG・PNG</li><li>20MB以下</li></ul>{% endif %}{% if field.errors %}<div class="field-error" role="alert">{{ field.errors }}</div>{% endif %}</div>{% endfor %}</div>
+          <div class="meal-form-submit"><button class="activity-button activity-button--primary" type="submit">原本を登録する</button></div>
+        </form>
+      </section>
     {% endif %}
+
     {% if can_view %}
-      <h2>登録済み原本</h2>
-      <form method="get">
-        <label for="source-month">対象月で絞り込み</label>
-        <input id="source-month" type="month" name="month" value="{{ target_month }}">
-        <button type="submit">絞り込む</button>
-      </form>
-      {% if sources %}
-        <ul>{% for source in sources %}
-          <li><a href="{% url 'meal-menu-source-detail' source.pk %}">{{ source.target_month }}：{{ source.document_name }}</a>（{{ source.provider_name|default:"提供元未登録" }}）
-            {% if ai_mock_ui_enabled and source.registration_method != "CSVデータ取込" %}<a href="{% url 'meal-menu-ai-mock-start' source.pk %}">開発用・模擬候補確認</a>{% endif %}
-          </li>
-        {% endfor %}</ul>
-      {% else %}<p>献立表原本はありません。</p>{% endif %}
+      <section class="activity-group meal-subpage-card" aria-labelledby="source-list-heading">
+        <div class="activity-group__header"><div><h2 id="source-list-heading">登録済み原本</h2><p>一覧から原本の詳細を確認できます。</p></div><span class="activity-status">{{ sources|length }}件</span></div>
+        <form class="meal-source-filters" method="get">
+          <label for="source-month">対象月で絞り込み<input id="source-month" type="month" name="month" value="{{ target_month }}"></label>
+          <button class="activity-button activity-button--secondary" type="submit">絞り込む</button>
+        </form>
+        {% if sources %}
+          <div class="meal-source-table-wrap"><table class="meal-source-table">
+            <thead><tr><th scope="col">対象月</th><th scope="col">資料名</th><th scope="col">提供元</th><th scope="col">詳細</th></tr></thead>
+            <tbody>{% for source in sources %}<tr>
+              <td>{{ source.target_month }}</td><td>{{ source.document_name }}</td><td>{{ source.provider_name|default:"提供元未登録" }}</td>
+              <td class="meal-source-row-actions"><a class="activity-button activity-button--secondary activity-button--small" href="{% url 'meal-menu-source-detail' source.pk %}">詳細</a>{% if ai_mock_ui_enabled and source.registration_method != "CSVデータ取込" %}<a class="meal-dev-action" href="{% url 'meal-menu-ai-mock-start' source.pk %}">開発用・模擬候補</a>{% endif %}</td>
+            </tr>{% endfor %}</tbody>
+          </table></div>
+        {% else %}<div class="activity-empty meal-source-empty">登録済みの献立表原本はありません。</div>{% endif %}
+      </section>
     {% endif %}
   </main>
 </body>
