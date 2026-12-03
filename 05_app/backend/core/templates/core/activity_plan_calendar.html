@@ -1,147 +1,332 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>活動予定・カレンダー | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0">
   <style>
-    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #20252b; background: #f4f6f8; }
-    body { margin: 0; padding: 1rem; }
-    main { max-width: 90rem; margin: auto; }
-    header, .toolbar, .day-heading, .modal-actions { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
-    header { justify-content: space-between; }
-    nav a, button, .button { display: inline-block; border: 1px solid #8795a1; border-radius: .35rem; background: white; color: #17212b; padding: .55rem .85rem; font: inherit; text-decoration: none; cursor: pointer; }
-    .selected { background: #174f77; color: white; }
-    .toolbar { margin: .75rem 0; }
-    .toolbar .spacer { flex: 1; }
-    .status { min-height: 1.5rem; color: #175c36; }
-    .calendar { background: white; border: 1px solid #c8d0d7; border-radius: .5rem; overflow: hidden; }
-    .weekdays, .month-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
-    .weekdays { background: #eaf0f4; text-align: center; font-weight: 650; }
-    .weekdays span { padding: .5rem; }
-    .month-grid { grid-auto-rows: minmax(8rem, auto); }
-    .month-day { min-width: 0; border-right: 1px solid #d8dee3; border-bottom: 1px solid #d8dee3; padding: .35rem; }
-    .month-day.outside { background: #f3f5f6; color: #707a82; }
-    .month-day.today { outline: 2px solid #2e7197; outline-offset: -2px; }
-    .day-link { color: #174f77; font-weight: 700; }
-    .plan-chip { display: block; margin: .22rem 0; padding: .22rem .35rem; border-radius: .25rem; background: #e5f0f7; overflow-wrap: anywhere; }
-    .plan-chip a { color: #163e59; text-decoration: none; }
-    .birthday { color: #7a3d74; font-size: .9rem; }
-    .birthday details { display: inline-block; }
-    .day-view, .week-view { display: grid; gap: .4rem; padding: .75rem; }
-    .hour-row { min-height: 3.2rem; border-top: 1px solid #dfe4e8; display: grid; grid-template-columns: 4.2rem 1fr; gap: .5rem; padding-top: .25rem; }
-    .hour-label { color: #56636e; font-variant-numeric: tabular-nums; }
-    .day-card { background: #fff; border: 1px solid #c8d0d7; border-radius: .4rem; padding: .6rem; }
-    .untimed { border-left: 3px solid #7c8a95; margin-top: .45rem; padding: .3rem .55rem; background: #f0f2f4; }
-    .untimed h3 { margin: .1rem 0 .35rem; font-size: 1rem; }
-    .details { color: #4c5963; font-size: .9rem; }
-    .mini-calendar { background: white; padding: .75rem; margin-bottom: .75rem; border: 1px solid #c8d0d7; border-radius: .4rem; width: fit-content; }
-    .mini-calendar table { border-collapse: collapse; }
-    .mini-calendar td, .mini-calendar th { padding: .25rem .45rem; text-align: center; }
-    .mini-calendar a { color: #174f77; }
-    dialog[open] { position: fixed; inset: 5vh 1rem auto; max-width: 42rem; width: calc(100% - 2rem); max-height: 88vh; overflow: auto; border: 1px solid #8996a0; border-radius: .6rem; box-shadow: 0 1rem 3rem #17212b44; }
-    dialog::backdrop { background: #14202a88; }
-    .field { margin: .65rem 0; }
-    .field label { display: block; font-weight: 650; margin-bottom: .2rem; }
-    .field input, .field select, .field textarea { box-sizing: border-box; width: 100%; min-height: 2.5rem; padding: .4rem; font: inherit; }
-    .errors { color: #a21d24; }
-    .float-add { position: fixed; right: 1.25rem; bottom: 1.25rem; border-radius: 50%; width: 3.6rem; height: 3.6rem; font-size: 1.5rem; background: #174f77; color: white; }
-    @media (max-width: 650px) { body { padding: .55rem; } .month-grid { grid-auto-rows: minmax(6.8rem, auto); } .month-day { padding: .22rem; } .plan-chip { font-size: .78rem; } }
+    .activity-page { min-height:100vh; background-image:url("{% static 'core/staff-notebook/decor/sunlight-green-page.webp' %}"),linear-gradient(150deg,#fffdf7,#f6f7ef 56%,#f0f1e7); background-position:center top; background-size:100% auto,100% 100%; background-repeat:no-repeat; background-color:#f0f1e7; }
+    .activity-header h1 { grid-column:2; }
+    .activity-shell { max-width:1600px; }
+    .activity-toolbar { align-items:center; }
+    .calendar-tools { display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap; }
+    .mode-switch { display:inline-flex; padding:4px; gap:3px; border:1px solid #cdd9c8; border-radius:999px; background:#edf3e8; }
+    .mode-switch a { display:inline-flex; align-items:center; justify-content:center; min-width:72px; min-height:48px; padding:8px 20px; border-radius:999px; color:#315a46; text-decoration:none; font-weight:750; }
+    .mode-switch a.selected { background:#245D4D; color:#fff; box-shadow:0 3px 8px #193d2a26; }
+    .date-navigation { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .date-navigation .period-label { min-width:210px; color:#302f27; font-size:19px; font-weight:800; text-align:center; }
+    .activity-page .activity-button { min-height:48px; }
+    .calendar-card { overflow:hidden; border:1px solid #d9e2d0; border-radius:17px; background:#fffefaed; box-shadow:0 5px 18px #34422b17; }
+    .weekdays { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); background:#edf4e7; color:#365b47; text-align:center; font-weight:750; }
+    .weekdays>div { min-width:0; padding:11px 8px; border-right:1px solid #dce5d6; }
+    .weekdays>div:last-child { border-right:0; }
+    .weekdays a { color:inherit; text-decoration:none; }
+    .weekdays .sunday,.month-weekdays .sunday { color:#a1433b; }
+    .weekdays .saturday,.month-weekdays .saturday { color:#376d9a; }
+    .month-weekdays { display:grid; grid-template-columns:repeat(7,minmax(115px,1fr)); min-width:805px; background:#edf4e7; color:#365b47; text-align:center; font-weight:750; }
+    .month-weekdays span { padding:10px; border-right:1px solid #dce5d6; }
+    .month-grid { display:grid; grid-template-columns:repeat(7,minmax(115px,1fr)); grid-auto-rows:minmax(138px,auto); min-width:805px; }
+    .month-day { position:relative; min-width:0; padding:9px; border-right:1px solid #e5e9df; border-bottom:1px solid #e5e9df; background:#fffefa; cursor:pointer; }
+    .month-day.outside { background:#f3f4ef; color:#898b80; }
+    .month-day.today { box-shadow:inset 0 0 0 3px #82a86a; background:#f3f8ed; }
+    .day-link { display:inline-grid; place-items:center; min-width:36px; min-height:36px; border-radius:50%; font-weight:800; text-decoration:none; }
+    .month-day.today .day-link { background:#245D4D; color:#fff; }
+    .plan-chip { display:block; min-width:0; margin:5px 0; padding:6px 8px; border:1px solid #cddfc3; border-left:4px solid #6f9d64; border-radius:8px; background:#eff6e9; overflow-wrap:anywhere; }
+    .plan-chip a { display:block; color:#315342; text-decoration:none; font-weight:650; }
+    .plan-chip a:hover { text-decoration:underline; }
+    .birthday { margin:4px 0; color:#7a4b72; font-size:13px; }
+    .birthday summary,.mini-calendar summary { cursor:pointer; }
+    .birthday details>div { padding-left:7px; }
+    .details { color:#667062; font-size:13px; }
+    .details-link { display:inline-flex; align-items:center; min-height:40px; padding:5px 8px; color:#315a46; font-weight:700; }
+    .calendar-scroll { overflow:auto; }
+    .week-surface { min-width:1250px; }
+    .weekdays--axis { display:grid; grid-template-columns:78px repeat(7,minmax(150px,1fr)); border-bottom:1px solid #dce5d6; }
+    .weekdays--axis>div { padding:11px 8px; border-right:1px solid #dce5d6; text-align:center; }
+    .weekdays--axis .week-day-head { min-width:0; }
+    .week-day-head.today { background:#e2eedb; }
+    .week-grid { display:grid; grid-template-columns:78px repeat(7,minmax(150px,1fr)); grid-auto-rows:minmax(72px,auto); position:relative; }
+    .week-grid--normal { background:#fffefa; }
+    .week-grid--outside { grid-auto-rows:minmax(64px,auto); background:#fbfcf7; }
+    .week-time-axis,.week-hour-cell { min-width:0; padding:8px; border-right:1px solid #e5e9df; border-bottom:1px solid #e5e9df; }
+    .week-time-axis { color:#61715e; background:#f6f8f1; font-size:13px; font-weight:750; font-variant-numeric:tabular-nums; }
+    .week-hour-cell { background:#fffefa; }
+    .week-hour-cell:hover { background:#fbfdf7; }
+    .week-hour-cell .plan-chip { margin:2px 0 6px; }
+    .week-hour-cell .plan-chip a { font-size:13px; }
+    .time-window { margin:0; border:0; border-bottom:1px solid #dce5d6; background:#f7f9f3; }
+    .time-window>summary { display:flex; align-items:center; gap:10px; min-height:48px; padding:8px 110px 8px 17px; color:#52634c; font-weight:750; cursor:pointer; list-style:none; }
+    .time-window>summary::-webkit-details-marker { display:none; }
+    .time-window>summary::before { content:"▶"; flex:none; color:#245D4D; font-size:13px; }
+    .time-window[open]>summary::before { content:"▼"; }
+    .window-title { flex:none; }
+    .window-summary { display:flex; align-items:center; justify-content:flex-end; gap:12px; min-width:0; margin-left:auto; }
+    .time-window>summary .window-count { color:#697264; font-size:13px; font-weight:600; }
+    .window-action { color:#245D4D; font-size:13px; font-weight:800; text-decoration:underline; text-underline-offset:3px; }
+    .window-empty { padding:8px 16px; color:#71776b; font-size:13px; }
+    .day-window-list { padding:0 16px 12px 42px; }
+    .day-window-list .hour-row { display:grid; grid-template-columns:58px minmax(0,1fr); gap:10px; padding:9px 0; border-top:1px solid #e5e9df; }
+    .day-window-list .hour-label { color:#61715e; font-weight:750; font-variant-numeric:tabular-nums; }
+    .day-view { padding:0; }
+    .hour-row { display:grid; grid-template-columns:82px minmax(0,1fr); gap:12px; min-height:80px; padding:13px 18px; border-bottom:1px solid #e8ebe3; }
+    .hour-label { padding-top:6px; color:#52634c; font-size:14px; font-weight:800; font-variant-numeric:tabular-nums; }
+    .hour-content { min-width:0; }
+    .day-plan-card { display:grid; grid-template-columns:minmax(130px,.28fr) minmax(0,1fr); gap:8px 16px; margin:4px 0 9px; padding:13px 16px; border:1px solid #dce5d6; border-left:5px solid #6f9d64; border-radius:12px; background:#fff; box-shadow:0 2px 8px #34422b0d; }
+    .day-plan-card__main { min-width:0; }
+    .day-plan-card__time { display:block; color:#245D4D; font-size:17px; font-weight:850; font-variant-numeric:tabular-nums; }
+    .day-plan-card__title { color:#315342; font-size:17px; font-weight:800; text-decoration:none; }
+    .day-plan-card__description { color:#4e574a; white-space:pre-wrap; }
+    .day-plan-card__meta { display:flex; gap:7px 18px; flex-wrap:wrap; color:#687064; font-size:14px; }
+    .boundary-notices { display:grid; gap:4px; margin-bottom:6px; }
+    .boundary-notice { padding:5px 8px; border-radius:7px; background:#fff2d9; color:#6d5122; font-size:12px; }
+    .boundary-notice a { color:inherit; font-weight:700; }
+    .week-boundary-notices .boundary-notice { padding:4px 6px; }
+    .week-untimed { display:grid; grid-template-columns:78px repeat(7,minmax(150px,1fr)); background:#f5f7f0; }
+    .week-untimed>div { min-width:0; padding:10px; border-right:1px solid #e5e9df; border-bottom:1px solid #e5e9df; }
+    .week-untimed__axis { color:#52634c; font-weight:750; }
+    .week-untimed .plan-chip { margin:3px 0; }
+    .untimed { margin:0; padding:14px 18px; border-top:1px solid #dce5d6; background:#f3f6ed; }
+    .untimed h3 { margin:0 0 8px; color:#52634c; font-size:15px; }
+    .untimed-empty { color:#73786c; font-size:13px; }
+    .activity-notice { margin:0 0 14px; }
+    .float-add { position:fixed; z-index:10; right:28px; bottom:26px; display:grid; place-items:center; width:60px; height:60px; border:2px solid #fff; border-radius:50%; background:#245D4D; color:#fff!important; box-shadow:0 5px 16px #183d2a50; font-size:30px; text-decoration:none; }
+    .mini-calendar { position:relative; z-index:3; padding:8px 12px; border:1px solid #d9e2d0; border-radius:12px; background:#fffefa; color:#365b47; }
+    .mini-calendar table { margin-top:8px; border-collapse:collapse; }
+    .mini-calendar td,.mini-calendar th { min-width:36px; padding:5px; text-align:center; }
+    .mini-calendar a { display:inline-grid; place-items:center; min-width:32px; min-height:32px; border-radius:50%; }
+    dialog[open] { position:fixed; inset:50% auto auto 50%; transform:translate(-50%,-50%); display:flex; flex-direction:column; width:min(820px,calc(100% - 32px)); max-width:820px; height:min(92dvh,820px); max-height:92dvh; margin:0; padding:0; overflow:hidden; border:1px solid #d9e2d0; border-radius:18px; background:#fffdf7; color:#302f27; box-shadow:0 20px 70px #1b241c50; }
+    dialog::backdrop { background:#1d251d9c; }
+    .dialog-header { position:relative; z-index:2; display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:70px; padding:10px 18px; flex:0 0 auto; background:#245D4D; color:white; }
+    .dialog-header h2 { margin:0; font-size:21px; }
+    .dialog-close { display:grid; place-items:center; flex:none; width:48px; height:48px; border:1px solid #ffffffa8; border-radius:50%; background:#ffffff1a; color:#fff!important; font-size:25px; font-weight:750; line-height:1; text-decoration:none; }
+    dialog form#plan-form { display:flex; flex:1 1 auto; flex-direction:column; min-height:0; overflow:hidden; }
+    .dialog-body { flex:1 1 auto; min-height:0; overflow-y:auto; overscroll-behavior:contain; padding:20px 24px 12px; }
+    .activity-form-grid,.detail-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+    .field { min-width:0; padding:12px 13px; border:1px solid #e0e7d8; border-radius:12px; background:#fff; }
+    .field--full { grid-column:1/-1; }
+    .field label { display:block; margin-bottom:7px; color:#365b47; font-weight:750; }
+    .field input,.field select,.field textarea { box-sizing:border-box; width:100%; min-width:0; min-height:46px; padding:9px 11px; border:1px solid #bdc9b7; border-radius:9px; background:#fff; color:#302f27; font:inherit; }
+    .field textarea { min-height:80px; resize:vertical; }
+    .field input:focus-visible,.field select:focus-visible,.field textarea:focus-visible { outline:3px solid #d28c32; outline-offset:2px; }
+    .required-mark { color:#a0392f; }
+    .errors { margin:5px 0 0; color:#a21d24; }
+    .modal-actions { position:sticky; bottom:0; z-index:3; display:flex; flex:0 0 auto; align-items:center; justify-content:flex-end; gap:9px; flex-wrap:wrap; padding:12px 24px 16px; border-top:1px solid #e0e7d8; background:#fffdf7; box-shadow:0 -5px 14px #34422b0b; }
+    .detail-dialog-body { padding-top:20px; }
+    .detail-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin:0; padding:0 0 8px; }
+    .detail-value { color:#302f27; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .activity-page .delete-form { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .activity-page .delete-form label { display:flex; align-items:center; gap:8px; }
+    .activity-page .delete-form input[type=checkbox] { width:20px; height:20px; accent-color:#a0392f; }
+    .activity-page .activity-button--danger { border-color:#b94c3d; background:#fff2ef; color:#a0392f!important; }
+    .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+    @media (max-width:900px) {
+      .calendar-tools { align-items:stretch; }
+      .mode-switch { align-self:flex-start; }
+      .date-navigation { width:100%; justify-content:space-between; }
+      .date-navigation .period-label { min-width:0; flex:1; font-size:16px; }
+      .month-scroll { overflow:auto; }
+      .day-plan-card { grid-template-columns:1fr; gap:4px; }
+      .dialog-body { padding:14px 14px 8px; }
+      .detail-grid { padding:14px 14px 8px; }
+      .modal-actions { padding:10px 14px 14px; }
+    }
+    @media (max-width:560px) {
+      .mode-switch a { min-width:62px; padding-inline:13px; }
+      .date-navigation .activity-button { padding-inline:10px; }
+      .date-navigation .period-label { flex-basis:100%; order:-1; text-align:left; }
+      .hour-row { grid-template-columns:58px minmax(0,1fr); gap:8px; padding:10px; }
+      .activity-form-grid,.detail-grid { grid-template-columns:1fr; }
+      .field--full { grid-column:auto; }
+      .dialog-header h2 { font-size:18px; }
+      .activity-page .delete-form { align-items:flex-start; }
+      .float-add { right:16px; bottom:16px; }
+    }
   </style>
 </head>
-<body>
-<main>
-  <header>
-    <h1>活動予定・カレンダー</h1>
-    <a href="{% url 'staff-home' %}">職員ページへ戻る</a>
-  </header>
-  <p class="status" role="status">{{ message|default:"" }}</p>
-  <nav class="toolbar" aria-label="カレンダー表示">
-    <a class="{% if mode == 'day' %}selected{% endif %}" href="?mode=day&date={{ anchor|date:'Y-m-d' }}">日</a>
-    <a class="{% if mode == 'week' %}selected{% endif %}" href="?mode=week&date={{ anchor|date:'Y-m-d' }}">週</a>
-    <a class="{% if mode == 'month' %}selected{% endif %}" href="?mode=month&date={{ anchor|date:'Y-m-d' }}">月</a>
-    <a aria-label="前へ" href="?mode={{ mode }}&date={{ previous_anchor|date:'Y-m-d' }}">＜</a>
-    <a href="?mode={{ mode }}&date={{ today|date:'Y-m-d' }}">今日</a>
-    <a aria-label="次へ" href="?mode={{ mode }}&date={{ next_anchor|date:'Y-m-d' }}">＞</a>
-    <strong>{{ label }}</strong>
-    <span class="spacer"></span>
+<body class="activity-page">
+<header class="activity-header">
+  <a class="activity-back" href="{% url 'staff-home' %}" aria-label="職員ページへ戻る">職員ページへ戻る</a>
+  <h1>活動予定・カレンダー</h1>
+  <span aria-hidden="true"></span>
+</header>
+<main class="activity-shell">
+  {% if message %}<p class="activity-notice" role="status">{{ message }}</p>{% endif %}
+  <section class="activity-toolbar" aria-label="カレンダー操作">
+    <div class="calendar-tools">
+      <nav class="mode-switch" aria-label="表示切替">
+        <a class="{% if mode == 'day' %}selected{% endif %}" href="?mode=day&amp;date={{ anchor|date:'Y-m-d' }}" {% if mode == 'day' %}aria-current="page"{% endif %}>日</a>
+        <a class="{% if mode == 'week' %}selected{% endif %}" href="?mode=week&amp;date={{ anchor|date:'Y-m-d' }}" {% if mode == 'week' %}aria-current="page"{% endif %}>週</a>
+        <a class="{% if mode == 'month' %}selected{% endif %}" href="?mode=month&amp;date={{ anchor|date:'Y-m-d' }}" {% if mode == 'month' %}aria-current="page"{% endif %}>月</a>
+      </nav>
+      <div class="date-navigation" aria-label="表示期間の移動">
+        <a class="activity-button activity-button--secondary" aria-label="前へ" href="?mode={{ mode }}&amp;date={{ previous_anchor|date:'Y-m-d' }}">＜ 前へ</a>
+        <strong class="period-label">{{ label }}</strong>
+        <a class="activity-button activity-button--primary" href="?mode={{ mode }}&amp;date={{ today|date:'Y-m-d' }}">今日</a>
+        <a class="activity-button activity-button--secondary" aria-label="次へ" href="?mode={{ mode }}&amp;date={{ next_anchor|date:'Y-m-d' }}">次へ ＞</a>
+      </div>
+    </div>
     {% if mode != 'month' %}
     <details class="mini-calendar">
-      <summary>月カレンダーを開く／閉じる</summary>
+      <summary>月カレンダーを開く</summary>
       <table><thead><tr>{% for weekday in weekdays %}<th>{{ weekday }}</th>{% endfor %}</tr></thead><tbody>
-      {% for week in month_picker %}<tr>{% for day in week %}<td><a href="?mode={{ mode }}&date={{ day|date:'Y-m-d' }}">{{ day.day }}</a></td>{% endfor %}</tr>{% endfor %}
+      {% for week in month_picker %}<tr>{% for day in week %}<td><a href="?mode={{ mode }}&amp;date={{ day|date:'Y-m-d' }}">{{ day.day }}</a></td>{% endfor %}</tr>{% endfor %}
       </tbody></table>
     </details>
     {% endif %}
-  </nav>
+  </section>
   {% if can_view %}
     {% if mode == 'month' %}
-    <section class="calendar" aria-label="月カレンダー">
-      <div class="weekdays">{% for weekday in weekdays %}<span>{{ weekday }}</span>{% endfor %}</div>
+    <section class="calendar-card month-scroll" aria-label="月カレンダー">
+      <div class="month-weekdays">{% for weekday in weekdays %}<span class="{% if forloop.counter == 7 %}sunday{% elif forloop.counter == 6 %}saturday{% endif %}">{{ weekday }}</span>{% endfor %}</div>
       <div class="month-grid">
       {% for day in days %}
         <div class="month-day {% if not day.in_period %}outside{% endif %} {% if day.date == today %}today{% endif %}" data-date="{{ day.date|date:'Y-m-d' }}">
-          <a class="day-link" href="?mode=day&date={{ day.date|date:'Y-m-d' }}">{{ day.date.day }}</a>
+          <a class="day-link" href="?mode=day&amp;date={{ day.date|date:'Y-m-d' }}" aria-label="{{ day.date|date:'Y年n月j日' }}の日表示へ">{{ day.date.day }}</a>
           {% if day.birthdays %}<div class="birthday"><details><summary>🎂 {{ day.birthdays|length }}人</summary>{% for name in day.birthdays %}<div>{{ name }}さん</div>{% endfor %}</details></div>{% endif %}
           {% for plan in day.month_plans %}
-            <div class="plan-chip"><a href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ plan.pk }}">{% if plan.start_time %}{{ plan.start_time|time:'H:i' }}{% else %}時刻未定{% endif %} {{ plan.activity_master.activity_name }}</a></div>
+            <div class="plan-chip"><a href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ plan.pk }}">{% if plan.start_time %}{{ plan.start_time|time:'H:i' }}{% else %}時刻未定{% endif %}　{{ plan.activity_master.activity_name }}</a></div>
           {% endfor %}
-          {% if day.month_hidden_count %}<a class="details" href="?mode=day&date={{ day.date|date:'Y-m-d' }}&list=1">ほか{{ day.month_hidden_count }}件</a>{% endif %}
+          {% if day.month_hidden_count %}<a class="details-link details" href="?mode=day&amp;date={{ day.date|date:'Y-m-d' }}&amp;list=1">ほか{{ day.month_hidden_count }}件</a>{% endif %}
         </div>
       {% endfor %}
       </div>
     </section>
     {% elif mode == 'week' %}
-    <div class="weekdays">{% for day in days %}<span><a href="?mode=day&date={{ day.date|date:'Y-m-d' }}">{{ day.date|date:'m/d' }}（{{ day.date|date:'D' }}）</a>{% if day.birthdays %}<div class="birthday"><details><summary>🎂 {{ day.birthdays|length }}</summary>{% for name in day.birthdays %}<div>{{ name }}さん</div>{% endfor %}</details></div>{% endif %}</span>{% endfor %}</div>
-    <section class="calendar week-view" aria-label="週の予定">
-      {% for day in days %}<article class="day-card"><div class="day-heading"><strong>{{ day.date|date:'m/d（D）' }}</strong></div>
-        {% for hour_row in day.hour_rows %}<div class="hour-row"><span class="hour-label">{{ hour_row.hour|stringformat:'02d' }}:00</span><div>{% for plan in hour_row.plans %}<div class="plan-chip"><a href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ plan.pk }}">{{ plan.start_time|time:'H:i' }}〜{{ plan.end_time|time:'H:i' }}　{{ plan.activity_master.activity_name }}</a></div>{% endfor %}{% if permissions.create and hour_row.hour < 23 %}<a class="details" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&target_date={{ day.date|date:'Y-m-d' }}&add=1&start={{ hour_row.hour|stringformat:'02d' }}:00&end={{ hour_row.next_hour }}">＋予定</a>{% endif %}{% if hour_row.hidden_count %}<a class="details" href="?mode=day&date={{ day.date|date:'Y-m-d' }}&list=1">＋{{ hour_row.hidden_count }}件</a>{% endif %}</div></div>{% endfor %}
-        {% if day.untimed %}<div class="untimed"><h3>時刻未定</h3>{% for plan in day.untimed %}<div><a href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}</a></div>{% endfor %}</div>{% endif %}
-      </article>{% endfor %}
-    </section>
+    <div class="calendar-scroll">
+      <section class="calendar-card week-surface" aria-label="週の予定">
+        <div class="weekdays--axis">
+          <div aria-hidden="true"></div>
+          {% for day in days %}<div class="week-day-head {% if day.date == today %}today{% endif %}"><a href="?mode=day&amp;date={{ day.date|date:'Y-m-d' }}">{{ day.date|date:'m/d' }}（{{ day.date|date:'D' }}）</a>{% if day.birthdays %}<div class="birthday"><details><summary>🎂 {{ day.birthdays|length }}人</summary>{% for name in day.birthdays %}<div>{{ name }}さん</div>{% endfor %}</details></div>{% endif %}</div>{% endfor %}
+        </div>
+        {% with first_day=days.0 %}
+        <details class="time-window" data-window="before">
+          <summary><span class="window-title">9:00より前の時間帯</span><span class="window-summary"><span class="window-count" data-window-count>予定を確認・登録できます</span><span class="window-action" data-window-action>展開</span></span></summary>
+          <div class="week-grid week-grid--outside" data-range-start="0" data-range-end="9">
+          {% for day in days %}{% for hour_row in day.hour_rows %}{% if hour_row.hour < 9 %}
+            {% if forloop.parentloop.first %}<div class="week-time-axis" data-axis-hour="{{ hour_row.hour }}">{{ hour_row.hour|stringformat:'02d' }}:00</div>{% endif %}
+            <div class="week-hour-cell" data-hour="{{ hour_row.hour }}" data-day-column="{{ forloop.parentloop.counter|add:'1' }}">
+              {% for plan in hour_row.plans %}<div class="plan-chip"><a href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ plan.pk }}">{{ plan.start_time|time:'H:i' }}　{{ plan.activity_master.activity_name }}</a></div>{% endfor %}
+              {% if permissions.create and hour_row.hour < 23 %}<a class="details-link details" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;target_date={{ day.date|date:'Y-m-d' }}&amp;add=1&amp;start={{ hour_row.hour|stringformat:'02d' }}:00&amp;end={{ hour_row.next_hour }}">＋予定</a>{% endif %}
+              {% if hour_row.hidden_count %}<a class="details-link details" href="?mode=day&amp;date={{ day.date|date:'Y-m-d' }}&amp;list=1">＋{{ hour_row.hidden_count }}件</a>{% endif %}
+              {% if hour_row.hour == 8 %}<div class="boundary-notices week-boundary-notices" data-boundary-slot="morning" data-day-column="{{ forloop.parentloop.counter|add:'1' }}"></div>{% endif %}
+            </div>
+          {% endif %}{% endfor %}{% endfor %}
+          </div>
+        </details>
+        <div class="week-grid week-grid--normal" data-range-start="9" data-range-end="17">
+        {% for day in days %}{% for hour_row in day.hour_rows %}{% if hour_row.hour >= 9 and hour_row.hour < 17 %}
+          {% if forloop.parentloop.first %}<div class="week-time-axis" data-axis-hour="{{ hour_row.hour }}">{{ hour_row.hour|stringformat:'02d' }}:00</div>{% endif %}
+          <div class="week-hour-cell" data-hour="{{ hour_row.hour }}" data-day-column="{{ forloop.parentloop.counter|add:'1' }}">
+            {% for plan in hour_row.plans %}<div class="plan-chip"><a href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ plan.pk }}">{{ plan.start_time|time:'H:i' }}　{{ plan.activity_master.activity_name }}</a></div>{% endfor %}
+            {% if permissions.create and hour_row.hour < 23 %}<a class="details-link details" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;target_date={{ day.date|date:'Y-m-d' }}&amp;add=1&amp;start={{ hour_row.hour|stringformat:'02d' }}:00&amp;end={{ hour_row.next_hour }}">＋予定</a>{% endif %}
+            {% if hour_row.hidden_count %}<a class="details-link details" href="?mode=day&amp;date={{ day.date|date:'Y-m-d' }}&amp;list=1">＋{{ hour_row.hidden_count }}件</a>{% endif %}
+            {% if hour_row.hour == 9 or hour_row.hour == 16 %}<div class="boundary-notices week-boundary-notices" data-boundary-slot="{% if hour_row.hour == 9 %}morning{% else %}evening{% endif %}" data-day-column="{{ forloop.parentloop.counter|add:'1' }}"></div>{% endif %}
+          </div>
+        {% endif %}{% endfor %}{% endfor %}
+        </div>
+        <details class="time-window" data-window="after">
+          <summary><span class="window-title">17:00以降の時間帯</span><span class="window-summary"><span class="window-count" data-window-count>予定を確認・登録できます</span><span class="window-action" data-window-action>展開</span></span></summary>
+          <div class="week-grid week-grid--outside" data-range-start="17" data-range-end="24">
+          {% for day in days %}{% for hour_row in day.hour_rows %}{% if hour_row.hour >= 17 %}
+            {% if forloop.parentloop.first %}<div class="week-time-axis" data-axis-hour="{{ hour_row.hour }}">{{ hour_row.hour|stringformat:'02d' }}:00</div>{% endif %}
+            <div class="week-hour-cell" data-hour="{{ hour_row.hour }}" data-day-column="{{ forloop.parentloop.counter|add:'1' }}">
+              {% for plan in hour_row.plans %}<div class="plan-chip"><a href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ plan.pk }}">{{ plan.start_time|time:'H:i' }}　{{ plan.activity_master.activity_name }}</a></div>{% endfor %}
+              {% if permissions.create and hour_row.hour < 23 %}<a class="details-link details" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;target_date={{ day.date|date:'Y-m-d' }}&amp;add=1&amp;start={{ hour_row.hour|stringformat:'02d' }}:00&amp;end={{ hour_row.next_hour }}">＋予定</a>{% endif %}
+              {% if hour_row.hidden_count %}<a class="details-link details" href="?mode=day&amp;date={{ day.date|date:'Y-m-d' }}&amp;list=1">＋{{ hour_row.hidden_count }}件</a>{% endif %}
+            </div>
+          {% endif %}{% endfor %}{% endfor %}
+          </div>
+        </details>
+        <div class="week-untimed"><div class="week-untimed__axis">時刻未定</div>{% for day in days %}<div>{% for plan in day.untimed %}<div class="plan-chip"><a href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}</a></div>{% empty %}<span class="details">—</span>{% endfor %}</div>{% endfor %}</div>
+        {% endwith %}
+      </section>
+    </div>
     {% else %}
-    <section class="calendar day-view" aria-label="日表示">
-      {% for hour_row in days.0.hour_rows %}<article class="hour-row"><span class="hour-label">{{ hour_row.hour|stringformat:'02d' }}:00</span><div>{% for plan in hour_row.plans %}<div class="day-card"><a href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}</a><div class="details">{{ plan.start_time|time:'H:i' }}〜{{ plan.end_time|time:'H:i' }}{% if plan.plan_description %}　{{ plan.plan_description }}{% endif %}<br>{{ plan.place }}{% if plan.assigned_staff %}／担当：{{ plan.assigned_staff.full_name }}{% endif %}</div></div>{% endfor %}{% if permissions.create and hour_row.hour < 23 %}<a class="details" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&add=1&start={{ hour_row.hour|stringformat:'02d' }}:00&end={{ hour_row.next_hour }}">＋予定を追加</a>{% endif %}{% if hour_row.hidden_count %}<a class="details" href="?mode=day&date={{ anchor|date:'Y-m-d' }}&list=1">ほか{{ hour_row.hidden_count }}件</a>{% endif %}</div></article>{% endfor %}
-      {% if days.0.birthdays %}<div class="birthday"><details><summary>🎂 {{ days.0.birthdays|length }}人のお誕生日</summary>{% for name in days.0.birthdays %}<div>{{ name }}さん</div>{% endfor %}</details></div>{% endif %}
-      {% if days.0.untimed %}<div class="untimed"><h3>時刻未定</h3>{% for plan in days.0.untimed %}<div><a href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}</a>　{{ plan.place }}</div>{% endfor %}</div>{% endif %}
+    <section class="calendar-card day-view" aria-label="日表示">
+      <div class="birthday" style="padding:10px 18px 0">{% if days.0.birthdays %}<details><summary>🎂 {{ days.0.birthdays|length }}人のお誕生日</summary>{% for name in days.0.birthdays %}<div>{{ name }}さん</div>{% endfor %}</details>{% else %}<span>　</span>{% endif %}</div>
+      <details class="time-window" data-window="before">
+        <summary><span class="window-title">9:00より前の時間帯</span><span class="window-summary"><span class="window-count" data-window-count>予定を確認・登録できます</span><span class="window-action" data-window-action>展開</span></span></summary>
+        <div class="day-window-list">
+        {% for hour_row in days.0.hour_rows %}{% if hour_row.hour < 9 %}<div class="hour-row"><span class="hour-label">{{ hour_row.hour|stringformat:'02d' }}:00</span><div class="hour-content">
+          {% for plan in hour_row.plans %}<article class="day-plan-card"><div class="day-plan-card__main"><span class="day-plan-card__time">{{ plan.start_time|time:'H:i' }}〜{{ plan.end_time|time:'H:i' }}</span><a class="day-plan-card__title" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}</a></div><div class="day-plan-card__description">{{ plan.plan_description|default:'説明なし' }}</div><div class="day-plan-card__meta"><span>場所：{{ plan.place }}</span><span>担当：{{ plan.assigned_staff.full_name|default:'未設定' }}</span></div><div class="day-plan-card__meta">備考：{{ plan.notes|default:'なし' }}</div></article>{% endfor %}
+          {% if permissions.create and hour_row.hour < 23 %}<a class="details-link details" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;add=1&amp;start={{ hour_row.hour|stringformat:'02d' }}:00&amp;end={{ hour_row.next_hour }}">＋この時間に予定を追加</a>{% endif %}
+          {% if hour_row.hidden_count %}<a class="details-link details" href="?mode=day&amp;date={{ anchor|date:'Y-m-d' }}&amp;list=1">ほか{{ hour_row.hidden_count }}件</a>{% endif %}
+        </div></div>{% endif %}{% endfor %}
+        </div>
+      </details>
+      {% for hour_row in days.0.hour_rows %}{% if hour_row.hour >= 9 and hour_row.hour < 17 %}<article class="hour-row" data-hour="{{ hour_row.hour }}"><span class="hour-label">{{ hour_row.hour|stringformat:'02d' }}:00</span><div class="hour-content">
+        {% if hour_row.hour == 9 or hour_row.hour == 16 %}<div class="boundary-notices" data-boundary-slot="{% if hour_row.hour == 9 %}morning{% else %}evening{% endif %}"></div>{% endif %}
+        {% for plan in hour_row.plans %}<article class="day-plan-card"><div class="day-plan-card__main"><span class="day-plan-card__time">{{ plan.start_time|time:'H:i' }}〜{{ plan.end_time|time:'H:i' }}</span><a class="day-plan-card__title" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}</a></div><div class="day-plan-card__description">{{ plan.plan_description|default:'説明なし' }}</div><div class="day-plan-card__meta"><span>場所：{{ plan.place }}</span><span>担当：{{ plan.assigned_staff.full_name|default:'未設定' }}</span></div><div class="day-plan-card__meta">備考：{{ plan.notes|default:'なし' }}</div></article>{% endfor %}
+        {% if permissions.create and hour_row.hour < 23 %}<a class="details-link details" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;add=1&amp;start={{ hour_row.hour|stringformat:'02d' }}:00&amp;end={{ hour_row.next_hour }}">＋この時間に予定を追加</a>{% endif %}
+        {% if hour_row.hidden_count %}<a class="details-link details" href="?mode=day&amp;date={{ anchor|date:'Y-m-d' }}&amp;list=1">ほか{{ hour_row.hidden_count }}件</a>{% endif %}
+      </div></article>{% endif %}{% endfor %}
+      <details class="time-window" data-window="after">
+        <summary><span class="window-title">17:00以降の時間帯</span><span class="window-summary"><span class="window-count" data-window-count>予定を確認・登録できます</span><span class="window-action" data-window-action>展開</span></span></summary>
+        <div class="day-window-list">
+        {% for hour_row in days.0.hour_rows %}{% if hour_row.hour >= 17 %}<div class="hour-row"><span class="hour-label">{{ hour_row.hour|stringformat:'02d' }}:00</span><div class="hour-content">
+          {% for plan in hour_row.plans %}<article class="day-plan-card"><div class="day-plan-card__main"><span class="day-plan-card__time">{{ plan.start_time|time:'H:i' }}〜{{ plan.end_time|time:'H:i' }}</span><a class="day-plan-card__title" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}</a></div><div class="day-plan-card__description">{{ plan.plan_description|default:'説明なし' }}</div><div class="day-plan-card__meta"><span>場所：{{ plan.place }}</span><span>担当：{{ plan.assigned_staff.full_name|default:'未設定' }}</span></div><div class="day-plan-card__meta">備考：{{ plan.notes|default:'なし' }}</div></article>{% endfor %}
+          {% if permissions.create and hour_row.hour < 23 %}<a class="details-link details" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;add=1&amp;start={{ hour_row.hour|stringformat:'02d' }}:00&amp;end={{ hour_row.next_hour }}">＋この時間に予定を追加</a>{% endif %}
+          {% if hour_row.hidden_count %}<a class="details-link details" href="?mode=day&amp;date={{ anchor|date:'Y-m-d' }}&amp;list=1">ほか{{ hour_row.hidden_count }}件</a>{% endif %}
+        </div></div>{% endif %}{% endfor %}
+        </div>
+      </details>
+      <section class="untimed"><h3>時刻未定</h3>{% for plan in days.0.untimed %}<div class="plan-chip"><a href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ plan.pk }}">{{ plan.activity_master.activity_name }}　{{ plan.place }}</a></div>{% empty %}<span class="untimed-empty">時刻未定の予定はありません。</span>{% endfor %}</section>
     </section>
     {% endif %}
-  {% else %}<p>予定の閲覧権限がありません。作成・編集・削除権限がある操作のみ利用できます。</p>{% endif %}
+  {% else %}<p class="activity-alert">予定の閲覧権限がありません。作成・編集・削除権限がある操作のみ利用できます。</p>{% endif %}
+
+  {% if can_view %}
+  <div class="sr-only" aria-hidden="true" id="timed-plan-sources">
+    {% for day in days %}{% for plan in day.timed %}<span class="timed-plan-source" data-date="{{ day.date|date:'Y-m-d' }}" data-start="{{ plan.start_time|time:'H:i' }}" data-end="{{ plan.end_time|time:'H:i' }}" data-title="{{ plan.activity_master.activity_name }}" data-url="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ plan.pk }}"></span>{% endfor %}{% endfor %}
+  </div>
+  {% endif %}
 </main>
-{% if permissions.create %}<a class="float-add" aria-label="活動予定を登録" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&add=1">＋</a>{% endif %}
+{% if permissions.create %}<a class="float-add" aria-label="活動予定を登録" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;add=1">＋</a>{% endif %}
 
 {% if modal == 'form' and form %}
 <dialog open aria-labelledby="form-title">
-  <div class="modal-actions"><h2 id="form-title">{% if selected_plan %}活動予定を編集{% else %}活動予定を登録{% endif %}</h2><a class="button cancel-link" aria-label="閉じる" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}">×</a></div>
-  {% if form_error %}<p class="errors" role="alert">{{ form_error }}</p>{% endif %}
+  <div class="dialog-header"><h2 id="form-title">{% if selected_plan %}活動予定を編集{% else %}活動予定を登録{% endif %}</h2><a class="dialog-close cancel-link" aria-label="閉じる" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}">×</a></div>
   <form method="post" id="plan-form">
+    <div class="dialog-body">
+    {% if form_error %}<p class="errors" role="alert">{{ form_error }}</p>{% endif %}
     {% csrf_token %}<input type="hidden" name="intent" value="{% if selected_plan %}edit{% else %}create{% endif %}">
     <input type="hidden" name="mode" value="{{ mode }}"><input type="hidden" name="anchor" value="{{ anchor|date:'Y-m-d' }}">
     {% if selected_plan %}<input type="hidden" name="plan_id" value="{{ selected_plan.pk }}"><input type="hidden" name="operation_token" value="{{ edit_token }}">{% else %}<input type="hidden" name="operation_token" value="{{ create_token }}">{% endif %}
     {% if form.non_field_errors %}<div class="errors" role="alert">{{ form.non_field_errors }}</div>{% endif %}
-    {% for field in form %}<div class="field">{{ field.label_tag }}{{ field }}{% if field.errors %}<div class="errors" role="alert">{{ field.errors }}</div>{% endif %}</div>{% endfor %}
+    <div class="activity-form-grid">
+    {% for field in form %}<div class="field {% if field.name == 'activity_master' or field.name == 'plan_description' or field.name == 'notes' %}field--full{% endif %}">
+      {{ field.label_tag }}{% if field.name == 'target_date' or field.name == 'activity_category' or field.name == 'activity_master' or field.name == 'place' %}<span class="required-mark" aria-hidden="true">必須</span>{% endif %}
+      {{ field }}{% if field.errors %}<div class="errors" role="alert">{{ field.errors }}</div>{% endif %}
+    </div>{% endfor %}
+    </div>
     {% if selected_plan and not selected_plan.activity_master.is_active %}<p class="details">参照中の活動：{{ selected_plan.activity_master.activity_name }}（無効）</p>{% endif %}
-    <div class="modal-actions"><button type="submit">保存</button><a class="button cancel-link" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}">キャンセル</a></div>
+    </div>
+    <div class="modal-actions"><a class="activity-button activity-button--secondary cancel-link" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}">キャンセル</a><button class="activity-button activity-button--primary" type="submit">保存する</button></div>
   </form>
 </dialog>
 {% endif %}
 {% if modal == 'detail' and selected_plan %}
 <dialog open aria-labelledby="detail-title">
-  <h2 id="detail-title">活動予定の詳細</h2>
+  <div class="dialog-header"><h2 id="detail-title">活動予定の詳細</h2><a class="dialog-close cancel-link" aria-label="閉じる" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}">×</a></div>
+  <div class="dialog-body detail-dialog-body">
   {% if form_error %}<p class="errors" role="alert">{{ form_error }}</p>{% endif %}
-  <dl>
-    <dt>実施予定日</dt><dd>{{ selected_plan.target_date }}</dd>
-    <dt>時刻</dt><dd>{% if selected_plan.start_time %}{{ selected_plan.start_time|time:'H:i' }}〜{{ selected_plan.end_time|time:'H:i' }}{% else %}時刻未定{% endif %}</dd>
-    <dt>活動名</dt><dd>{{ selected_plan.activity_master.activity_name }}{% if not selected_plan.activity_master.is_active %}（無効）{% endif %}</dd>
-    <dt>予定内容・説明</dt><dd>{{ selected_plan.plan_description|default:'－' }}</dd>
-    <dt>実施場所</dt><dd>{{ selected_plan.place }}</dd>
-    <dt>担当職員</dt><dd>{{ selected_plan.assigned_staff.full_name|default:'－' }}</dd>
-    <dt>備考</dt><dd>{{ selected_plan.notes|default:'－' }}</dd>
+  <dl class="detail-grid">
+    <div class="field"><dt>実施予定日</dt><dd class="detail-value">{{ selected_plan.target_date }}</dd></div>
+    <div class="field"><dt>時刻</dt><dd class="detail-value">{% if selected_plan.start_time %}{{ selected_plan.start_time|time:'H:i' }}〜{{ selected_plan.end_time|time:'H:i' }}{% else %}時刻未定{% endif %}</dd></div>
+    <div class="field field--full"><dt>活動名</dt><dd class="detail-value">{{ selected_plan.activity_master.activity_name }}{% if not selected_plan.activity_master.is_active %}（無効）{% endif %}</dd></div>
+    <div class="field field--full"><dt>予定内容・説明</dt><dd class="detail-value">{{ selected_plan.plan_description|default:'－' }}</dd></div>
+    <div class="field"><dt>実施場所</dt><dd class="detail-value">{{ selected_plan.place }}</dd></div>
+    <div class="field"><dt>担当職員</dt><dd class="detail-value">{{ selected_plan.assigned_staff.full_name|default:'－' }}</dd></div>
+    <div class="field field--full"><dt>備考</dt><dd class="detail-value">{{ selected_plan.notes|default:'－' }}</dd></div>
   </dl>
+  {% if selected_plan.activity_records.exists %}<p class="activity-alert" style="margin:0 24px 8px">活動実績が登録済みのため、この予定は閲覧専用です。編集・削除はできません。</p>{% endif %}
+  </div>
   <div class="modal-actions">
-    {% if permissions.edit %}<a class="button" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}&plan_id={{ selected_plan.pk }}&edit=1">編集</a>{% endif %}
-    {% if permissions.delete %}<form method="post" class="delete-form">{% csrf_token %}<input type="hidden" name="intent" value="delete"><input type="hidden" name="mode" value="{{ mode }}"><input type="hidden" name="anchor" value="{{ anchor|date:'Y-m-d' }}"><input type="hidden" name="plan_id" value="{{ selected_plan.pk }}"><input type="hidden" name="operation_token" value="{{ delete_token }}"><label><input type="checkbox" name="confirm_delete" value="yes" required>この活動予定を削除することを確認しました</label><button type="submit">削除</button></form>{% endif %}
-    <a class="button" href="?mode={{ mode }}&date={{ anchor|date:'Y-m-d' }}">閉じる</a>
+    {% if permissions.edit and not selected_plan.activity_records.exists %}<a class="activity-button activity-button--secondary" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}&amp;plan_id={{ selected_plan.pk }}&amp;edit=1">編集</a>{% endif %}
+    {% if permissions.delete and not selected_plan.activity_records.exists %}<form method="post" class="delete-form">{% csrf_token %}<input type="hidden" name="intent" value="delete"><input type="hidden" name="mode" value="{{ mode }}"><input type="hidden" name="anchor" value="{{ anchor|date:'Y-m-d' }}"><input type="hidden" name="plan_id" value="{{ selected_plan.pk }}"><input type="hidden" name="operation_token" value="{{ delete_token }}"><label><input type="checkbox" name="confirm_delete" value="yes" required>削除を確認</label><button class="activity-button activity-button--danger" type="submit">削除</button></form>{% endif %}
+    <a class="activity-button activity-button--secondary cancel-link" href="?mode={{ mode }}&amp;date={{ anchor|date:'Y-m-d' }}">閉じる</a>
   </div>
 </dialog>
 {% endif %}
@@ -176,6 +361,72 @@
     if (event.target.closest("a, summary, button")) return;
     window.location.href = `?mode=day&date=${cell.dataset.date}`;
   }));
+  document.querySelectorAll(".time-window").forEach(timeWindow => {
+    const action = timeWindow.querySelector("[data-window-action]");
+    const syncAction = () => { action.textContent = timeWindow.open ? "閉じる" : "展開"; };
+    timeWindow.addEventListener("toggle", syncAction);
+    syncAction();
+  });
+  const timeParts = value => {
+    const [hour, minute] = (value || "").split(":").map(Number);
+    return hour * 60 + (minute || 0);
+  };
+  const byDate = new Map();
+  document.querySelectorAll(".timed-plan-source").forEach(source => {
+    const list = byDate.get(source.dataset.date) || [];
+    list.push({start:timeParts(source.dataset.start), end:timeParts(source.dataset.end), title:source.dataset.title, url:source.dataset.url});
+    byDate.set(source.dataset.date, list);
+  });
+  const appendBoundary = (container, plans, edge) => {
+    const matches = plans.filter(plan => edge === "morning" ? plan.start < 540 && plan.end > 540 : plan.start < 1020 && plan.end > 1020);
+    matches.forEach(plan => {
+      const item = document.createElement("div");
+      item.className = "boundary-notice";
+      item.append(document.createTextNode(edge === "morning" ? "時間外から継続：" : "17:00以降へ継続："));
+      const link = document.createElement("a");
+      link.href = plan.url;
+      link.textContent = `${Math.floor(plan.start / 60).toString().padStart(2, "0")}:${(plan.start % 60).toString().padStart(2, "0")}〜${Math.floor(plan.end / 60).toString().padStart(2, "0")}:${(plan.end % 60).toString().padStart(2, "0")} ${plan.title}`;
+      item.append(link);
+      container.append(item);
+    });
+  };
+  document.querySelectorAll(".day-view").forEach(view => {
+    const date = document.querySelector(".timed-plan-source")?.dataset.date;
+    const plans = byDate.get(date) || [];
+    ["before", "after"].forEach(which => {
+      const window = view.querySelector(`[data-window='${which}']`);
+      if (!window) return;
+      const count = plans.filter(plan => which === "before" ? plan.start < 540 : plan.start >= 1020).length;
+      const label = window.querySelector("[data-window-count]");
+      label.textContent = count ? `予定 ${count}件` : "予定なし";
+      if (!count) window.querySelector(".day-window-list").insertAdjacentHTML("afterbegin", "<p class='window-empty'>この時間帯に登録済みの予定はありません。</p>");
+    });
+    view.querySelectorAll("[data-boundary-slot]").forEach(slot => appendBoundary(slot, plans, slot.dataset.boundarySlot));
+  });
+  document.querySelectorAll(".week-surface").forEach(surface => {
+    const dates = [...surface.querySelectorAll(".week-day-head a")].map(link => new URL(link.href).searchParams.get("date"));
+    surface.querySelectorAll(".week-grid").forEach(grid => {
+      const rangeStart = Number(grid.dataset.rangeStart);
+      grid.querySelectorAll("[data-axis-hour]").forEach(axis => { axis.style.gridRow = String(Number(axis.dataset.axisHour) - rangeStart + 1); axis.style.gridColumn = "1"; });
+      grid.querySelectorAll(".week-hour-cell").forEach(cell => {
+        cell.style.gridRow = String(Number(cell.dataset.hour) - rangeStart + 1);
+        cell.style.gridColumn = cell.dataset.dayColumn;
+      });
+    });
+    surface.querySelectorAll(".week-grid--outside").forEach(grid => {
+      const start = Number(grid.dataset.rangeStart), end = Number(grid.dataset.rangeEnd);
+      const which = start === 0 ? "before" : "after";
+      const counts = dates.map(date => (byDate.get(date) || []).filter(plan => which === "before" ? plan.start < 540 : plan.start >= 1020).length);
+      const total = counts.reduce((sum, value) => sum + value, 0);
+      const summary = grid.closest("details").querySelector("[data-window-count]");
+      summary.textContent = total ? `予定 合計${total}件｜曜日別 ${counts.join("・")}` : "予定なし";
+      if (!total) grid.insertAdjacentHTML("afterend", "<p class='window-empty'>この時間帯に登録済みの予定はありません。空き時間から登録できます。</p>");
+    });
+    surface.querySelectorAll(".week-boundary-notices").forEach(slot => {
+      const dayIndex = Number(slot.dataset.dayColumn) - 2;
+      appendBoundary(slot, byDate.get(dates[dayIndex]) || [], slot.dataset.boundarySlot);
+    });
+  });
 </script>
 </body>
 </html>

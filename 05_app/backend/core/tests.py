@@ -10708,6 +10708,109 @@ class ActivityPlanRegressionAdditionalTests(ActivityPlanRegressionTests):
         self.assertEqual(options.status_code, 200)
         self.assertEqual([row["id"] for row in options.json()["activities"]], [self.master_b.pk, self.master_a.pk])
 
+    def test_day_calendar_renders_collapsible_hours_untimed_area_and_boundary_sources(self):
+        early = ActivityMaster.objects.create(activity_name="朝の活動", activity_category="体操")
+        morning = ActivityMaster.objects.create(activity_name="午前境界活動", activity_category="体操")
+        evening = ActivityMaster.objects.create(activity_name="夕方境界活動", activity_category="体操")
+        late = ActivityMaster.objects.create(activity_name="夜の活動", activity_category="体操")
+        self._create(activity_master_id=early.pk, target_date=date(2026, 11, 9),
+                     start_time="08:00", end_time="08:45")
+        self._create(activity_master_id=morning.pk, target_date=date(2026, 11, 9),
+                     start_time="08:30", end_time="09:30")
+        self._create(activity_master_id=evening.pk, target_date=date(2026, 11, 9),
+                     start_time="16:30", end_time="17:30")
+        self._create(activity_master_id=late.pk, target_date=date(2026, 11, 9),
+                     start_time="17:00", end_time="18:00")
+        self._create(activity_master_id=self.master_a.pk, target_date=date(2026, 11, 9))
+
+        response = self.client.get("/staff/activity-plans/", {"mode": "day", "date": "2026-11-09"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'data-window="before"')
+        self.assertContains(response, 'data-window="after"')
+        self.assertContains(response, 'data-boundary-slot="morning"')
+        self.assertContains(response, 'data-boundary-slot="evening"')
+        self.assertContains(response, "時刻未定")
+        self.assertContains(response, "08:00")
+        self.assertContains(response, "17:00")
+        self.assertContains(response, 'data-title="午前境界活動"')
+        self.assertContains(response, 'data-title="夕方境界活動"')
+        self.assertContains(response, 'data-title="夜の活動"')
+        self.assertNotContains(response, 'data-title="体操A"')
+
+    def test_week_calendar_uses_shared_seven_day_time_grid_and_window_registration_links(self):
+        early = ActivityMaster.objects.create(activity_name="週朝の活動", activity_category="体操")
+        daytime = ActivityMaster.objects.create(activity_name="週昼の活動", activity_category="体操")
+        late = ActivityMaster.objects.create(activity_name="週夜の活動", activity_category="体操")
+        self._create(activity_master_id=early.pk, target_date=date(2026, 11, 9),
+                     start_time="08:00", end_time="09:00")
+        self._create(activity_master_id=daytime.pk, target_date=date(2026, 11, 10),
+                     start_time="09:00", end_time="10:00")
+        self._create(activity_master_id=late.pk, target_date=date(2026, 11, 15),
+                     start_time="17:00", end_time="18:00")
+
+        response = self.client.get("/staff/activity-plans/", {"mode": "week", "date": "2026-11-09"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'class="week-grid week-grid--normal"')
+        self.assertContains(response, 'data-range-start="9" data-range-end="17"')
+        self.assertContains(response, 'data-hour="9" data-day-column="3"')
+        self.assertContains(response, 'data-hour="17" data-day-column="8"')
+        self.assertContains(response, 'data-title="週朝の活動"')
+        self.assertContains(response, 'data-title="週昼の活動"')
+        self.assertContains(response, 'data-title="週夜の活動"')
+        self.assertContains(response, "＋予定")
+
+    def test_activity_plan_staff_choice_shows_name_preserves_id_and_saves_selection(self):
+        from core.forms import ActivityPlanForm
+        from core.services.activity_plans import issue_create_token
+
+        form = ActivityPlanForm(initial={
+            "activity_category": "体操", "activity_master": self.master_a.pk,
+        })
+        choice_html = str(form["assigned_staff"])
+        self.assertIn(f'value="{self.staff.pk}"', choice_html)
+        self.assertIn(self.staff.full_name, choice_html)
+        self.assertNotIn(self.staff.login_identifier, choice_html)
+
+        response = self.client.post("/staff/activity-plans/", {
+            "intent": "create", "mode": "day", "anchor": "2026-11-09",
+            "operation_token": issue_create_token(actor_id=self.staff.pk),
+            "target_date": "2026-11-09", "activity_category": "体操",
+            "activity_master": str(self.master_a.pk), "start_time": "09:00", "end_time": "10:00",
+            "plan_description": "", "place": "施設内", "assigned_staff": str(self.staff.pk), "notes": "",
+        })
+        self.assertEqual(response.status_code, 302)
+        plan = ActivityPlan.objects.get()
+        self.assertEqual(plan.assigned_staff_id, self.staff.pk)
+
+        edit_response = self.client.get("/staff/activity-plans/", {
+            "mode": "day", "date": "2026-11-09", "plan_id": plan.pk, "edit": "1",
+        })
+        self.assertEqual(edit_response.status_code, 200)
+        self.assertContains(edit_response, f'<option value="{self.staff.pk}" selected>{self.staff.full_name}</option>')
+        self.assertNotContains(edit_response, self.staff.login_identifier)
+
+        card_response = self.client.get("/staff/activity-plans/", {"mode": "day", "date": "2026-11-09"})
+        self.assertContains(card_response, f"担当：{self.staff.full_name}")
+        detail_response = self.client.get("/staff/activity-plans/", {
+            "mode": "day", "date": "2026-11-09", "plan_id": plan.pk,
+        })
+        self.assertContains(detail_response, self.staff.full_name)
+        self.assertNotContains(detail_response, self.staff.login_identifier)
+
+    def test_activity_calendar_window_and_modal_controls_keep_state_and_scroll_behavior(self):
+        response = self.client.get("/staff/activity-plans/", {
+            "mode": "day", "date": "2026-11-09", "add": "1",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'data-window-action>展開</span>')
+        self.assertContains(response, 'timeWindow.open ? "閉じる" : "展開"')
+        self.assertContains(response, '.time-window[open]>summary::before { content:"▼"; }')
+        self.assertContains(response, '.dialog-body { flex:1 1 auto; min-height:0; overflow-y:auto; overscroll-behavior:contain;')
+        self.assertContains(response, '.modal-actions { position:sticky; bottom:0;')
+        self.assertContains(response, 'class="dialog-close cancel-link"')
+
     def test_http_register_and_delete_require_confirmation_and_preserve_calendar_position(self):
         from core.services.activity_plans import issue_create_token, issue_record_token
         payload = {

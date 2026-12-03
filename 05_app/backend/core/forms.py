@@ -1163,6 +1163,7 @@ class ActivityPlanForm(forms.Form):
             account_type=SystemUser.AccountType.STAFF,
             account_status=SystemUser.AccountStatus.ENABLED,
         ).order_by("full_name", "pk")
+        self.fields["assigned_staff"].label_from_instance = lambda staff: staff.full_name
         if preserve_staff_id:
             self.fields["assigned_staff"].queryset = (
                 self.fields["assigned_staff"].queryset
