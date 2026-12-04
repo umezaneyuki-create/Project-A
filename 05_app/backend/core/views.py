@@ -7113,15 +7113,55 @@ def visit_schedule(request):
     else:
         message = ""
 
-    facility_users = FacilityUser.objects.all().order_by("name_kana", "pk")
+    facility_users = FacilityUser.objects.all().order_by("name_kana", "full_name", "pk")
     form = VisitPlanChangeForm(target_date=target_date)
     form.fields["facility_user_id"].queryset = facility_users
     form.fields["target_date"].initial = target_date
+    active_modal = ""
     if request.method == "POST":
         action = request.POST.get("action")
         if action == "create":
-            form = VisitPlanChangeForm(request.POST, target_date=target_date)
+            active_modal = request.POST.get("operation_type", "")
+            post_data = request.POST.copy()
+            category = None
+            try:
+                selected_user = facility_users.get(pk=post_data.get("facility_user_id"))
+                selected_visit = derive_daily_visit(selected_user, target_date)
+            except (FacilityUser.DoesNotExist, TypeError, ValueError):
+                selected_user = selected_visit = None
+            active_changes = selected_visit.changes if selected_visit else ()
+            if active_modal == "additional":
+                weekly = applicable_weekly_plan(selected_user, target_date) if selected_user else None
+                base_attendance = getattr(weekly, f"attendance_{('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')[target_date.weekday()]}", None) if weekly else None
+                has_additional = any(
+                    change.change_category == VisitPlanChange.ChangeCategory.ADDITIONAL_USE
+                    for change in active_changes
+                )
+                if (selected_user and derive_facility_user_status(selected_user, target_date) == "利用中"
+                        and base_attendance in (None, WeeklyPlanVersion.DayValue.NO) and not has_additional):
+                    category = VisitPlanChange.ChangeCategory.ADDITIONAL_USE
+            elif active_modal == "bathing":
+                has_content_change = any(
+                    change.change_category == VisitPlanChange.ChangeCategory.CONTENT_CHANGE
+                    for change in active_changes
+                )
+                if selected_visit and selected_visit.status in {"基本利用", "追加利用"} and not has_content_change:
+                    category = VisitPlanChange.ChangeCategory.CONTENT_CHANGE
+            elif active_modal == "absence":
+                if target_date == today and selected_visit and selected_visit.status in {"基本利用", "追加利用"}:
+                    category = VisitPlanChange.ChangeCategory.SAME_DAY_ABSENCE
+                elif target_date > today and selected_visit and selected_visit.status == "基本利用":
+                    category = VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE
+            if active_modal in {"additional", "absence", "bathing"} and category:
+                # The operation button determines the category; submitted client values cannot switch operations.
+                post_data["change_category"] = category
+            form = VisitPlanChangeForm(post_data, target_date=target_date)
             form.fields["facility_user_id"].queryset = facility_users
+            if active_modal not in {"additional", "absence", "bathing"} or category is None:
+                post_data["change_category"] = ""
+                form = VisitPlanChangeForm(post_data, target_date=target_date)
+                form.fields["facility_user_id"].queryset = facility_users
+                form.add_error(None, "対象日の来所状態を確認できないため、この操作は登録できません。")
             if form.is_valid():
                 values = form.cleaned_data
                 try:
@@ -7165,9 +7205,60 @@ def visit_schedule(request):
                 pass
 
     visits = [derive_daily_visit(user, target_date) for user in facility_users]
-    visits = [visit for visit in visits if visit.status != "対象外" or visit.review_required]
     attendance_visits = [visit for visit in visits if visit.status in {"基本利用", "追加利用"}]
     absence_visits = [visit for visit in visits if visit.status in {"予定欠席", "当日欠席"}]
+    review_visits = [
+        visit for visit in visits
+        if visit.review_required and visit.status not in {"基本利用", "追加利用", "予定欠席", "当日欠席"}
+    ]
+    weekday = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[target_date.weekday()]
+    additional_candidates = []
+    for visit in visits:
+        if derive_facility_user_status(visit.facility_user, target_date) != "利用中":
+            continue
+        weekly = applicable_weekly_plan(visit.facility_user, target_date)
+        base_attendance = getattr(weekly, f"attendance_{weekday}") if weekly else None
+        has_active_additional = any(
+            change.change_category == VisitPlanChange.ChangeCategory.ADDITIONAL_USE
+            for change in visit.changes
+        )
+        if (base_attendance in (None, WeeklyPlanVersion.DayValue.NO)
+                and not has_active_additional):
+            additional_candidates.append(visit)
+    absence_candidates = [
+        visit for visit in attendance_visits
+        if (target_date == today or (target_date > today and visit.status == "基本利用"))
+    ]
+    bathing_candidates = [
+        visit for visit in attendance_visits
+        if not any(change.change_category == VisitPlanChange.ChangeCategory.CONTENT_CHANGE
+                   for change in visit.changes)
+    ]
+    query = request.GET.get("q", "").strip() if request.method == "GET" else ""
+    active_tab = request.GET.get("tab", "attendance") if request.method == "GET" else "attendance"
+    if active_tab not in {"attendance", "absence"}:
+        active_tab = "attendance"
+    if query:
+        needle = query.casefold()
+        matches = lambda visit: needle in visit.facility_user.full_name.casefold() or needle in visit.facility_user.name_kana.casefold()
+        attendance_visits = [visit for visit in attendance_visits if matches(visit)]
+        absence_visits = [visit for visit in absence_visits if matches(visit)]
+    modal_selected_visit = None
+    if active_modal and form.is_bound:
+        selected_id = form.data.get("facility_user_id")
+        modal_selected_visit = next(
+            (visit for visit in visits if str(visit.facility_user.pk) == str(selected_id)), None,
+        )
+    candidate_lists = {
+        "additional": additional_candidates,
+        "absence": absence_candidates,
+        "bathing": bathing_candidates,
+    }
+    modal_selected_missing = bool(
+        modal_selected_visit and active_modal in candidate_lists
+        and all(visit.facility_user.pk != modal_selected_visit.facility_user.pk
+                for visit in candidate_lists[active_modal])
+    )
     opening = evaluate_facility_opening(target_date)
     calendar_exception = opening.calendar_exception
     operating_label = (
@@ -7180,12 +7271,27 @@ def visit_schedule(request):
         "previous_date": target_date - timedelta(days=1),
         "next_date": target_date + timedelta(days=1),
         "visits": visits,
-        "basic_count": sum(visit.status == "基本利用" for visit in attendance_visits),
-        "additional_count": sum(visit.status == "追加利用" for visit in attendance_visits),
-        "bathing_count": sum(visit.bathing_preference == VisitPlanChange.BathingPreference.YES for visit in attendance_visits),
-        "scheduled_absence_count": sum(visit.status == "予定欠席" for visit in absence_visits),
-        "same_day_absence_count": sum(visit.status == "当日欠席" for visit in absence_visits),
+        "attendance_visits": attendance_visits,
+        "absence_visits": absence_visits,
+        "review_visits": review_visits,
+        "additional_candidates": additional_candidates,
+        "absence_candidates": absence_candidates,
+        "bathing_candidates": bathing_candidates,
+        "basic_count": sum(visit.status == "基本利用" for visit in visits),
+        "additional_count": sum(visit.status == "追加利用" for visit in visits),
+        "attendance_count": sum(visit.status in {"基本利用", "追加利用"} for visit in visits),
+        "bathing_count": sum(visit.status in {"基本利用", "追加利用"}
+                              and visit.bathing_preference == VisitPlanChange.BathingPreference.YES
+                              for visit in visits),
+        "scheduled_absence_count": sum(visit.status == "予定欠席" for visit in visits),
+        "same_day_absence_count": sum(visit.status == "当日欠席" for visit in visits),
         "form": form,
+        "active_modal": active_modal,
+        "source_detail": request.method == "POST" and request.POST.get("source_detail") == "1",
+        "modal_selected_visit": modal_selected_visit,
+        "modal_selected_missing": modal_selected_missing,
+        "search_query": query,
+        "active_tab": active_tab,
         "can_create": _can(request, "VISIT_CHANGE", "create"),
         "can_delete": _can(request, "VISIT_CHANGE", "delete"),
         "message": message,

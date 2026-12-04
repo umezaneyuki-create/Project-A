@@ -1441,6 +1441,279 @@ class VisitScheduleTests(TestCase):
         self.assertEqual(response.status_code, 403)
         recheck.assert_not_called()
 
+    def test_visit_schedule_separates_attendance_absence_and_no_visit_candidates(self):
+        target = self.today + timedelta(days=2)
+        basic = self.facility_user
+        additional = FacilityUser.objects.create(
+            full_name="追加利用者", name_kana="ツイカリヨウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=30),
+        )
+        absent = FacilityUser.objects.create(
+            full_name="予定欠席者", name_kana="ヨテイケッセキシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=30),
+        )
+        no_visit = FacilityUser.objects.create(
+            full_name="来所予定なし利用者", name_kana="ライショヨテイナシ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=30),
+        )
+        review_only = FacilityUser.objects.create(
+            full_name="対象外の要確認利用者", name_kana="タイショウガイヨウカクニン",
+            care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=self.today - timedelta(days=30), end_date=self.today,
+        )
+        for user, attendance, bathing in (
+            (basic, WeeklyPlanVersion.DayValue.YES, WeeklyPlanVersion.DayValue.YES),
+            (additional, WeeklyPlanVersion.DayValue.NO, WeeklyPlanVersion.DayValue.NO),
+            (absent, WeeklyPlanVersion.DayValue.YES, WeeklyPlanVersion.DayValue.YES),
+            (no_visit, WeeklyPlanVersion.DayValue.NO, WeeklyPlanVersion.DayValue.NO),
+        ):
+            WeeklyPlanVersion.objects.create(facility_user=user, **self._weekly(
+                target, attendance=attendance, bathing=bathing,
+            ))
+        VisitPlanChange.objects.create(
+            facility_user=additional, target_date=target,
+            change_category=VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+            bathing_preference=VisitPlanChange.BathingPreference.YES,
+            applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+            applicant_name="申請者", reason="追加利用", is_active=True,
+        )
+        VisitPlanChange.objects.create(
+            facility_user=absent, target_date=target,
+            change_category=VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE,
+            bathing_preference=None, applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+            applicant_name="申請者", reason="予定欠席", is_active=True,
+        )
+        VisitPlanChange.objects.create(
+            facility_user=review_only, target_date=target,
+            change_category=VisitPlanChange.ChangeCategory.CONTENT_CHANGE,
+            bathing_preference=VisitPlanChange.BathingPreference.NO,
+            applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+            applicant_name="申請者", reason="期間外の既存変更", is_active=True,
+        )
+
+        self.client.force_login(self.staff)
+        response = self.client.get("/staff/visit-schedule/", {"date": target.isoformat()})
+
+        self.assertEqual(response.status_code, 200)
+        attendance_names = {visit.facility_user.full_name for visit in response.context["attendance_visits"]}
+        absence_names = {visit.facility_user.full_name for visit in response.context["absence_visits"]}
+        addition_candidates = {
+            visit.facility_user.full_name for visit in response.context["additional_candidates"]
+        }
+        review_names = {visit.facility_user.full_name for visit in response.context["review_visits"]}
+        self.assertEqual(attendance_names, {"来所対象利用者", "追加利用者"})
+        self.assertEqual(absence_names, {"予定欠席者"})
+        self.assertNotIn("来所予定なし利用者", attendance_names)
+        self.assertNotIn("追加利用者", addition_candidates)
+        self.assertIn("来所予定なし利用者", addition_candidates)
+        self.assertIn("対象外の要確認利用者", review_names)
+        self.assertEqual(response.context["attendance_count"], 2)
+        self.assertEqual(response.context["additional_count"], 1)
+        self.assertEqual(response.context["bathing_count"], 2)
+        self.assertEqual(response.context["scheduled_absence_count"], 1)
+
+    def test_visit_schedule_search_filters_list_but_not_summary_counts(self):
+        target = self.today + timedelta(days=1)
+        WeeklyPlanVersion.objects.create(facility_user=self.facility_user, **self._weekly(
+            target, attendance=WeeklyPlanVersion.DayValue.YES,
+            bathing=WeeklyPlanVersion.DayValue.YES,
+        ))
+        second = FacilityUser.objects.create(
+            full_name="別の基本利用者", name_kana="ベツノキホンリヨウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=30),
+        )
+        WeeklyPlanVersion.objects.create(facility_user=second, **self._weekly(
+            target, attendance=WeeklyPlanVersion.DayValue.YES,
+            bathing=WeeklyPlanVersion.DayValue.NO,
+        ))
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/visit-schedule/", {
+            "date": target.isoformat(), "q": "来所対象", "tab": "attendance",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([v.facility_user.full_name for v in response.context["attendance_visits"]], ["来所対象利用者"])
+        self.assertEqual(response.context["attendance_count"], 2)
+        self.assertEqual(response.context["bathing_count"], 1)
+        self.assertContains(response, "利用者名")
+
+    def test_visit_schedule_additional_modal_uses_existing_no9_service_and_forced_category(self):
+        target = self.today + timedelta(days=1)
+        candidate = FacilityUser.objects.create(
+            full_name="追加モーダル対象", name_kana="ツイカモーダルタイショウ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=30),
+        )
+        WeeklyPlanVersion.objects.create(facility_user=candidate, **self._weekly(
+            target, attendance=WeeklyPlanVersion.DayValue.NO,
+            bathing=WeeklyPlanVersion.DayValue.NO,
+        ))
+        self.client.force_login(self.staff)
+
+        response = self.client.post("/staff/visit-schedule/", {
+            "action": "create", "operation_type": "additional", "target_date": target.isoformat(),
+            "facility_user_id": str(candidate.pk), "change_category": VisitPlanChange.ChangeCategory.CONTENT_CHANGE,
+            "bathing_preference": VisitPlanChange.BathingPreference.YES,
+            "applicant_type": VisitPlanChange.ApplicantType.FAMILY, "applicant_name": "申請者",
+            "reason": "追加利用の申請", "supplement": "",
+        })
+
+        self.assertEqual(response.status_code, 302)
+        change = VisitPlanChange.objects.get(facility_user=candidate, target_date=target)
+        self.assertEqual(change.change_category, VisitPlanChange.ChangeCategory.ADDITIONAL_USE)
+        self.assertEqual(change.bathing_preference, VisitPlanChange.BathingPreference.YES)
+        self.assertTrue(OperationHistory.objects.filter(
+            target_entity="No.9", target_record_id=str(change.pk),
+            operation_type=OperationHistory.OperationType.CREATE,
+        ).exists())
+
+    def test_visit_schedule_future_absence_modal_refuses_additional_use_as_absence(self):
+        target = self.today + timedelta(days=1)
+        additional = FacilityUser.objects.create(
+            full_name="未来追加利用者", name_kana="ミライツイカリヨウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=30),
+        )
+        WeeklyPlanVersion.objects.create(facility_user=additional, **self._weekly(
+            target, attendance=WeeklyPlanVersion.DayValue.NO,
+            bathing=WeeklyPlanVersion.DayValue.NO,
+        ))
+        existing = VisitPlanChange.objects.create(
+            facility_user=additional, target_date=target,
+            change_category=VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+            bathing_preference=VisitPlanChange.BathingPreference.NO,
+            applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+            applicant_name="申請者", reason="追加利用", is_active=True,
+        )
+        self.client.force_login(self.staff)
+
+        response = self.client.post("/staff/visit-schedule/", {
+            "action": "create", "operation_type": "absence", "target_date": target.isoformat(),
+            "facility_user_id": str(additional.pk), "change_category": VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE,
+            "applicant_type": VisitPlanChange.ApplicantType.FAMILY, "applicant_name": "申請者",
+            "reason": "欠席", "supplement": "",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "対象日の来所状態を確認できないため")
+        self.assertEqual(VisitPlanChange.objects.filter(facility_user=additional, target_date=target).count(), 1)
+        existing.refresh_from_db()
+        self.assertTrue(existing.is_active)
+
+    def test_visit_schedule_basic_rows_have_detail_controls_and_hide_redundant_base_text(self):
+        target = self.today + timedelta(days=1)
+        WeeklyPlanVersion.objects.create(facility_user=self.facility_user, **self._weekly(
+            target, attendance=WeeklyPlanVersion.DayValue.YES,
+            bathing=WeeklyPlanVersion.DayValue.YES,
+        ))
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/visit-schedule/", {"date": target.isoformat()})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f'data-open-visit-detail="{self.facility_user.pk}"')
+        self.assertContains(response, "詳細・変更")
+        self.assertNotContains(response, "基本設定に基づく予定")
+        self.assertContains(response, "visit-detail-template-")
+
+    def test_visit_schedule_detail_has_state_appropriate_actions_and_fixed_user_flow(self):
+        target = self.today + timedelta(days=1)
+        WeeklyPlanVersion.objects.create(facility_user=self.facility_user, **self._weekly(
+            target, attendance=WeeklyPlanVersion.DayValue.YES,
+            bathing=WeeklyPlanVersion.DayValue.YES,
+        ))
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/visit-schedule/", {"date": target.isoformat()})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'data-detail-operation="absence"')
+        self.assertContains(response, 'data-detail-operation="bathing"')
+        self.assertContains(response, 'name="source_detail" id="visit-source-detail"')
+        self.assertContains(response, 'id="visit-user-fixed"')
+        self.assertContains(response, "利用者別詳細から選択された対象者です")
+
+    def test_visit_schedule_rejects_operation_not_allowed_for_current_visit_state(self):
+        target = self.today + timedelta(days=1)
+        WeeklyPlanVersion.objects.create(facility_user=self.facility_user, **self._weekly(
+            target, attendance=WeeklyPlanVersion.DayValue.YES,
+            bathing=WeeklyPlanVersion.DayValue.YES,
+        ))
+        self.client.force_login(self.staff)
+
+        response = self.client.post("/staff/visit-schedule/", {
+            "action": "create", "operation_type": "additional", "target_date": target.isoformat(),
+            "facility_user_id": str(self.facility_user.pk), "change_category": VisitPlanChange.ChangeCategory.ADDITIONAL_USE,
+            "bathing_preference": VisitPlanChange.BathingPreference.YES,
+            "applicant_type": VisitPlanChange.ApplicantType.FAMILY, "applicant_name": "申請者",
+            "reason": "対象外操作の確認", "supplement": "",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "対象日の来所状態を確認できないため")
+        self.assertFalse(VisitPlanChange.objects.filter(facility_user=self.facility_user, target_date=target).exists())
+
+    def test_visit_schedule_absence_post_without_bathing_keeps_existing_validation_and_value(self):
+        target = self.today + timedelta(days=1)
+        WeeklyPlanVersion.objects.create(facility_user=self.facility_user, **self._weekly(
+            target, attendance=WeeklyPlanVersion.DayValue.YES,
+            bathing=WeeklyPlanVersion.DayValue.YES,
+        ))
+        self.client.force_login(self.staff)
+
+        response = self.client.post("/staff/visit-schedule/", {
+            "action": "create", "operation_type": "absence", "target_date": target.isoformat(),
+            "facility_user_id": str(self.facility_user.pk), "change_category": VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE,
+            "applicant_type": VisitPlanChange.ApplicantType.FAMILY, "applicant_name": "申請者",
+            "reason": "欠席登録", "supplement": "",
+        })
+
+        self.assertEqual(response.status_code, 302)
+        change = VisitPlanChange.objects.get(facility_user=self.facility_user, target_date=target)
+        self.assertEqual(change.change_category, VisitPlanChange.ChangeCategory.SCHEDULED_ABSENCE)
+        self.assertIsNone(change.bathing_preference)
+
+    def test_visit_schedule_reason_and_supplement_textareas_keep_limits_and_autogrow_hooks(self):
+        from core.forms import VisitPlanChangeForm
+
+        target = self.today + timedelta(days=1)
+        self.client.force_login(self.staff)
+
+        response = self.client.get("/staff/visit-schedule/", {"date": target.isoformat()})
+        form = VisitPlanChangeForm(target_date=target)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(form.fields["reason"].max_length, 1000)
+        self.assertEqual(form.fields["supplement"].max_length, 2000)
+        self.assertEqual(form.fields["reason"].widget.attrs["rows"], 3)
+        self.assertEqual(form.fields["supplement"].widget.attrs["rows"], 3)
+        self.assertContains(response, "visit-autogrow")
+        self.assertContains(response, "textarea.addEventListener('input', () => resizeTextarea(textarea))")
+        self.assertContains(response, "requestAnimationFrame(() => document.querySelectorAll('.visit-autogrow').forEach(resizeTextarea))")
+        self.assertContains(response, "visit-schedule-experience.css?v=1.2")
+
+    def test_visit_schedule_invalid_detail_submission_preserves_user_and_input(self):
+        target = self.today + timedelta(days=1)
+        WeeklyPlanVersion.objects.create(facility_user=self.facility_user, **self._weekly(
+            target, attendance=WeeklyPlanVersion.DayValue.YES,
+            bathing=WeeklyPlanVersion.DayValue.YES,
+        ))
+        self.client.force_login(self.staff)
+        response = self.client.post("/staff/visit-schedule/", {
+            "action": "create", "operation_type": "absence", "source_detail": "1",
+            "target_date": target.isoformat(), "facility_user_id": str(self.facility_user.pk),
+            "applicant_type": VisitPlanChange.ApplicantType.FAMILY,
+            "applicant_name": "入力保持の申請者", "reason": "", "supplement": "保持する補足",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["active_modal"], "absence")
+        self.assertTrue(response.context["source_detail"])
+        self.assertEqual(response.context["form"].data["facility_user_id"], str(self.facility_user.pk))
+        self.assertEqual(response.context["form"].data["target_date"], target.isoformat())
+        self.assertContains(response, "入力保持の申請者")
+        self.assertContains(response, "保持する補足")
+        self.assertTrue(response.context["form"].errors)
+        self.assertFalse(VisitPlanChange.objects.filter(facility_user=self.facility_user, target_date=target).exists())
+
 
 class VisitScheduleConcurrencyTests(TransactionTestCase):
     reset_sequences = True

@@ -406,7 +406,8 @@ class VisitPlanChangeForm(forms.Form):
     target_date = forms.DateField(widget=forms.HiddenInput())
     change_category = forms.ChoiceField(label="変更内容", choices=VisitPlanChange.ChangeCategory.choices)
     bathing_preference = forms.ChoiceField(
-        label="入浴希望", choices=(("", "選択してください"), *VisitPlanChange.BathingPreference.choices), required=False
+        label="入浴希望", choices=VisitPlanChange.BathingPreference.choices,
+        required=False, widget=forms.RadioSelect,
     )
     applicant_type = forms.ChoiceField(
         label="申請者区分",
@@ -414,8 +415,14 @@ class VisitPlanChangeForm(forms.Form):
                       if value != VisitPlanChange.ApplicantType.FACILITY_CORRECTION),
     )
     applicant_name = forms.CharField(label="申請者名", max_length=200, strip=True)
-    reason = forms.CharField(label="理由", max_length=1000, strip=True, widget=forms.Textarea)
-    supplement = forms.CharField(label="補足", max_length=2000, strip=True, required=False, widget=forms.Textarea)
+    reason = forms.CharField(
+        label="理由", max_length=1000, strip=True,
+        widget=forms.Textarea(attrs={"rows": 3, "class": "visit-autogrow"}),
+    )
+    supplement = forms.CharField(
+        label="補足", max_length=2000, strip=True, required=False,
+        widget=forms.Textarea(attrs={"rows": 3, "class": "visit-autogrow"}),
+    )
 
     def __init__(self, *args, **kwargs):
         target_date = kwargs.pop("target_date", None)

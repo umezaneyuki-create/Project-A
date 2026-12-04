@@ -346,7 +346,7 @@ A-3主要5機能のうち、活動予定・カレンダーと食事メニュー�
 
 既報ではDjangoシステムチェック成功、`makemigrations --check --dry-run`で差分なし、`git diff --check`成功、隔離テストDB破棄済み。正本同期作業ではテストを再実行していない。
 
-最新全件回帰1,114件中の唯一のエラーはTEST-R01 `FacilityDayIntegrationTests.test_no31_baseline_uses_confirmed_holiday_state`。`effective_date=2026-11-03`に対する`core_operation_registered_date_uniq`重複であり、未修正・未解決として後工程へ引き継ぐ。基準コミットで独立再現したとは扱わない。
+食事メニューv1.1時点の全件回帰1,114件中の唯一のエラーはTEST-R01 `FacilityDayIntegrationTests.test_no31_baseline_uses_confirmed_holiday_state`。`effective_date=2026-11-03`に対する`core_operation_registered_date_uniq`重複であり、未修正・未解決として後工程へ引き継ぐ。基準コミットで独立再現したとは扱わない。その後の結果はDEC-219の記録を参照する。
 
 ### 食事メニュー管理の最終受入残件
 
@@ -360,3 +360,48 @@ A-3主要5機能のうち、活動予定・カレンダーと食事メニュー�
 TEST-R01、MB-R25、MB-T01〜T03、A1-R01〜R16、A23-F01〜F07、STEP F F-03不合格、STEP G保留、FR-78初期版対象外、公開準備用デモデータ整備、入浴希望の事後訂正仕様・実装確認等の既存残件を維持する。第30作業単位全体・Project A全体は継続中。
 
 BR18／FR113／NFR50／DR57／Entity34／Attribute352／設計ルール189、Traceability Requirements238／Links429／Coverage238／Checks10/10 OKを維持する。要件・データモデル・Excel・トレーサビリティは更新しない。
+
+## 2026-12-04 追記｜A-3 来所予定・出欠管理v1.2基本ビジュアル改善完了（DEC-219）
+
+ユーザーはA33-R01〜R18を現行UI仕様として基本ビジュアル改善の正式完了を承認した。PC優先と当日業務のスマートフォン対応、一覧対象の整理・人数集計・タブ・利用者名検索、PC表／スマートフォンカード、利用者別詳細と操作別モーダル、理由・補足の自動高さ、欠席登録の入浴欄非表示、入力値混在防止、スマートフォンの戻る導線を反映する。既存の論理仕様・業務条件・権限・データ構造・保存条件を維持する。A-3主要5機能中、活動予定・カレンダー（DEC-217）、食事メニュー管理（DEC-218）、来所予定・出欠管理（DEC-219）の3機能が基本ビジュアル改善完了。次は入浴予定管理。A-3・第30作業単位・Project A全体は継続中であり、最終受入完了とは区別する。
+
+### 来所予定・出欠管理の検証実績
+
+| 工程 | 関連成功 | 全件回帰 | 成功 | 失敗 | エラー | skip |
+|---|---:|---:|---:|---:|---:|---:|
+| 食事メニューv1.1 | 53 | 1,114 | 1,113 | 0 | 1 | 0 |
+| 来所予定v1.0 | 16 | 1,118 | 1,117 | 0 | 1 | 0 |
+| 来所予定v1.1 | 21 | 1,123 | 1,122 | 0 | 1 | 0 |
+| 来所予定v1.2 | 22 | 1,124 | 1,123 | 1 | 0 | 0 |
+
+追加テストは10件：
+
+- v1.0：`test_visit_schedule_separates_attendance_absence_and_no_visit_candidates`、`test_visit_schedule_search_filters_list_but_not_summary_counts`、`test_visit_schedule_additional_modal_uses_existing_no9_service_and_forced_category`、`test_visit_schedule_future_absence_modal_refuses_additional_use_as_absence`。
+- v1.1：`test_visit_schedule_basic_rows_have_detail_controls_and_hide_redundant_base_text`、`test_visit_schedule_detail_has_state_appropriate_actions_and_fixed_user_flow`、`test_visit_schedule_rejects_operation_not_allowed_for_current_visit_state`、`test_visit_schedule_absence_post_without_bathing_keeps_existing_validation_and_value`、`test_visit_schedule_reason_and_supplement_textareas_keep_limits_and_autogrow_hooks`。
+- v1.2：`test_visit_schedule_invalid_detail_submission_preserves_user_and_input`。入力エラー時の対象日・対象者・入力保持とNo.9が作成されないことをサーバー側で確認。
+
+既報ではv1.1の自動高さテストで旧JavaScript呼出形式と変更後の関数呼出形式が不一致となり、v1.2で入力時とモーダル再表示時の高さ調整関数呼出を確認する期待値に更新した。ブラウザー上の動作そのものを検証する自動テストを追加したとは扱わない。Djangoシステムチェック正常、マイグレーション差分なし、`git diff --check`正常、隔離テストDB破棄済み。今回の正本同期ではテストを再実行していない。
+
+### A33-F01｜登録確認・完了表示の実装
+
+**状態：未実装・後工程対応。判明日：2026-12-04。** 正本同期時、追加利用登録は承認済み4画面（対象者選択・入力・確認して正式登録・登録内容表示）に対し、現行コードは有効な入力POSTで保存して一覧へ戻り、独立した登録前確認画面と登録内容表示が未実装と判明した。ユーザーはB案を承認し、基本ビジュアル改善完了を維持しつつ、最終受入前の残件として引き継ぐことを決定した。既存の論理UI仕様は維持する。
+
+後工程では、確認段階で業務データを保存せず対象日・利用者・全入力内容を確認し、入力画面へ戻る際に同一操作の内容を保持する。明示的な正式登録後に登録内容を表示し、重複防止・既存内容・登録日時・登録職員表示、権限・入力検証・競合保護・監査・No.9保存条件を維持する。R17の新規操作の初期化と両立する。具体的な画面・状態管理・URL・実装ファイル・テストは後工程で設計・承認する。
+
+R10の確認・完了処理をすべて実装済みとは扱わない。R17の追加利用確認画面からの復帰・入力保持は未実装であり、単に実画面未確認ではない。欠席登録・通常の入浴希望変更・追加利用取消・欠席取消は、それぞれの承認済み論理仕様と現行実装の対応を後工程で調査する。各操作に同じ4画面構成を適用すると決定していない。
+
+### TEST-R01の追加記録
+
+対象は `core.tests.FacilityDayIntegrationTests.test_no31_baseline_uses_confirmed_holiday_state`。2026-12-03は `effective_date=2026-11-03` の `core_operation_registered_date_uniq` 重複による一意制約エラー、2026-12-04は祝日の営業状態でFalseを期待したところTrueとなったアサーション失敗1件（全1,124件中1,123成功・失敗1・エラー0・skip0）。同一テストの異なる発生内容であり根本原因が同じとは断定しない。基準コミットでの独立再現は未確認、未修正・未解決として引き継ぐ。
+
+### 来所予定・出欠管理の最終受入残件
+
+- 基本利用・追加利用・予定欠席・当日欠席の状態別実操作、追加利用・欠席・入浴希望変更の登録確認・確定・完了、追加利用取消・欠席取消の実操作。
+- 確認画面から入力への復帰保持（追加利用はA33-F01として未実装）、入力エラー保持の実ブラウザー確認、権限別表示・操作、過去日・当日・未来日の条件、No.18保護。
+- A-1本日の利用者一覧・A-3入浴予定管理との整合、スマートフォン実機のタップ領域・スクロール・キーボード表示、最新コードの独立照合。
+
+2026-12-04のユーザー画面レビューと正式完了承認を記録する。報告されたモーダル・入力配置・スマートフォン相当幅の一覧・戻るボタンの画面確認と操作検証を区別し、入力値混在防止・戻る操作の個別操作ログがないものは独立検証済みとしない。Codexの認証済みブラウザー検証は未実施。
+
+入浴希望の事後訂正は既存論理UI仕様に対する未実装機能。専用経路・画面・サービスは未実装との調査報告、関連権限定義は存在し具体的権限ロールは未確定。通常の希望変更とは別機能で、今回の基本ビジュアル完了対象外として後工程で設計・実装を検討する。FR-48・FR-49の実AI読取未達、MB-R25、MB-T01〜T03、A1-R01〜R16、A23-F01〜F07等の既存残件も維持する。
+
+BR18／FR113／NFR50／DR57／Entity34／Attribute352／設計ルール189、Traceability Requirements238／Links429／Coverage238／Checks10/10 OKを維持する。

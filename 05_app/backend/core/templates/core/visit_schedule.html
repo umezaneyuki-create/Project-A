@@ -1,126 +1,313 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>来所予定・出欠管理 | Project A</title>
-  <style>
-    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #20252b; background: #f4f6f8; }
-    body { margin: 0; padding: 1rem; }
-    main { max-width: 80rem; margin: auto; }
-    header, .toolbar, .actions { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
-    header { justify-content: space-between; }
-    section { margin: 1rem 0; padding: 1rem; background: white; border: 1px solid #c8d0d7; border-radius: .5rem; }
-    nav a, button, .button { display: inline-block; border: 1px solid #8795a1; border-radius: .35rem; background: white; color: #17212b; padding: .5rem .8rem; font: inherit; text-decoration: none; cursor: pointer; }
-    input, select, textarea { box-sizing: border-box; min-height: 2.4rem; padding: .35rem; font: inherit; }
-    label { display: block; margin: .65rem 0 .2rem; font-weight: 650; }
-    textarea { width: 100%; }
-    table { width: 100%; border-collapse: collapse; background: white; }
-    th, td { border-bottom: 1px solid #d8dee3; padding: .55rem; text-align: left; vertical-align: top; }
-    .message { min-height: 1.5rem; color: #175c36; }
-    .errors { color: #a21d24; }
-    .review { color: #8b4b00; font-weight: 700; }
-    .muted { color: #56636e; }
-    @media (max-width: 700px) { table { font-size: .9rem; } th, td { padding: .35rem; } }
-  </style>
+  <link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0">
+  <link rel="stylesheet" href="{% static 'core/visit-schedule-experience.css' %}?v=1.2">
 </head>
-<body>
-<main>
-  <header>
+<body class="activity-page visit-schedule-page">
+  <header class="activity-header">
+    <a class="activity-back" href="{% url 'staff-home' %}" aria-label="職員ページへ戻る"><span aria-hidden="true">‹</span><span class="visit-back-label">職員ページへ戻る</span></a>
     <h1>来所予定・出欠管理</h1>
-    <a href="{% url 'staff-home' %}">職員ページへ戻る</a>
+    <span aria-hidden="true"></span>
   </header>
-  <p class="message" role="status">{{ message }}</p>
-  <nav class="toolbar" aria-label="対象日">
-    <a href="?date={{ previous_date|date:'Y-m-d' }}">前日</a>
-    <a href="?date={{ today|date:'Y-m-d' }}">今日</a>
-    <a href="?date={{ next_date|date:'Y-m-d' }}">翌日</a>
-    <form method="get">
-      <label for="date">対象日</label>
-      <input id="date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}">
-      <button type="submit">表示</button>
-    </form>
-  </nav>
-  <h2>{{ target_date|date:'Y年m月d日（D）' }}{% if target_date == today %}（本日）{% endif %}</h2>
-  <p>施設営業状態：{{ operating_label }}（{{ operating_reason }}{% if holiday_name %}・{{ holiday_name }}{% endif %}）{% if holiday_unconfirmed %}<span class="muted">祝日情報未確認のため暫定判定</span>{% endif %}{% if calendar_exception %}（施設カレンダー例外：{{ calendar_exception.day_type }}）{% endif %}</p>
-  {% if target_date == today %}<p class="muted">本日の画面を表示すると、当日分の未実行再判定を確認します。</p>{% endif %}
-  <section aria-labelledby="attendance-title">
-    <h2 id="attendance-title">通所予定一覧</h2>
-    <p>基本利用：{{ basic_count }}名／追加利用：{{ additional_count }}名／入浴希望あり：{{ bathing_count }}名</p>
-    <table>
-      <thead><tr><th>利用者</th><th>来所状態</th><th>入浴希望</th><th>確認事項</th><th>有効な変更</th></tr></thead>
-      <tbody>
-      {% for visit in visits %}
-        {% if visit.status != '予定欠席' and visit.status != '当日欠席' %}
-        <tr>
-          <td>{{ visit.facility_user.full_name }}</td>
-          <td>{{ visit.status }}</td>
-          <td>{{ visit.bathing_preference }}</td>
-          <td>{% if visit.review_required %}<span class="review">要確認：{{ visit.review_reason }}</span>{% elif visit.holiday_unconfirmed %}<span class="muted">祝日情報未確認</span>{% endif %}</td>
-          <td>
-            {% for change in visit.changes %}
-              {{ change.get_change_category_display }}
-              {% if can_delete and not is_past and change.change_category != '当日欠席' and change.change_category != '予定欠席' %}
-                {% if change.change_category != '追加利用' or target_date > today %}
-                <form method="post" class="actions">{% csrf_token %}
-                  <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-                  <input type="hidden" name="action" value="cancel"><input type="hidden" name="change_id" value="{{ change.pk }}">
-                  <label for="cancel-{{ change.pk }}">取消理由</label><input id="cancel-{{ change.pk }}" name="cancel_reason" required>
-                  <button type="submit">この変更を取り消す</button>
-                </form>
-                {% endif %}
-              {% endif %}
-              {% if not forloop.last %}<br>{% endif %}
-            {% empty %}－{% endfor %}
-          </td>
-        </tr>
-        {% endif %}
-      {% empty %}<tr><td colspan="5">対象となる利用者はいません。</td></tr>{% endfor %}
-      </tbody>
-    </table>
-  </section>
-  <section aria-labelledby="absence-title">
-    <h2 id="absence-title">欠席一覧</h2>
-    <p>予定欠席：{{ scheduled_absence_count }}名／当日欠席：{{ same_day_absence_count }}名</p>
-    <table>
-      <thead><tr><th>利用者</th><th>欠席区分</th><th>理由</th><th>操作</th></tr></thead>
-      <tbody>
-      {% for visit in visits %}
-        {% if visit.status == '予定欠席' or visit.status == '当日欠席' %}
-        <tr>
-          <td>{{ visit.facility_user.full_name }}</td><td>{{ visit.status }}</td>
-          <td>{% for change in visit.changes %}{% if change.change_category == '予定欠席' or change.change_category == '当日欠席' %}{{ change.reason }}{% endif %}{% endfor %}</td>
-          <td>
-            {% if can_delete and not is_past %}
-              {% for change in visit.changes %}{% if change.change_category == '予定欠席' or change.change_category == '当日欠席' %}
-              <form method="post" class="actions">{% csrf_token %}
-                <input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-                <input type="hidden" name="action" value="cancel"><input type="hidden" name="change_id" value="{{ change.pk }}">
-                <label for="reason-{{ change.pk }}">取消理由</label><input id="reason-{{ change.pk }}" name="cancel_reason" required>
-                <button type="submit">欠席を取り消す</button>
-              </form>{% endif %}{% endfor %}
-            {% else %}－{% endif %}
-          </td>
-        </tr>
-        {% endif %}
-      {% empty %}<tr><td colspan="4">欠席者はいません。</td></tr>{% endfor %}
-      </tbody>
-    </table>
-  </section>
-  {% if can_create and not is_past %}
-  <section aria-labelledby="register-title">
-    <h2 id="register-title">利用予定変更を登録</h2>
-    <p class="muted">追加利用・欠席・入浴希望変更を登録します。過去日の登録はできません。</p>
-    <form method="post">
-      {% csrf_token %}<input type="hidden" name="action" value="create">{{ form.target_date }}
-      {% if form.non_field_errors %}<div class="errors">{{ form.non_field_errors }}</div>{% endif %}
-      {% for field in form %}
-        {% if field.name != 'target_date' %}<label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.errors %}<div class="errors">{{ field.errors }}</div>{% endif %}{% endif %}
-      {% endfor %}
-      <button type="submit">内容を確認して登録</button>
-    </form>
-  </section>
-  {% endif %}
-</main>
+  <main class="activity-shell visit-shell">
+    {% if message %}<p class="activity-notice" role="status">{{ message }}</p>{% endif %}
+    <section class="visit-datebar" aria-label="対象日と施設営業状態">
+      <div class="visit-date-controls">
+        <a class="activity-button activity-button--secondary" href="?date={{ previous_date|date:'Y-m-d' }}&amp;tab={{ active_tab }}" aria-label="前日へ">‹ 前日</a>
+        <a class="activity-button activity-button--primary" href="?date={{ today|date:'Y-m-d' }}&amp;tab={{ active_tab }}">今日</a>
+        <a class="activity-button activity-button--secondary" href="?date={{ next_date|date:'Y-m-d' }}&amp;tab={{ active_tab }}" aria-label="翌日へ">翌日 ›</a>
+        <form method="get" class="visit-date-form">
+          <label for="visit-date">対象日</label>
+          <input id="visit-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
+          <input type="hidden" name="tab" value="{{ active_tab }}">
+          {% if search_query %}<input type="hidden" name="q" value="{{ search_query }}">{% endif %}
+          <button class="activity-button activity-button--secondary" type="submit">表示</button>
+        </form>
+      </div>
+      <div class="visit-date-heading">
+        <h2>{{ target_date|date:'Y年m月d日（D）' }}{% if target_date == today %}<span>本日</span>{% endif %}</h2>
+        <p class="visit-opening"><strong>施設営業状態：{{ operating_label }}</strong>{% if operating_reason %}<span>{{ operating_reason }}</span>{% endif %}{% if holiday_name %}<span>{{ holiday_name }}</span>{% endif %}{% if holiday_unconfirmed %}<span class="visit-warning">祝日情報未確認・暫定判定</span>{% endif %}{% if calendar_exception %}<span>施設カレンダー例外：{{ calendar_exception.day_type }}</span>{% endif %}</p>
+        {% if target_date == today %}<p class="activity-muted visit-recheck-note">本日の画面を表示すると、当日分の未実行再判定を確認します。</p>{% endif %}
+      </div>
+    </section>
+
+    <section class="visit-stat-grid" aria-label="対象日の人数集計">
+      <article class="visit-stat visit-stat--attendance"><span>来所予定</span><strong>{{ attendance_count }}<small>名</small></strong><p>基本利用 {{ basic_count }}名</p></article>
+      <article class="visit-stat visit-stat--additional"><span>追加利用</span><strong>{{ additional_count }}<small>名</small></strong><p>来所予定の内数</p></article>
+      <article class="visit-stat visit-stat--absence"><span>欠席</span><strong>{{ scheduled_absence_count|add:same_day_absence_count }}<small>名</small></strong><p>予定 {{ scheduled_absence_count }}名／当日 {{ same_day_absence_count }}名</p></article>
+      <article class="visit-stat visit-stat--bathing"><span>入浴希望あり</span><strong>{{ bathing_count }}<small>名</small></strong><p>来所予定者の有効希望</p></article>
+    </section>
+
+    <dialog class="visit-detail-dialog" id="visit-detail-dialog" aria-labelledby="visit-detail-title">
+      <header class="visit-detail-dialog__header"><h2 id="visit-detail-title">利用者の詳細・変更</h2><button class="visit-dialog__close" type="button" data-close-visit-detail aria-label="閉じる">×</button></header>
+      <div class="visit-detail-dialog__body" id="visit-detail-content"></div>
+      <footer class="visit-dialog__footer"><button class="activity-button activity-button--secondary" type="button" data-close-visit-detail>閉じる</button></footer>
+    </dialog>
+    {% for visit in visits %}
+    <template id="visit-detail-template-{{ visit.facility_user.pk }}">
+      <dl>
+        <div><dt>対象日</dt><dd>{{ target_date|date:'Y年m月d日（D）' }}</dd></div>
+        <div><dt>利用者</dt><dd>{{ visit.facility_user.full_name }}（{{ visit.facility_user.name_kana }}）</dd></div>
+        <div><dt>現在の来所状態</dt><dd>{{ visit.status }}</dd></div>
+        <div><dt>現在の入浴希望</dt><dd>{{ visit.bathing_preference }}</dd></div>
+        {% if visit.review_required %}<div><dt>確認事項</dt><dd class="review">要確認：{{ visit.review_reason }}</dd></div>{% elif visit.holiday_unconfirmed %}<div><dt>確認事項</dt><dd class="review">祝日情報未確認・暫定判定</dd></div>{% endif %}
+        {% for change in visit.changes %}<div><dt>{{ change.get_change_category_display }}</dt><dd>{{ change.reason }}{% if change.supplement %}<br>{{ change.supplement }}{% endif %}</dd></div>{% endfor %}
+      </dl>
+      <div class="visit-detail-actions">
+        {% if can_create and not is_past and visit in absence_candidates %}<button class="activity-button activity-button--danger" type="button" data-detail-operation="absence" data-user-id="{{ visit.facility_user.pk }}">欠席登録</button>{% endif %}
+        {% if can_create and not is_past and visit in bathing_candidates %}<button class="activity-button activity-button--secondary" type="button" data-detail-operation="bathing" data-user-id="{{ visit.facility_user.pk }}">入浴希望変更</button>{% endif %}
+      </div>
+      {% if can_delete and not is_past %}{% for change in visit.changes %}{% if change.change_category == '予定欠席' or change.change_category == '当日欠席' %}<form method="post" class="visit-detail-cancel">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="cancel"><input type="hidden" name="change_id" value="{{ change.pk }}"><label for="detail-cancel-{{ change.pk }}">欠席取消理由</label><input id="detail-cancel-{{ change.pk }}" name="cancel_reason" placeholder="取消理由" required><button class="activity-button activity-button--danger" type="submit">欠席を取消</button></form>{% elif change.change_category == '追加利用' and target_date > today %}<form method="post" class="visit-detail-cancel">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="cancel"><input type="hidden" name="change_id" value="{{ change.pk }}"><label for="detail-cancel-{{ change.pk }}">追加利用取消理由</label><input id="detail-cancel-{{ change.pk }}" name="cancel_reason" placeholder="取消理由" required><button class="activity-button activity-button--danger" type="submit">追加利用を取消</button></form>{% endif %}{% endfor %}{% endif %}
+    </template>
+    {% endfor %}
+
+    {% if can_create and not is_past %}
+    <nav class="visit-action-grid" aria-label="利用予定の登録">
+      <button class="activity-button activity-button--primary" type="button" data-open-visit-modal="additional">＋ 追加利用登録</button>
+      <button class="activity-button activity-button--danger" type="button" data-open-visit-modal="absence">欠席登録</button>
+      <button class="activity-button activity-button--secondary visit-action-bathing" type="button" data-open-visit-modal="bathing">入浴希望変更</button>
+    </nav>
+    {% endif %}
+
+    {% if review_visits %}
+    <section class="activity-group visit-review-panel" aria-labelledby="visit-review-title">
+      <div class="activity-group__header"><div><h2 id="visit-review-title">確認が必要な利用者</h2><p>業務上の確認事項を、通常の来所予定・欠席集計とは分けて表示しています。</p></div><span class="visit-review-count">{{ review_visits|length }}名</span></div>
+      <ul>{% for visit in review_visits %}<li><strong>{{ visit.facility_user.full_name }}</strong><span>{{ visit.status }}</span><span class="review">要確認：{{ visit.review_reason }}</span>{% for change in visit.changes %}<small>{{ change.get_change_category_display }}：{{ change.reason }}</small>{% endfor %}</li>{% endfor %}</ul>
+    </section>
+    {% endif %}
+
+    <section class="activity-group visit-list-panel" aria-labelledby="visit-list-title">
+      <div class="activity-group__header"><div><h2 id="visit-list-title">対象者一覧</h2><p>利用者名で表示中の一覧を部分一致検索できます。人数集計は検索で変わりません。</p></div></div>
+      <nav class="visit-tabs" aria-label="一覧の切り替え">
+        <a class="visit-tab{% if active_tab == 'attendance' %} is-active{% endif %}" href="?date={{ target_date|date:'Y-m-d' }}&amp;tab=attendance{% if search_query %}&amp;q={{ search_query|urlencode }}{% endif %}"{% if active_tab == 'attendance' %} aria-current="page"{% endif %}>来所予定 <span>{{ attendance_count }}名</span></a>
+        <a class="visit-tab{% if active_tab == 'absence' %} is-active{% endif %}" href="?date={{ target_date|date:'Y-m-d' }}&amp;tab=absence{% if search_query %}&amp;q={{ search_query|urlencode }}{% endif %}"{% if active_tab == 'absence' %} aria-current="page"{% endif %}>欠席 <span>{{ scheduled_absence_count|add:same_day_absence_count }}名</span></a>
+      </nav>
+      <form method="get" class="visit-search-form" role="search">
+        <input type="hidden" name="date" value="{{ target_date|date:'Y-m-d' }}">
+        <input type="hidden" name="tab" value="{{ active_tab }}">
+        <label for="visit-search">利用者名</label>
+        <input id="visit-search" type="search" name="q" value="{{ search_query }}" placeholder="利用者名で検索" autocomplete="off">
+        <button class="activity-button activity-button--secondary" type="submit">検索</button>
+        {% if search_query %}<a class="visit-clear-search" href="?date={{ target_date|date:'Y-m-d' }}&amp;tab={{ active_tab }}">検索を解除</a>{% endif %}
+      </form>
+
+      {% if active_tab == 'attendance' %}
+        <p class="visit-result-count" role="status">{{ attendance_visits|length }}名を表示</p>
+        {% if attendance_visits %}
+        <div class="visit-table-wrap">
+          <table class="activity-table visit-desktop-table">
+            <caption class="sr-only">{{ target_date|date:'Y年m月d日' }}の来所予定者</caption>
+            <thead><tr><th scope="col">利用者</th><th scope="col">来所状態</th><th scope="col">入浴希望</th><th scope="col">確認事項・変更</th><th scope="col">操作</th></tr></thead>
+            <tbody>{% for visit in attendance_visits %}
+              <tr>
+                <td><strong>{{ visit.facility_user.full_name }}</strong><small>{{ visit.facility_user.name_kana }}</small></td>
+                <td><span class="visit-status{% if visit.status == '追加利用' %} visit-status--additional{% endif %}">{{ visit.status }}</span></td>
+                <td>{{ visit.bathing_preference }}</td>
+                <td>{% if visit.review_required %}<span class="review">要確認：{{ visit.review_reason }}</span>{% elif visit.holiday_unconfirmed %}<span class="activity-muted">祝日情報未確認</span>{% endif %}{% for change in visit.changes %}<details class="visit-change-detail"><summary>{{ change.get_change_category_display }}</summary><p>{{ change.reason }}{% if change.supplement %}<br>{{ change.supplement }}{% endif %}</p></details>{% endfor %}</td>
+                <td><div class="visit-row-actions"><button class="activity-button activity-button--secondary" type="button" data-open-visit-detail="{{ visit.facility_user.pk }}">詳細・変更</button>{% if can_delete and not is_past %}{% for change in visit.changes %}{% if change.change_category != '当日欠席' and change.change_category != '予定欠席' %}{% if change.change_category != '追加利用' or target_date > today %}<form method="post" class="visit-cancel-form">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="cancel"><input type="hidden" name="change_id" value="{{ change.pk }}"><label class="sr-only" for="cancel-{{ change.pk }}">{{ visit.facility_user.full_name }}の取消理由</label><input id="cancel-{{ change.pk }}" name="cancel_reason" placeholder="取消理由" required><button class="activity-button activity-button--danger" type="submit">変更を取消</button></form>{% endif %}{% endif %}{% endfor %}{% endif %}</div></td>
+              </tr>
+            {% endfor %}</tbody>
+          </table>
+          <div class="visit-mobile-list">{% for visit in attendance_visits %}
+            <article class="visit-person-card">
+              <div class="visit-person-card__heading"><h3>{{ visit.facility_user.full_name }}</h3><span class="visit-status{% if visit.status == '追加利用' %} visit-status--additional{% endif %}">{{ visit.status }}</span></div>
+              <p class="visit-person-card__kana">{{ visit.facility_user.name_kana }}</p>
+              <dl><div><dt>入浴希望</dt><dd>{{ visit.bathing_preference }}</dd></div><div><dt>確認事項</dt><dd>{% if visit.review_required %}<span class="review">要確認：{{ visit.review_reason }}</span>{% elif visit.holiday_unconfirmed %}祝日情報未確認{% endif %}</dd></div></dl>
+              {% if visit.changes %}<details class="visit-change-detail"><summary>有効な変更 {{ visit.changes|length }}件</summary>{% for change in visit.changes %}<p><strong>{{ change.get_change_category_display }}</strong>：{{ change.reason }}{% if change.supplement %}<br>{{ change.supplement }}{% endif %}</p>{% endfor %}</details>{% endif %}
+              <div class="visit-row-actions"><button class="activity-button activity-button--secondary" type="button" data-open-visit-detail="{{ visit.facility_user.pk }}">詳細・変更</button>{% if can_delete and not is_past %}{% for change in visit.changes %}{% if change.change_category != '当日欠席' and change.change_category != '予定欠席' %}{% if change.change_category != '追加利用' or target_date > today %}<form method="post" class="visit-cancel-form">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="cancel"><input type="hidden" name="change_id" value="{{ change.pk }}"><label class="sr-only" for="mobile-cancel-{{ change.pk }}">{{ visit.facility_user.full_name }}の取消理由</label><input id="mobile-cancel-{{ change.pk }}" name="cancel_reason" placeholder="取消理由" required><button class="activity-button activity-button--danger" type="submit">変更を取消</button></form>{% endif %}{% endif %}{% endfor %}{% endif %}</div>
+            </article>
+          {% endfor %}</div>
+        </div>
+        {% else %}<p class="activity-empty">{% if search_query %}検索に一致する来所予定者はいません。{% else %}来所予定はありません。{% endif %}</p>{% endif %}
+      {% else %}
+        <p class="visit-result-count" role="status">{{ absence_visits|length }}名を表示</p>
+        {% if absence_visits %}
+        <div class="visit-table-wrap">
+          <table class="activity-table visit-desktop-table">
+            <caption class="sr-only">{{ target_date|date:'Y年m月d日' }}の欠席者</caption>
+            <thead><tr><th scope="col">利用者</th><th scope="col">欠席区分</th><th scope="col">理由・変更</th><th scope="col">操作</th></tr></thead>
+            <tbody>{% for visit in absence_visits %}<tr>
+              <td><strong>{{ visit.facility_user.full_name }}</strong><small>{{ visit.facility_user.name_kana }}</small></td>
+              <td><span class="visit-status visit-status--absence">{{ visit.status }}</span></td>
+              <td>{% for change in visit.changes %}{% if change.change_category == '予定欠席' or change.change_category == '当日欠席' %}<details class="visit-change-detail"><summary>{{ change.get_change_category_display }}：{{ change.reason }}</summary>{% if change.supplement %}<p>{{ change.supplement }}</p>{% endif %}</details>{% endif %}{% endfor %}{% if visit.review_required %}<span class="review">要確認：{{ visit.review_reason }}</span>{% endif %}</td>
+              <td><div class="visit-row-actions"><button class="activity-button activity-button--secondary" type="button" data-open-visit-detail="{{ visit.facility_user.pk }}">詳細・変更</button>{% if can_delete and not is_past %}{% for change in visit.changes %}{% if change.change_category == '予定欠席' or change.change_category == '当日欠席' %}<form method="post" class="visit-cancel-form">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="cancel"><input type="hidden" name="change_id" value="{{ change.pk }}"><label class="sr-only" for="absence-cancel-{{ change.pk }}">{{ visit.facility_user.full_name }}の取消理由</label><input id="absence-cancel-{{ change.pk }}" name="cancel_reason" placeholder="取消理由" required><button class="activity-button activity-button--danger" type="submit">欠席を取消</button></form>{% endif %}{% endfor %}{% endif %}</div></td>
+            </tr>{% endfor %}</tbody>
+          </table>
+          <div class="visit-mobile-list">{% for visit in absence_visits %}<article class="visit-person-card visit-person-card--absence"><div class="visit-person-card__heading"><h3>{{ visit.facility_user.full_name }}</h3><span class="visit-status visit-status--absence">{{ visit.status }}</span></div><p class="visit-person-card__kana">{{ visit.facility_user.name_kana }}</p>{% for change in visit.changes %}{% if change.change_category == '予定欠席' or change.change_category == '当日欠席' %}<p class="visit-absence-reason"><strong>理由</strong> {{ change.reason }}{% if change.supplement %}<br>{{ change.supplement }}{% endif %}</p>{% if can_delete and not is_past %}<form method="post" class="visit-cancel-form">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="action" value="cancel"><input type="hidden" name="change_id" value="{{ change.pk }}"><label class="sr-only" for="mobile-absence-cancel-{{ change.pk }}">{{ visit.facility_user.full_name }}の取消理由</label><input id="mobile-absence-cancel-{{ change.pk }}" name="cancel_reason" placeholder="取消理由" required><button class="activity-button activity-button--danger" type="submit">欠席を取消</button></form>{% endif %}{% endif %}{% endfor %}<div class="visit-row-actions"><button class="activity-button activity-button--secondary" type="button" data-open-visit-detail="{{ visit.facility_user.pk }}">詳細・変更</button></div></article>{% endfor %}</div>
+        </div>
+        {% else %}<p class="activity-empty">{% if search_query %}検索に一致する欠席者はいません。{% else %}欠席の登録はありません。{% endif %}</p>{% endif %}
+      {% endif %}
+    </section>
+
+    {% if can_create and not is_past %}
+    <dialog class="visit-dialog" id="visit-change-dialog" aria-labelledby="visit-dialog-title">
+      <form method="post" class="visit-dialog__form">
+        {% csrf_token %}<input type="hidden" name="action" value="create"><input type="hidden" name="operation_type" id="visit-operation-type" value="{{ active_modal }}"><input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="source_detail" id="visit-source-detail" value=""><input type="hidden" name="facility_user_id" id="visit-user-fixed" value="" disabled>{{ form.change_category.as_hidden }}
+        <header class="visit-dialog__header"><div><p>{{ target_date|date:'Y年m月d日（D）' }}</p><h2 id="visit-dialog-title">利用予定の登録</h2></div><button class="visit-dialog__close" type="button" data-close-visit-modal aria-label="閉じる">×</button></header>
+        <div class="visit-dialog__body">
+          {% if form.non_field_errors %}<div class="activity-alert" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+          <p class="visit-current-status" id="visit-current-status">対象日と利用者を選択してください。</p>
+          <p class="visit-modal-description" id="visit-modal-description">対象日の候補を確認して操作してください。</p>
+          <div class="visit-form-field visit-user-field"><label for="visit-user-select">利用者<span class="required-label">必須</span></label><select name="facility_user_id" id="visit-user-select" required aria-describedby="visit-user-help"><option value="">利用者を選択してください</option></select><small id="visit-user-help">追加利用・欠席登録・入浴希望変更の対象候補から選択します。</small><small id="visit-user-locked" hidden>利用者別詳細から選択された対象者です。対象者は変更できません。</small>{% if form.facility_user_id.errors %}<div class="activity-alert" role="alert">{{ form.facility_user_id.errors }}</div>{% endif %}</div>
+          <div class="visit-form-grid">
+            <fieldset class="visit-form-field visit-form-field--full visit-bathing-field" data-bathing-field><legend>入浴希望<span class="required-label">必須</span></legend><div class="visit-radio-options">{{ form.bathing_preference }}</div>{% if form.bathing_preference.errors %}<div class="activity-alert" role="alert">{{ form.bathing_preference.errors }}</div>{% endif %}</fieldset>
+            <div class="visit-form-field"><label for="{{ form.applicant_type.id_for_label }}">申請者区分<span class="required-label">必須</span></label>{{ form.applicant_type }}{% if form.applicant_type.errors %}<div class="activity-alert" role="alert">{{ form.applicant_type.errors }}</div>{% endif %}</div>
+            <div class="visit-form-field"><label for="{{ form.applicant_name.id_for_label }}">申請者名<span class="required-label">必須</span></label>{{ form.applicant_name }}{% if form.applicant_name.errors %}<div class="activity-alert" role="alert">{{ form.applicant_name.errors }}</div>{% endif %}</div>
+            <div class="visit-form-field visit-form-field--full"><label for="{{ form.reason.id_for_label }}">理由<span class="required-label">必須</span></label>{{ form.reason }}{% if form.reason.errors %}<div class="activity-alert" role="alert">{{ form.reason.errors }}</div>{% endif %}</div>
+            <div class="visit-form-field visit-form-field--full"><label for="{{ form.supplement.id_for_label }}">補足<span class="optional-label">任意</span></label>{{ form.supplement }}{% if form.supplement.errors %}<div class="activity-alert" role="alert">{{ form.supplement.errors }}</div>{% endif %}</div>
+          </div>
+          <p class="visit-modal-state-note" id="visit-modal-state-note"></p>
+        </div>
+        <footer class="visit-dialog__footer"><button class="activity-button activity-button--secondary" type="button" data-close-visit-modal>キャンセル</button><button class="activity-button activity-button--primary" type="submit">内容を確認して登録</button></footer>
+      </form>
+    </dialog>
+
+    <template id="visit-options-additional">{% for visit in additional_candidates %}<option value="{{ visit.facility_user.pk }}" data-category="追加利用" data-status="{{ visit.status }}">{{ visit.facility_user.full_name }}（{{ visit.status }}）</option>{% empty %}<option value="" disabled>追加利用できる利用者はいません</option>{% endfor %}{% if active_modal == 'additional' and modal_selected_missing %}<option value="{{ modal_selected_visit.facility_user.pk }}" data-status="{{ modal_selected_visit.status }}" selected>{{ modal_selected_visit.facility_user.full_name }}（対象状態を確認してください）</option>{% endif %}</template>
+    <template id="visit-options-absence">{% for visit in absence_candidates %}<option value="{{ visit.facility_user.pk }}" data-category="{% if target_date == today %}当日欠席{% else %}予定欠席{% endif %}" data-status="{{ visit.status }}">{{ visit.facility_user.full_name }}（{{ visit.status }}）</option>{% empty %}<option value="" disabled>欠席登録できる来所予定者はいません</option>{% endfor %}{% if active_modal == 'absence' and modal_selected_missing %}<option value="{{ modal_selected_visit.facility_user.pk }}" data-status="{{ modal_selected_visit.status }}" selected>{{ modal_selected_visit.facility_user.full_name }}（対象状態を確認してください）</option>{% endif %}</template>
+    <template id="visit-options-bathing">{% for visit in bathing_candidates %}<option value="{{ visit.facility_user.pk }}" data-category="利用内容変更" data-status="{{ visit.status }}" data-bathing="{{ visit.bathing_preference }}">{{ visit.facility_user.full_name }}（{{ visit.status }}／入浴希望 {{ visit.bathing_preference }}）</option>{% empty %}<option value="" disabled>入浴希望を変更できる来所予定者はいません</option>{% endfor %}{% if active_modal == 'bathing' and modal_selected_missing %}<option value="{{ modal_selected_visit.facility_user.pk }}" data-status="{{ modal_selected_visit.status }}" selected>{{ modal_selected_visit.facility_user.full_name }}（対象状態を確認してください）</option>{% endif %}</template>
+    <script>
+      (() => {
+        const dialog = document.getElementById('visit-change-dialog');
+        const changeForm = dialog.querySelector('form');
+        const userSelect = document.getElementById('visit-user-select');
+        const fixedUser = document.getElementById('visit-user-fixed');
+        const sourceDetail = document.getElementById('visit-source-detail');
+        const lockedNote = document.getElementById('visit-user-locked');
+        const operationInput = document.getElementById('visit-operation-type');
+        const categoryInput = document.getElementById('id_change_category');
+        const bathingField = document.querySelector('[data-bathing-field]');
+        const bathingInputs = [...document.querySelectorAll('[name="bathing_preference"]')];
+        const title = document.getElementById('visit-dialog-title');
+        const currentStatus = document.getElementById('visit-current-status');
+        const description = document.getElementById('visit-modal-description');
+        const stateNote = document.getElementById('visit-modal-state-note');
+        const labels = {additional: '追加利用登録', absence: '欠席登録', bathing: '入浴希望変更'};
+        const descriptions = {
+          additional: '対象日と基本利用曜日を確認し、追加利用を登録します。',
+          absence: '選択した来所予定者の欠席を登録します。入浴希望は変更されません。',
+          bathing: '選択した来所予定者の入浴希望を変更します。'
+        };
+        const templates = {
+          additional: document.getElementById('visit-options-additional'),
+          absence: document.getElementById('visit-options-absence'),
+          bathing: document.getElementById('visit-options-bathing')
+        };
+        function fillUsers(operation, selectedValue = '') {
+          userSelect.replaceChildren(new Option('利用者を選択してください', ''));
+          templates[operation].content.querySelectorAll('option').forEach((option) => userSelect.append(option.cloneNode(true)));
+          userSelect.value = selectedValue;
+          if (userSelect.value === '' && userSelect.options.length > 1 && !userSelect.options[1].disabled) userSelect.selectedIndex = 0;
+          updateStatus();
+        }
+        function updateStatus() {
+          const option = userSelect.selectedOptions[0];
+          const status = option?.dataset.status || '';
+          categoryInput.value = option?.dataset.category || '';
+          if (!option || !option.value) {
+            currentStatus.textContent = '対象日と利用者を選択してください。';
+            stateNote.textContent = '';
+            return;
+          }
+          const bath = option.dataset.bathing ? `／現在の入浴希望 ${option.dataset.bathing}` : '';
+          currentStatus.textContent = `現在の状態：${status}${bath}`;
+          const selectedBath = bathingInputs.find((input) => input.checked);
+          const bathingLabel = selectedBath ? document.querySelector(`label[for="${selectedBath.id}"]`)?.textContent.trim() : '';
+          stateNote.textContent = operationInput.value === 'absence'
+            ? (categoryInput.value === '当日欠席' ? '登録後の状態：当日欠席' : '登録後の状態：予定欠席')
+            : operationInput.value === 'additional' ? '登録後の状態：追加利用'
+              : `変更後の入浴希望：${bathingLabel || '選択してください'}`;
+        }
+        function setFixedUser(selectedValue, fixed) {
+          fixedUser.disabled = !fixed;
+          fixedUser.value = fixed ? selectedValue : '';
+          userSelect.disabled = fixed || userSelect.options.length < 2 || userSelect.options[1].disabled;
+          lockedNote.hidden = !fixed;
+          sourceDetail.value = fixed ? '1' : '';
+        }
+        function resizeTextarea(textarea) {
+          textarea.style.height = 'auto';
+          textarea.style.height = `${textarea.scrollHeight}px`;
+        }
+        function resetNewOperation() {
+          changeForm.elements.applicant_type.selectedIndex = 0;
+          changeForm.elements.applicant_name.value = '';
+          changeForm.elements.reason.value = '';
+          changeForm.elements.supplement.value = '';
+          bathingInputs.forEach((input) => { input.checked = false; });
+          changeForm.querySelectorAll('.activity-alert').forEach((error) => error.remove());
+          document.querySelectorAll('.visit-autogrow').forEach((textarea) => { textarea.style.height = ''; });
+          fixedUser.disabled = true;
+          fixedUser.value = '';
+          sourceDetail.value = '';
+          userSelect.disabled = false;
+          lockedNote.hidden = true;
+          categoryInput.value = '';
+          operationInput.value = '';
+        }
+        function openModal(operation, selectedValue = '', fixed = false, preserve = false) {
+          if (!templates[operation]) return;
+          if (!preserve) resetNewOperation();
+          operationInput.value = operation;
+          title.textContent = labels[operation];
+          description.textContent = descriptions[operation];
+          fillUsers(operation, selectedValue);
+          setFixedUser(selectedValue, fixed);
+          const showBathing = operation !== 'absence';
+          bathingField.hidden = !showBathing;
+          bathingInputs.forEach((input) => {
+            input.disabled = !showBathing;
+            input.required = showBathing;
+          });
+          updateStatus();
+          if (typeof dialog.showModal === 'function') dialog.showModal();
+          else dialog.setAttribute('open', 'open');
+          requestAnimationFrame(() => document.querySelectorAll('.visit-autogrow').forEach(resizeTextarea));
+        }
+        window.openVisitOperation = openModal;
+        document.querySelectorAll('[data-open-visit-modal]').forEach((button) => button.addEventListener('click', () => openModal(button.dataset.openVisitModal)));
+        document.querySelectorAll('[data-close-visit-modal]').forEach((button) => button.addEventListener('click', () => dialog.close()));
+        dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+        dialog.addEventListener('close', resetNewOperation);
+        userSelect.addEventListener('change', updateStatus);
+        bathingInputs.forEach((input) => input.addEventListener('change', updateStatus));
+        document.querySelectorAll('.visit-autogrow').forEach((textarea) => {
+          textarea.addEventListener('input', () => resizeTextarea(textarea));
+          resizeTextarea(textarea);
+        });
+        const activeModal = '{{ active_modal|escapejs }}';
+        if (activeModal && templates[activeModal]) openModal(activeModal, '{{ form.data.facility_user_id|default:""|escapejs }}', {{ source_detail|yesno:'true,false' }}, true);
+      })();
+    </script>
+    {% endif %}
+    <script>
+      (() => {
+        const dialog = document.getElementById('visit-detail-dialog');
+        const content = document.getElementById('visit-detail-content');
+        document.querySelectorAll('[data-open-visit-detail]').forEach((button) => button.addEventListener('click', () => {
+          const template = document.getElementById(`visit-detail-template-${button.dataset.openVisitDetail}`);
+          if (!template) return;
+          content.replaceChildren(template.content.cloneNode(true));
+          const name = template.content.querySelector('dl > div:nth-child(2) dd')?.textContent.trim() || '利用者';
+          document.getElementById('visit-detail-title').textContent = `${name}｜詳細・変更`;
+          if (typeof dialog.showModal === 'function') dialog.showModal();
+          else dialog.setAttribute('open', 'open');
+        }));
+        document.querySelectorAll('[data-close-visit-detail]').forEach((button) => button.addEventListener('click', () => dialog.close()));
+        dialog.addEventListener('click', (event) => { if (event.target === dialog) dialog.close(); });
+        dialog.addEventListener('click', (event) => {
+          const action = event.target.closest('[data-detail-operation]');
+          if (!action || !window.openVisitOperation) return;
+          const {detailOperation: operation, userId} = action.dataset;
+          dialog.close();
+          window.openVisitOperation(operation, userId, true);
+        });
+      })();
+    </script>
+  </main>
 </body>
 </html>
