@@ -1876,6 +1876,18 @@ class VisitScheduleConcurrencyTests(TransactionTestCase):
         self.assertEqual(histories.count(), 1)
 
 
+def _calendar_closure_expected(target_date):
+    from core.services.facility_calendar import bath_plan_closure_impact
+    row = FacilityCalendar.objects.filter(target_date=target_date).first()
+    return {
+        "target_date": row.target_date.isoformat() if row else None,
+        "day_type": row.day_type if row else None,
+        "name_reason": row.name_reason if row else None,
+        "remarks": row.remarks if row else None,
+        "bath_plans": bath_plan_closure_impact(target_date)["plans"],
+    }
+
+
 class FacilityCalendarTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -1916,8 +1928,11 @@ class FacilityCalendarTests(TestCase):
     def _change(self, *, action="create", target=None, source=None, day_type="休業日", nonce=None,
                 expected=None, confirm=True, before_open=False, **kwargs):
         from core.services.facility_calendar import change_calendar_exception
+        actual_target = target or self.today + timedelta(days=5)
+        if action in {"emergency_close", "emergency_remove"} and expected is None:
+            expected = _calendar_closure_expected(source or actual_target)
         return change_calendar_exception(
-            self.request, action=action, target_date=target or self.today + timedelta(days=5),
+            self.request, action=action, target_date=actual_target,
             source_date=source, day_type=day_type, name_reason="臨時設定", remarks="備考",
             nonce=nonce or uuid4().hex, expected=expected, confirm_change=confirm,
             before_open=before_open, reason=kwargs.pop("reason", "当日開始前の確認"), **kwargs,
@@ -2176,13 +2191,269 @@ class FacilityCalendarTests(TestCase):
         self.assertEqual(history.operation_type, OperationHistory.OperationType.DELETE)
         self.assertIsNone(history.change_details["after"])
 
+    def test_a35_r11_t01_emergency_remove_deletes_no10_and_records_both_audits(self):
+        from core.models import BathPlan, BathSlot
+
+        weekday_field = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[self.today.weekday()]
+        operation = FacilityOperationVersion.objects.get()
+        setattr(operation, weekday_field, "休業")
+        operation.save(update_fields=(weekday_field,))
+        slot = BathSlot.objects.create(
+            setting_version_id=uuid4(), slot_number=1,
+            start_time=datetime.strptime("09:00", "%H:%M").time(),
+            end_time=datetime.strptime("09:30", "%H:%M").time(),
+            slot_type="区分なし", is_active=True,
+        )
+        user = FacilityUser.objects.create(
+            full_name="臨時営業取消対象者", name_kana="トリケシタイショウ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=10),
+        )
+        plan = BathPlan.objects.create(
+            target_date=self.today, bath_slot=slot, facility_user=user, assigned_staff=self.staff,
+        )
+        row = FacilityCalendar.objects.create(target_date=self.today, day_type="臨時営業日")
+
+        self._change(
+            action="emergency_remove", target=self.today, source=self.today,
+            day_type="臨時営業日", nonce=uuid4().hex, before_open=True,
+            reason="営業開始前に臨時営業を取り消す",
+        )
+
+        self.assertFalse(FacilityCalendar.objects.filter(pk=row.pk).exists())
+        self.assertFalse(BathPlan.objects.filter(pk=plan.pk).exists())
+        plan_history = OperationHistory.objects.get(target_entity="No.10", target_record_id=str(plan.pk))
+        self.assertEqual(plan_history.operation_type, OperationHistory.OperationType.DELETE)
+        self.assertEqual(plan_history.change_details["before"]["facility_user_id"], user.pk)
+        self.assertIn("臨時営業取消", plan_history.change_details["reason"])
+        calendar_history = OperationHistory.objects.get(target_entity="No.31", target_record_id=str(row.pk))
+        self.assertEqual(calendar_history.operation_type, OperationHistory.OperationType.DELETE)
+
+    def _a35_make_plan(self, target, *, user=True, staff=True, number=1):
+        from core.models import BathPlan, BathSlot
+        versions = getattr(self, "_a35_slot_versions", {})
+        setting_version_id = versions.setdefault(target, uuid4())
+        self._a35_slot_versions = versions
+        start_time = (datetime.combine(target, datetime.strptime("09:00", "%H:%M").time())
+                      + timedelta(minutes=30 * (number - 1))).time()
+        end_time = (datetime.combine(target, datetime.strptime("09:00", "%H:%M").time())
+                    + timedelta(minutes=30 * number)).time()
+        slot = BathSlot.objects.create(
+            setting_version_id=setting_version_id, slot_number=number,
+            start_time=start_time, end_time=end_time, slot_type="区分なし", is_active=True,
+        )
+        facility_user = None
+        if user:
+            facility_user = FacilityUser.objects.create(
+                full_name=f"取消対象{number}", name_kana=f"トリケシ{number}",
+                care_level=FacilityUser.CareLevel.CARE_1, start_date=target - timedelta(days=10),
+            )
+        return BathPlan.objects.create(
+            target_date=target, bath_slot=slot, facility_user=facility_user,
+            assigned_staff=self.staff if staff else None,
+        )
+
+    def _a35_make_extra_open(self, target):
+        weekday_field = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[target.weekday()]
+        operation = FacilityOperationVersion.objects.get()
+        setattr(operation, weekday_field, "休業")
+        operation.save(update_fields=(weekday_field,))
+        return FacilityCalendar.objects.create(target_date=target, day_type="臨時営業日")
+
+    def test_a35_r11_t04_staff_only_plan_is_deleted_with_record(self):
+        plan = self._a35_make_plan(self.today, user=False, staff=True)
+        row = self._a35_make_extra_open(self.today)
+        self._change(action="emergency_remove", target=self.today, source=self.today,
+                     before_open=True, reason="担当のみ予定の影響確認")
+        self.assertFalse(BathPlan.objects.filter(pk=plan.pk).exists())
+        audit = OperationHistory.objects.get(target_entity="No.10", target_record_id=str(plan.pk))
+        self.assertIsNone(audit.change_details["before"]["facility_user_id"])
+        self.assertEqual(audit.change_details["before"]["assigned_staff_id"], self.staff.pk)
+        self.assertTrue(audit.change_details["reason"])
+        self.assertFalse(FacilityCalendar.objects.filter(pk=row.pk).exists())
+
+    def test_a35_r11_user_only_plan_is_deleted_and_audited(self):
+        from core.models import BathPlan
+        plan = self._a35_make_plan(self.today, user=True, staff=False)
+        row = self._a35_make_extra_open(self.today)
+        self._change(action="emergency_remove", target=self.today, source=self.today,
+                     before_open=True, reason="利用者のみ予定の影響確認")
+        self.assertFalse(BathPlan.objects.filter(pk=plan.pk).exists())
+        audit = OperationHistory.objects.get(target_entity="No.10", target_record_id=str(plan.pk))
+        self.assertEqual(audit.change_details["before"]["facility_user_id"], plan.facility_user_id)
+        self.assertIsNone(audit.change_details["before"]["assigned_staff_id"])
+        self.assertTrue(audit.change_details["reason"])
+        self.assertFalse(FacilityCalendar.objects.filter(pk=row.pk).exists())
+
+    def test_a35_r11_t05_missing_acknowledgment_changes_nothing(self):
+        from core.services.facility_calendar import FacilityCalendarError
+        plan = self._a35_make_plan(self.today)
+        row = self._a35_make_extra_open(self.today)
+        before = _calendar_closure_expected(self.today)
+        with self.assertRaises(FacilityCalendarError):
+            self._change(action="emergency_remove", target=self.today, source=self.today,
+                         before_open=True, confirm=False, expected=before, reason="未了承")
+        self.assertTrue(FacilityCalendar.objects.filter(pk=row.pk).exists())
+        self.assertTrue(BathPlan.objects.filter(pk=plan.pk).exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.31", "No.10")).exists())
+
+    def test_a35_r11_t06_no18_blocks_cancellation_without_partial_change(self):
+        from core.models import BathRecord
+        from core.services.facility_calendar import FacilityCalendarError
+        plan = self._a35_make_plan(self.today)
+        row = self._a35_make_extra_open(self.today)
+        BathRecord.objects.create(
+            bath_plan=plan, recorded_by=self.staff,
+            implementation_status=BathRecord.ImplementationStatus.NOT_PERFORMED,
+            not_performed_reason="本人希望", special_note_publish_status=BathRecord.PublishStatus.PRIVATE,
+        )
+        with self.assertRaises(FacilityCalendarError):
+            self._change(action="emergency_remove", target=self.today, source=self.today,
+                         before_open=True, reason="No.18保護")
+        self.assertTrue(FacilityCalendar.objects.filter(pk=row.pk).exists())
+        self.assertTrue(BathPlan.objects.filter(pk=plan.pk).exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.31", "No.10")).exists())
+
+    def test_a35_r11_t07_other_day_record_blocks_cancellation(self):
+        from core.services.facility_calendar import FacilityCalendarError
+        user = FacilityUser.objects.create(
+            full_name="休業保護対象", name_kana="キュウギョウホゴ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=5),
+        )
+        plan = self._a35_make_plan(self.today, user=True)
+        row = self._a35_make_extra_open(self.today)
+        OtherRecord.objects.create(
+            record_category="その他", facility_user=user, recorder=self.staff,
+            content="休業化禁止対象", publish_status="非公開",
+        )
+        with self.assertRaises(FacilityCalendarError):
+            self._change(action="emergency_remove", target=self.today, source=self.today,
+                         before_open=True, reason="業務記録保護")
+        self.assertTrue(FacilityCalendar.objects.filter(pk=row.pk).exists())
+        self.assertTrue(BathPlan.objects.filter(pk=plan.pk).exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.31", "No.10")).exists())
+
+    def test_a35_r11_t08_stale_impact_snapshot_rejects_all_changes(self):
+        from core.services.facility_calendar import FacilityCalendarError
+        first = self._a35_make_plan(self.today, number=1)
+        row = self._a35_make_extra_open(self.today)
+        expected = _calendar_closure_expected(self.today)
+        second = self._a35_make_plan(self.today, user=False, number=2)
+        with self.assertRaises(FacilityCalendarError):
+            self._change(action="emergency_remove", target=self.today, source=self.today,
+                         before_open=True, expected=expected, reason="確認後に予定追加")
+        self.assertTrue(FacilityCalendar.objects.filter(pk=row.pk).exists())
+        self.assertEqual(set(BathPlan.objects.filter(target_date=self.today).values_list("pk", flat=True)),
+                         {first.pk, second.pk})
+        self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.31", "No.10")).exists())
+
+    def test_a35_r11_t09_no10_audit_failure_rolls_back_no31_and_no10(self):
+        from core.services.facility_calendar import FacilityCalendarError
+        plan = self._a35_make_plan(self.today)
+        row = self._a35_make_extra_open(self.today)
+        with patch("core.services.bath_plans.OperationHistory.objects.create", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(FacilityCalendarError):
+                self._change(action="emergency_remove", target=self.today, source=self.today,
+                             before_open=True, reason="監査失敗")
+        self.assertTrue(FacilityCalendar.objects.filter(pk=row.pk).exists())
+        self.assertTrue(BathPlan.objects.filter(pk=plan.pk).exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.31", "No.10")).exists())
+
+    def test_a35_r11_t10_no9_and_no35_survive_and_no10_is_not_restored(self):
+        from core.models import BathPlan, BathSlot, VisitPlanChange
+        plan = self._a35_make_plan(self.today)
+        slot_id = plan.bath_slot_id
+        user = plan.facility_user
+        no9 = VisitPlanChange.objects.create(
+            facility_user=user, target_date=self.today,
+            change_category=VisitPlanChange.ChangeCategory.CONTENT_CHANGE,
+            bathing_preference=VisitPlanChange.BathingPreference.YES,
+            applicant_type=VisitPlanChange.ApplicantType.FAMILY,
+            applicant_name="確認者", reason="入浴希望",
+        )
+        self._a35_make_extra_open(self.today)
+        self._change(action="emergency_remove", target=self.today, source=self.today,
+                     before_open=True, reason="No.9・35保護")
+        self.assertTrue(VisitPlanChange.objects.filter(pk=no9.pk).exists())
+        self.assertTrue(BathSlot.objects.filter(pk=slot_id).exists())
+        self.assertFalse(BathPlan.objects.filter(pk=plan.pk).exists())
+
+    def test_a35_r11_t13_future_extra_open_cancellation_deletes_plans_and_audits(self):
+        from core.models import BathPlan
+        target = self.today + timedelta(days=6)
+        plan = self._a35_make_plan(target)
+        row = self._a35_make_extra_open(target)
+        expected = _calendar_closure_expected(target)
+        preview = self.client.get("/staff/calendar-exceptions/", {"from": target.isoformat(), "to": target.isoformat()})
+        self.assertEqual(preview.status_code, 200)
+        self.assertContains(preview, "削除対象入浴予定：1件")
+        self.assertContains(preview, "削除件数・影響を確認し、休業化を了承します")
+        self._change(action="delete", target=target, source=target, day_type="臨時営業日",
+                     expected=expected, confirm=True)
+        self.assertFalse(FacilityCalendar.objects.filter(pk=row.pk).exists())
+        self.assertFalse(BathPlan.objects.filter(pk=plan.pk).exists())
+        history = OperationHistory.objects.get(target_entity="No.10", target_record_id=str(plan.pk))
+        self.assertEqual(history.operation_type, OperationHistory.OperationType.DELETE)
+        self.assertIn("臨時営業例外の取消", history.change_details["reason"])
+
+    def test_a35_r11_t14_reopening_does_not_restore_deleted_plans(self):
+        from core.models import BathPlan
+        target = self.today + timedelta(days=6)
+        plan = self._a35_make_plan(target)
+        row = self._a35_make_extra_open(target)
+        self._change(action="delete", target=target, source=target, day_type="臨時営業日",
+                     expected=_calendar_closure_expected(target), confirm=True)
+        self.assertFalse(BathPlan.objects.filter(pk=plan.pk).exists())
+        reopened = self._change(action="create", target=target, day_type="臨時営業日", confirm=True)
+        self.assertTrue(FacilityCalendar.objects.filter(pk=reopened.pk).exists())
+        self.assertFalse(BathPlan.objects.filter(target_date=target).exists())
+
     def test_t09_screen_exposes_filters_permissions_and_calendar_summary(self):
         self.client.force_login(self.staff)
         response = self.client.get("/staff/calendar-exceptions/")
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "登録済み例外一覧")
-        self.assertContains(response, "祝日情報未確認")
+        self.assertContains(response, "登録済み例外")
+        self.assertContains(response, "祝日情報が未確認")
+        self.assertContains(response, "weekday-cards")
+        self.assertContains(response, "facility-calendar-experience.css?v=a35-3")
+        self.assertContains(response, "facility-calendar-experience.js?v=a35-2")
+        self.assertContains(response, "本日の営業状態")
+        self.assertContains(response, "休業化の手続きへ")
+        self.assertContains(response, "新規登録")
+        self.assertContains(response, "削除対象入浴予定：")
+        self.assertNotContains(response, "入浴予定入浴予定")
+        self.assertContains(response, "calendar-layout")
+        self.assertContains(response, "id=\"create-dialog\"")
+        self.assertNotContains(response, "No.38")
+        self.assertNotContains(response, "No.31")
+        self.assertNotContains(response, "No.10")
+        self.assertNotContains(response, "No.18")
+        self.assertNotContains(response, "第19作業単位へ引き継いでいます")
         self.assertContains(self.client.get("/staff/"), "臨時営業・休業日設定")
+
+    def test_facility_operation_settings_link_requires_existing_view_permission_only(self):
+        response = self.client.get("/staff/calendar-exceptions/")
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "基本営業曜日の設定へ")
+
+        setting_permission = FunctionPermission.objects.create(
+            permission_role=self.role, business_function="FACILITY_OPERATION_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            edit_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        response = self.client.get("/staff/calendar-exceptions/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "基本営業曜日は施設運営設定で変更できます。")
+        self.assertContains(response, 'href="/staff/settings/facility-operation/"')
+
+        settings_response = self.client.get("/staff/settings/facility-operation/")
+        self.assertEqual(settings_response.status_code, 200)
+        self.assertFalse(settings_response.context["can_manage_operation_settings"])
+        self.assertEqual(setting_permission.manage_permission, FunctionPermission.PermissionValue.DENY)
 
     def test_v18_2_01_emergency_close_rejects_unchecked_before_open_confirmation(self):
         from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
@@ -2317,6 +2588,7 @@ class FacilityCalendarConcurrencyTests(TransactionTestCase):
             change_calendar_exception(
                 SimpleNamespace(user=self.staff), action="emergency_close", target_date=target,
                 nonce=uuid4().hex, reason="記録登録後の確認", confirm_change=True, before_open=True,
+                expected=_calendar_closure_expected(target),
             )
         self.assertFalse(FacilityCalendar.objects.filter(target_date=target).exists())
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.31").count(), 0)
@@ -2357,6 +2629,7 @@ class FacilityCalendarConcurrencyTests(TransactionTestCase):
                     change_calendar_exception(
                         SimpleNamespace(user=user), action="emergency_close", target_date=target,
                         nonce=uuid4().hex, reason="開始前の確認", confirm_change=True, before_open=True,
+                        expected=_calendar_closure_expected(target),
                     )
                 close_outcomes.append("saved")
             except Exception as exc:
@@ -10693,6 +10966,7 @@ class ActivityObservationTests(TestCase):
             change_calendar_exception(
                 self.request, action="emergency_close", target_date=self.today,
                 nonce=uuid4().hex, reason="No.21親レコード保護確認", confirm_change=True, before_open=True,
+                expected=_calendar_closure_expected(self.today),
             )
         observation = self._create()
         self.assertIsNotNone(observation.pk)
@@ -12802,7 +13076,8 @@ class BathPlanTests(TestCase):
         from core.services.facility_calendar import change_calendar_exception
         row = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], assigned_staff=self.staff)
         change_calendar_exception(self.request, action="emergency_close", target_date=self.today,
-                                  nonce=uuid4().hex, reason="緊急休業", confirm_change=True, before_open=True)
+                                  nonce=uuid4().hex, reason="緊急休業", confirm_change=True, before_open=True,
+                                  expected=_calendar_closure_expected(self.today))
         self.assertFalse(BathPlan.objects.filter(pk=row.pk).exists())
         self.assertTrue(BathSlot.objects.filter(pk=self.slots[0].pk).exists())
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.10", operation_type="削除").count(), 1)
@@ -12814,7 +13089,8 @@ class BathPlanTests(TestCase):
         with patch("core.services.bath_plans.OperationHistory.objects.create", side_effect=RuntimeError("No.10 audit failure")):
             with self.assertRaises(FacilityCalendarError):
                 change_calendar_exception(self.request, action="emergency_close", target_date=self.today,
-                                         nonce=uuid4().hex, reason="緊急休業", confirm_change=True, before_open=True)
+                                         nonce=uuid4().hex, reason="緊急休業", confirm_change=True, before_open=True,
+                                         expected=_calendar_closure_expected(self.today))
         self.assertFalse(FacilityCalendar.objects.filter(target_date=self.today).exists())
         self.assertTrue(BathPlan.objects.filter(target_date=self.today).exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity__in=("No.31", "No.10")).exists())
@@ -13485,11 +13761,12 @@ class BathPlanConcurrencyTests(TransactionTestCase):
         self.assertEqual(BathPlan.objects.filter(target_date=self.today).count(), 1)
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.10").count(), 1)
 
-    def test_t19_2_20_concurrent_plan_save_and_emergency_close_leave_no_closed_day_plan(self):
+    def test_t19_2_20_concurrent_plan_save_and_emergency_close_preserve_consistent_state(self):
         from types import SimpleNamespace
         from core.services.bath_plans import BathPlanError, save_day_plan
         from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
         token, payload = self._token_and_payload(self.slots[0].pk)
+        closure_expected = _calendar_closure_expected(self.today)
         barrier = threading.Barrier(2)
         outcomes, result_lock = [], threading.Lock()
 
@@ -13514,7 +13791,8 @@ class BathPlanConcurrencyTests(TransactionTestCase):
                 request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
                 barrier.wait(timeout=10)
                 change_calendar_exception(request, action="emergency_close", target_date=self.today,
-                                          nonce=uuid4().hex, reason="競合検証", confirm_change=True, before_open=True)
+                                          nonce=uuid4().hex, reason="競合検証", confirm_change=True, before_open=True,
+                                          expected=closure_expected)
                 result = "closed"
             except FacilityCalendarError as exc:
                 result = f"closure_rejected:{exc}"
@@ -13529,11 +13807,17 @@ class BathPlanConcurrencyTests(TransactionTestCase):
         for thread in threads: thread.join(timeout=20)
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertFalse(any(result.startswith("unexpected:") for result in outcomes), outcomes)
-        self.assertIn("closed", outcomes)
-        self.assertEqual(FacilityCalendar.objects.get(target_date=self.today).day_type, "休業日")
-        self.assertFalse(BathPlan.objects.filter(target_date=self.today).exists())
-        self.assertEqual(OperationHistory.objects.filter(target_entity="No.10", operation_type="削除").count(),
-                         OperationHistory.objects.filter(target_entity="No.10", operation_type="登録").count())
+        if "closed" in outcomes:
+            self.assertEqual(FacilityCalendar.objects.get(target_date=self.today).day_type, "休業日")
+            self.assertFalse(BathPlan.objects.filter(target_date=self.today).exists())
+            self.assertEqual(OperationHistory.objects.filter(target_entity="No.10", operation_type="削除").count(),
+                             OperationHistory.objects.filter(target_entity="No.10", operation_type="登録").count())
+        else:
+            self.assertTrue(any(result.startswith("closure_rejected:") for result in outcomes), outcomes)
+            self.assertFalse(FacilityCalendar.objects.filter(target_date=self.today).exists())
+            self.assertEqual(BathPlan.objects.filter(target_date=self.today).count(), 1)
+            self.assertEqual(OperationHistory.objects.filter(target_entity="No.10", operation_type="登録").count(), 1)
+            self.assertFalse(OperationHistory.objects.filter(target_entity="No.10", operation_type="削除").exists())
 
     def test_t19_2_21_slot_version_change_and_initial_plan_use_one_version_or_reject_stale_view(self):
         from types import SimpleNamespace
@@ -13765,7 +14049,8 @@ class BathPlanConcurrencyTests(TransactionTestCase):
                 request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
                 barrier.wait(timeout=10)
                 change_calendar_exception(request, action="emergency_close", target_date=self.today,
-                    nonce=uuid4().hex, reason="緊急休業", confirm_change=True, before_open=True)
+                    nonce=uuid4().hex, reason="緊急休業", confirm_change=True, before_open=True,
+                    expected=_calendar_closure_expected(self.today))
                 value = "no31_saved"
             except FacilityCalendarError:
                 value = "no31_rejected"

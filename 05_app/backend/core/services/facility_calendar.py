@@ -8,7 +8,7 @@ from django.utils import timezone
 
 from core.models import (
     ActivityObservationRecord, ActivityRecord, BathRecord, FacilityCalendar, FacilityOperationVersion,
-    FacilityUser, HealthMeasurementRecord, HealthRecord, MealRecord, OperationHistory,
+    BathPlan, FacilityUser, HealthMeasurementRecord, HealthRecord, MealRecord, OperationHistory,
     OtherRecord, Photo, SystemUser, WaterRecord,
 )
 from core.services.staff_permissions import has_staff_permission
@@ -88,6 +88,35 @@ def _date_has_blocking_records(target_date):
     ))
 
 
+def bath_plan_closure_impact(target_date):
+    """Return the current No.10 impact preview and stable IDs for save-time revalidation."""
+    rows = list(BathPlan.objects.filter(target_date=target_date).select_related("bath_slot").order_by("pk"))
+    plans = [{
+        "id": row.pk,
+        "bath_slot_id": row.bath_slot_id,
+        "facility_user_id": row.facility_user_id,
+        "assigned_staff_id": row.assigned_staff_id,
+    } for row in rows]
+    return {
+        "plans": plans,
+        "count": len(rows),
+        "with_user": sum(row.facility_user_id is not None for row in rows),
+        "with_staff": sum(row.assigned_staff_id is not None for row in rows),
+        "user_only": sum(row.facility_user_id is not None and row.assigned_staff_id is None for row in rows),
+        "staff_only": sum(row.facility_user_id is None and row.assigned_staff_id is not None for row in rows),
+    }
+
+
+def _check_closure_impact(expected, target_date, before):
+    calendar_values = {key: expected.get(key) for key in ("target_date", "day_type", "name_reason", "remarks")}
+    expected_calendar = None if all(value is None for value in calendar_values.values()) else calendar_values
+    if expected_calendar != before:
+        raise FacilityCalendarError("対象例外が他の操作で変更されています。再読み込みしてください。")
+    current = bath_plan_closure_impact(target_date)["plans"]
+    if expected.get("bath_plans") != current:
+        raise FacilityCalendarError("入浴予定が確認後に変更されています。影響を再確認してください。")
+
+
 def change_calendar_exception(request, *, action, target_date, day_type=None, name_reason="", remarks="",
                                nonce, expected=None, reason="", confirm_change=False, before_open=False,
                                source_date=None):
@@ -96,8 +125,11 @@ def change_calendar_exception(request, *, action, target_date, day_type=None, na
     today = timezone.localdate()
     if not isinstance(target_date, date) or action not in {"create", "edit", "delete", "emergency_close", "emergency_remove"}:
         raise FacilityCalendarError("操作内容を確認してください。")
+    if action in {"delete", "emergency_remove"} and source_date not in (None, target_date):
+        raise FacilityCalendarError("削除対象の日付が一致しません。再読み込みしてください。")
     operation = {"create": "create", "edit": "edit", "delete": "delete",
                  "emergency_close": "manage", "emergency_remove": "manage"}[action]
+    from core.services.bath_plans import delete_day_plans_for_closure
     try:
         with transaction.atomic():
             actor = _actor(request, operation)
@@ -121,8 +153,12 @@ def change_calendar_exception(request, *, action, target_date, day_type=None, na
                     raise FacilityCalendarError("対象と変更内容を確認してください。")
                 if action in {"edit", "delete"} and expected is None:
                     raise FacilityCalendarError("変更前の内容を確認できません。再読み込みしてください。")
-                if expected is not None and expected != before:
-                    raise FacilityCalendarError("対象が他の操作で変更されています。再読み込みしてください。")
+                closure_on_delete = action == "delete" and row is not None and row.day_type == FacilityCalendar.DayType.EXTRA_OPEN and not baseline_open
+                if expected is not None:
+                    if closure_on_delete:
+                        _check_closure_impact(expected, target_date, before)
+                    elif expected != before:
+                        raise FacilityCalendarError("対象が他の操作で変更されています。再読み込みしてください。")
                 if action == "create":
                     if row is not None:
                         raise FacilityCalendarError("対象日に例外が登録済みです。")
@@ -142,6 +178,12 @@ def change_calendar_exception(request, *, action, target_date, day_type=None, na
                 else:
                     if row is None:
                         raise FacilityCalendarError("削除対象がありません。")
+                    if closure_on_delete:
+                        if _date_has_blocking_records(target_date):
+                            raise FacilityCalendarError("対象日の業務記録または利用者タグ付き写真があるため休業化できません。")
+                        delete_day_plans_for_closure(
+                            target_date, actor=actor, reason="臨時営業例外の取消による休業化に伴う削除",
+                        )
                     record_id = row.pk
                     row.delete()
                     op = OperationHistory.OperationType.DELETE
@@ -150,6 +192,9 @@ def change_calendar_exception(request, *, action, target_date, day_type=None, na
                     raise FacilityCalendarError("当日休業化は当日かつ営業開始前の明示確認が必要です。")
                 if not reason.strip():
                     raise FacilityCalendarError("当日休業化の理由を入力してください。")
+                if expected is None:
+                    raise FacilityCalendarError("対象日と入浴予定の影響を確認できません。再読み込みしてください。")
+                _check_closure_impact(expected, target_date, before)
                 if _date_has_blocking_records(target_date):
                     raise FacilityCalendarError("対象日の業務記録または利用者タグ付き写真があるため休業化できません。")
                 if action == "emergency_close":
@@ -159,11 +204,13 @@ def change_calendar_exception(request, *, action, target_date, day_type=None, na
                                                          name_reason=(name_reason.strip() or "当日緊急休業"), remarks=remarks.strip())
                     record_id = row.pk
                     op = OperationHistory.OperationType.CREATE
-                    from core.services.bath_plans import delete_day_plans_for_closure
                     delete_day_plans_for_closure(target_date, actor=actor)
                 else:
                     if row is None or row.day_type != FacilityCalendar.DayType.EXTRA_OPEN or baseline_open:
                         raise FacilityCalendarError("当日臨時営業を通常休業へ戻す操作だけを実行できます。")
+                    delete_day_plans_for_closure(
+                        target_date, actor=actor, reason="臨時営業取消による休業化に伴う削除",
+                    )
                     record_id = row.pk
                     row.delete()
                     op = OperationHistory.OperationType.DELETE

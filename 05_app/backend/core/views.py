@@ -222,7 +222,7 @@ from core.services.facility_operations import (
     health_threshold_settings,
     save_health_thresholds,
 )
-from core.services.facility_calendar import FacilityCalendarError, change_calendar_exception
+from core.services.facility_calendar import FacilityCalendarError, bath_plan_closure_impact, change_calendar_exception
 from core.services.bath_slots import (
     BathSlotOperationError,
     active_slots,
@@ -508,18 +508,44 @@ def facility_calendar_exceptions(request):
         version_status=FacilityOperationVersion.VersionStatus.REGISTERED, effective_date__lte=today,
     ).order_by("-effective_date", "-pk").first()
     weekdays = ("月", "火", "水", "木", "金", "土", "日")
-    display_rows = [{"row": row, "weekday": weekdays[row.target_date.weekday()],
-                    "expected": json.dumps({"target_date": row.target_date.isoformat(), "day_type": row.day_type,
-                                            "name_reason": row.name_reason, "remarks": row.remarks}, ensure_ascii=False),
-                    "opening": evaluate_facility_opening(row.target_date)}
-                    for row in rows]
+    display_rows = []
+    for row in rows:
+        calendar_snapshot = {"target_date": row.target_date.isoformat(), "day_type": row.day_type,
+                             "name_reason": row.name_reason, "remarks": row.remarks}
+        closure_after_delete = (
+            row.day_type == FacilityCalendar.DayType.EXTRA_OPEN
+            and evaluate_facility_opening(row.target_date, include_calendar=False).operating is False
+        )
+        impact = bath_plan_closure_impact(row.target_date) if closure_after_delete else None
+        delete_snapshot = {**calendar_snapshot, "bath_plans": impact["plans"]} if impact is not None else calendar_snapshot
+        display_rows.append({
+            "row": row, "weekday": weekdays[row.target_date.weekday()],
+            "expected": json.dumps(calendar_snapshot, ensure_ascii=False),
+            "delete_expected": json.dumps(delete_snapshot, ensure_ascii=False),
+            "opening": evaluate_facility_opening(row.target_date),
+            "closure_after_delete": closure_after_delete,
+            "closure_impact": impact,
+        })
     today_opening = evaluate_facility_opening(today)
+    today_impact = bath_plan_closure_impact(today)
+    weekday_card_rows = []
+    if operation:
+        weekday_fields = (("monday", "月"), ("tuesday", "火"), ("wednesday", "水"),
+                          ("thursday", "木"), ("friday", "金"), ("saturday", "土"), ("sunday", "日"))
+        weekday_card_rows = [(getattr(operation, field), label) for field, label in weekday_fields]
+    today_expected = json.dumps({
+        "target_date": None, "day_type": None, "name_reason": None, "remarks": None,
+        "bath_plans": today_impact["plans"],
+    }, ensure_ascii=False)
     return render(request, "core/facility_calendar_exceptions.html", {
         "form": form, "rows": display_rows, "today": today, "message": message,
         "tomorrow": today + timedelta(days=1),
         "row_nonce": uuid.uuid4().hex,
         "period_from": period_from, "period_to": period_to, "day_type_filter": day_type_filter,
         "operation": operation, "today_opening": today_opening,
+        "today_impact": today_impact, "today_expected": today_expected,
+        "weekday_card_rows": weekday_card_rows,
+        "can_view_operation_settings": _can(request, "FACILITY_OPERATION_SETTING", "view"),
         "can_create": _can(request, "CALENDAR_EXCEPTION", "create"),
         "can_edit": _can(request, "CALENDAR_EXCEPTION", "edit"),
         "can_delete": _can(request, "CALENDAR_EXCEPTION", "delete"),

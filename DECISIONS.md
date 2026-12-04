@@ -4926,3 +4926,31 @@ BR18／FR113／NFR50／DR57／Entity34／Attribute352／設計ルール189、Tra
 **テスト管理ID対応。** A34-R16 T01=`test_a34_r16_t01_move_with_new_source_staff`、T02=`test_a34_r16_t02_move_with_changed_source_staff`、T03=`test_a34_r16_t03_move_with_removed_source_staff`、T04=`test_t19_2_09_and_10_assignment_clear_and_move_preserve_slot_staff`、T05=`test_a34_r16_t05_move_with_bulk_staff_final_values`、T06=`test_a34_r16_t06_multiple_moves_to_empty_slots`、T07=`test_a34_r16_t07_delete_confirmation_uses_final_values`、T08=`test_a34_r16_t08_record_after_screen_blocks_move_and_staff_changes`および`test_a34_r16_t08_recorded_destination_and_staff_change_are_rejected`、T09=`test_a34_r16_t09_move_rolls_back_on_second_audit_failure`、T10=`test_a34_r16_t10_audit_records_original_and_final_once_per_plan`。R17 T06-Aは複数回移動テスト、T06-B/E=`test_a34_r17_t06_b_e_sequential_vacated_slot_and_swap`、T06-C/D/F=`test_a34_r17_t06_c_d_f_release_assign_and_staff`、T06-G/H/I/J/K=`test_a34_r17_t06_g_h_i_j_k_invalid_operations_leave_no_writes`、T06-L/M=`test_a34_r17_t06_l_m_recorded_intermediate_slot_rejected`、T06-N/O/P=`test_a34_r17_t06_n_o_p_conflict_noop_and_rollback`。v1.1追加は`test_a34_v11_mobile_controls_share_existing_single_submission`（モバイル操作が既存の単一フォーム送信を使うこと）および`test_a34_v11_read_only_days_have_no_editing_controls`（過去・未来の読み取り専用画面に編集操作がないこと）。T06-Qのブラウザー上のやり直す操作は未確認。
 
 BR18／FR113／NFR50／DR57／Entity34／Attribute352／設計ルール189、Traceability Requirements238／Links429／Coverage238／Checks10/10 OKを維持する。要件・データモデル・Excel・トレーサビリティは更新しない。A33-F01、入浴希望の事後訂正未実装、FR-48・FR-49の実AI読取未達および他の既存残件を維持する。DEC-219以前の決定を上書きしない。
+
+## DEC-221｜A-3 臨時営業・休業日設定v1.2およびA-3基本ビジュアル改善の正式完了
+
+**承認日：2026-12-04**
+
+ユーザーはA-3「臨時営業・休業日設定」v1.2の基本ビジュアル改善と、A-3全5機能の基本ビジュアル改善を正式完了とした。A35-R01〜R18を現行UI仕様とする。これは機能・安全性・実機操作の最終受入、第30作業単位全体、Project A全体の完了を意味しない。A35-F01および未確認事項を後工程へ引き継ぎ、次の基本ビジュアル改善対象をA-4「管理・設定」とする。
+
+**A35-R01〜R10。** PC優先・スマートフォン最低限対応、職員側共通テーマ・緑系波型ヘッダー・陽光背景、基本営業曜日7曜日カードの営業／休業表示、本日の営業状態・理由・警告、例外一覧・期間／日区分絞り込み、未来日の登録・編集モーダル、詳細・削除確認UI、当日緊急休業化の独立領域・専用モーダル、内部番号・開発説明・重複表記の整理、共通ボタン・入力欄・固定モーダルフッター・48px以上の主要操作領域を現行仕様とする。
+
+**A35-R11｜既存承認仕様に対する限定是正。** 臨時営業取消により休業となる場合、当日・未来日を問わず、既存の休業化安全条件を適用する。対象No.10の件数・影響を事前確認し、明示了承後に削除する。No.29へレコード単位の削除前内容・理由・操作者を記録し、No.31変更・No.10削除・No.29記録を一体確定する。No.18等の禁止対象があれば拒否し、No.9・No.35を維持して削除済みNo.10を自動復元しない。保存直前に再検証し、競合防止と部分保存禁止を適用する。これはDEC-043等の既存承認済み仕様の実装是正であり、新規業務要件ではない。
+
+**A35-R12〜R18。** 本日の営業状態を上部に独立表示し、基本営業曜日を縦7段でコンパクトにする。PCを左約30％・右約70％の2列とし、主要情報の初期表示を優先する。既存の `FACILITY_OPERATION_SETTING:view` を持つ職員だけにA-4施設運営設定への導線を表示し、A-3では基本営業曜日を変更しない。ページ全体の横幅超過を解消し、必要な一覧表内横スクロールは許容する。ヘッダーと余白をコンパクトにする。詳細は `03_ui/screen-list.md` に記録する。
+
+**A-4導線とA35-F01。** 導線先は `/staff/settings/facility-operation/`、URL名は `facility-operation-settings`。A-3閲覧権限を理由にA-4権限を付与せず、既存のA-4アクセス制御を維持する。未来日の例外登録・編集時に営業状態変更前後を動的表示するA35-F01は承認済みだが未実装であり、後工程移行を承認した。サーバー側の営業判定を利用する仕様であり、クライアント独自判定は追加しない。
+
+**実装経過・検証。** v1.0で基本画面、例外一覧・モーダル、緊急休業化を実装し、関連24件成功、全件回帰1,153件中1,152件成功。R11の不具合は実装前に停止して隔離環境でNo.10残存を再現し、既存の休業化禁止判定・関連予定整理を取消経路へ接続して、影響確認・了承・再検証・一体確定を是正した。v1.1で共通テーマとPC左右配置を実装し、関連24件成功、全件1,154件中1,153件成功。v1.2でA-4導線、横幅超過と余白を改善し、関連25件成功、全件1,155件中1,154件成功・失敗1・エラー0・skip0。Djangoシステムチェック正常、マイグレーション差分なし、JavaScript構文チェック成功、`git diff --check`正常、隔離DB破棄済みとの既報である。今回テストは再実行していない。
+
+唯一の既報失敗はTEST-R01 `core.tests.FacilityDayIntegrationTests.test_no31_baseline_uses_confirmed_holiday_state`。`_baseline_open(target)` がFalse期待に対してTrueとなったアサーション失敗で、未修正・未解決を維持する。v1.2の失敗詳細は既存ログの確認範囲を超えて補完しない。
+
+**実画面レビューと未確認事項。** ユーザー提供画像と正式承認を基本ビジュアル改善完了の根拠とする。Codexによる認証済み職員画面の実ブラウザー確認は未実施。v1.2のA-4ボタン表示、横幅改善、左右配置、表内スクロール、スクロール後の緊急休業化領域は画像で確認できる範囲として扱うが、設定ボタン押下後の遷移、全チェック項目、個別操作・権限・48px実寸法・実機操作の検証済みとは記録しない。v1.1チェックリスト5/6の実結果メッセージも確認できていない。横幅超過の原因はv1.1ヘッダー背景の `100vw` と負の左右インセットで、ページ外へ広がる指定を修正し、ページ全体を `overflow-x:hidden` で隠す方式は使っていないとの報告である。レビュー環境は `ui_review_settings`、DB `project_a_ui_review_20261125_r1`、旧PID 19120から新PID 14292へ専用スクリプトで再起動、自動リロード無効との既報を保持する。
+
+**A35-T01〜T14の対応記録。** 対応が関数名から特定できるものは以下のとおり。T01=`test_a35_r11_t01_emergency_remove_deletes_no10_and_records_both_audits`。T04=`test_a35_r11_t04_staff_only_plan_is_deleted_with_record`（追加関数 `test_a35_r11_user_only_plan_is_deleted_and_audited` も存在）。T05=`test_a35_r11_t05_missing_acknowledgment_changes_nothing`。T06=`test_a35_r11_t06_no18_blocks_cancellation_without_partial_change`。T07=`test_a35_r11_t07_other_day_record_blocks_cancellation`。T08=`test_a35_r11_t08_stale_impact_snapshot_rejects_all_changes`。T09=`test_a35_r11_t09_no10_audit_failure_rolls_back_no31_and_no10`。T10=`test_a35_r11_t10_no9_and_no35_survive_and_no10_is_not_restored`。T13=`test_a35_r11_t13_future_extra_open_cancellation_deletes_plans_and_audits`。T14=`test_a35_r11_t14_reopening_does_not_restore_deleted_plans`。T02・T03・T11・T12は一意なA35名付き対応を特定できておらず、検証内容との関係を確認できる根拠が不足するため未確認とする。
+
+`test_t08_concurrent_same_nonce_calendar_posts_commit_once` は新規休業日登録の検証であり、臨時営業取消の競合検証とは扱わない。`test_v18_2_02_committed_record_is_detected_by_later_emergency_close` と `test_v18_2_03_record_registration_after_committed_emergency_close_does_not_conflict` は通常の緊急休業化経路を検証するが、取消経路そのものの実並行競合テストは未実施。v1.2追加の `test_facility_operation_settings_link_requires_existing_view_permission_only` はA-4閲覧権限なし／ありでのリンク表示とA-4管理権限を付与しないことを検証する。`test_t09_screen_exposes_filters_permissions_and_calendar_summary` はv1.2画面要素に合わせ更新された。
+
+**後工程の残件。** A35-F01、T02・T03・T11・T12の対応確認、取消経路の実並行競合、登録済み例外の表示・絞り込み、詳細・編集・削除・当日取消のブラウザー操作、緊急休業化の影響確認・了承・理由・確定・監査、モーダル取消・入力エラー・入力混入防止・固定領域、A-4導線の実遷移、権限別実操作、48px実測、スマートフォン実機、TEST-R01を維持する。画面初期表示に緊急休業化領域が完全に収まらないことは承認済みレイアウトとして受け入れ済みだが、操作確認は残件である。A33-F01、入浴希望の事後訂正、FR-48・FR-49実AI読取未達、A34関連およびその他の既存残件も維持する。
+
+**横断整合性と進捗。** BR18／FR113／NFR50／DR57／Entity34／Attribute352／設計ルール189、Traceability Requirements238／Links429／Coverage238／Checks10/10 OKを保存済み件数として維持する。再計算・再検証は行っていない。A-3全5機能の基本ビジュアル改善完了はDEC-217（活動予定・カレンダー）、DEC-218（食事メニュー管理）、DEC-219（来所予定・出欠管理）、DEC-220（入浴予定管理）、DEC-221（臨時営業・休業日設定）で記録する。A-3全体、第30作業単位全体、Project A全体は継続中。要件・モデル・Excel・トレーサビリティ、DEC-220以前の決定、既存残件は変更しない。
