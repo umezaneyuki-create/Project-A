@@ -405,3 +405,61 @@ R10の確認・完了処理をすべて実装済みとは扱わない。R17の�
 入浴希望の事後訂正は既存論理UI仕様に対する未実装機能。専用経路・画面・サービスは未実装との調査報告、関連権限定義は存在し具体的権限ロールは未確定。通常の希望変更とは別機能で、今回の基本ビジュアル完了対象外として後工程で設計・実装を検討する。FR-48・FR-49の実AI読取未達、MB-R25、MB-T01〜T03、A1-R01〜R16、A23-F01〜F07等の既存残件も維持する。
 
 BR18／FR113／NFR50／DR57／Entity34／Attribute352／設計ルール189、Traceability Requirements238／Links429／Coverage238／Checks10/10 OKを維持する。
+
+## 2026-12-04 追記｜A-3 入浴予定管理v1.1基本ビジュアル改善完了（DEC-220）
+
+ユーザーは2026-12-04に基本ビジュアル改善v1.1の正式完了を承認した。A34-R01〜R24を現行UI仕様とし、基本ビジュアル改善の完了と最終受入完了を区別する。A-3主要5機能のうち4機能が完了し、次の対象は施設カレンダー・臨時営業等。A-3全体、第30作業単位、Project A全体は継続中。
+
+### 実装経過と仕様変更
+
+1. A34-R01〜R15の承認内容に基づき、PC優先の月間カレンダー、過去・当日・未来の3モード、当日編集、過去実績・未来候補の参照を実装した。
+2. 過去日時点の入浴希望人数を現在の候補導出から復元できないことが判明し、R03・R11を改訂。過去日は現存する利用者割当済みNo.10に関連する現存No.18実施記録から、割当済み・実施・未実施・記録なしを集計する。現在の営業状態と過去時点の営業状態を混同せず、現在の判定で保存済み実績を隠さない。
+3. R16では保存前の担当職員値に基づくNo.10削除・更新判定の不整合を隔離環境でT01〜T03再現し、確定時の利用者・担当職員の最終状態に基づく保存判定へ限定修正した。関連71件成功の時点で仮移動により空いた枠への後続操作が未達だったため、追加判断を受けR17として操作順序を保持し、サーバーで順番に再現・最終状態と照合する処理を追加した。占有枠への直接移動・入替は禁止、失敗時は全体保存しない。途中状態のNo.29監査記録や仮順序の永続化を行わない。
+4. v1.0の関連テストは78件成功、全件回帰は1,141件中1,140件成功。スマートフォンの日別画面で横幅超過と操作性の問題がユーザー画面レビューで確認され、A34-R01を改訂し、R18〜R24を追加承認した。
+5. v1.1で日別をスマートフォン優先とし、枠カード、未割当モーダル、タップ操作、担当職員一括モーダル、固定操作フッター、2列×2段集計カードを実装した。日別表の最小幅指定が狭い表示幅を超えることが横幅超過の主因と報告され、モバイル幅ではPC表をカード表示に切り替えた。
+6. 2026-12-04、ユーザーは基本ビジュアル改善を正式完了承認した。これはPC・モバイルの全実操作・寸法測定・安全性・最終受入の合格を意味しない。
+
+### 最新検証結果
+
+| 項目 | 結果 |
+|---|---|
+| v1.1関連テスト | 80件成功 |
+| 全件回帰 | 1,143件実行・1,142件成功 |
+| 失敗 | 1件 |
+| エラー／skip | 0件／0件 |
+| Djangoシステムチェック | 正常 |
+| マイグレーション差分 | なし |
+| JavaScript構文チェック | 成功 |
+| `git diff --check` | 問題なし。GitのLF→CRLF変換警告あり |
+| 隔離テストDB | `project_a_verify_98e45714e17149dc8ad4ccb6059c42dd`。全件回帰後にテストランナーが破棄 |
+
+唯一の失敗は `core.tests.FacilityDayIntegrationTests.test_no31_baseline_uses_confirmed_holiday_state`。2026-12-04に祝日営業状態をFalseと期待したのにTrueとなったアサーション失敗であり、TEST-R01として未修正・未解決。2026-12-03に同テストで起きた一意制約エラーと同じ根本原因とは断定しない。今回の正本同期でテストを再実行していない。
+
+### テストIDと関数名
+
+- R16 T01〜T03：`test_a34_r16_t01_move_with_new_source_staff`、`test_a34_r16_t02_move_with_changed_source_staff`、`test_a34_r16_t03_move_with_removed_source_staff`。
+- R16 T04：既存テスト `test_t19_2_09_and_10_assignment_clear_and_move_preserve_slot_staff`。T05：`test_a34_r16_t05_move_with_bulk_staff_final_values`。T06：`test_a34_r16_t06_multiple_moves_to_empty_slots`。T07：`test_a34_r16_t07_delete_confirmation_uses_final_values`。
+- R16 T08：`test_a34_r16_t08_record_after_screen_blocks_move_and_staff_changes`、`test_a34_r16_t08_recorded_destination_and_staff_change_are_rejected`。T09：`test_a34_r16_t09_move_rolls_back_on_second_audit_failure`。T10：`test_a34_r16_t10_audit_records_original_and_final_once_per_plan`。
+- R17 T06-Aは複数回移動テスト。T06-B/E：`test_a34_r17_t06_b_e_sequential_vacated_slot_and_swap`。T06-C/D/F：`test_a34_r17_t06_c_d_f_release_assign_and_staff`。T06-G〜K：`test_a34_r17_t06_g_h_i_j_k_invalid_operations_leave_no_writes`。T06-L/M：`test_a34_r17_t06_l_m_recorded_intermediate_slot_rejected`。T06-N〜P：`test_a34_r17_t06_n_o_p_conflict_noop_and_rollback`。
+- v1.1追加：`test_a34_v11_mobile_controls_share_existing_single_submission`、`test_a34_v11_read_only_days_have_no_editing_controls`。両者とも関連テスト80件に含まれる。T06-Qのブラウザー上のやり直す操作は未確認。
+
+### 前回完了報告の不足情報補足
+
+v1.1の作業開始値と作業後値を以下に記録する。時刻はJST。
+
+| ファイル | v1.1作業開始SHA-256・更新時刻 | v1.1作業後SHA-256・更新時刻 |
+|---|---|---|
+| `05_app/backend/core/templates/core/bath_plan_day.html` | `93F756F9CB9C292D076BB2F9099FB838E2A19DBA3B90D705CCF6C22DE295EE33`・2026-12-04 13:46:21 | `794E36D5FF257ADA379378180FF8EEF2D3EC28E64F4538A88E87A8F58C4F638D`・2026-12-04 14:24:38 |
+| `05_app/backend/core/static/core/bath-plan-experience.css` | `567088AB9E381F413D8879D192A0E0F1DBC4E2F5DB8BB20DB5AB7AA3C7F09A0B`・2026-12-04 13:46:54 | `9A6F788E56A14F1CA8B7DCC5DFC909EA254AAACA1B4976E03A71B77DAF5B8248`・2026-12-04 14:24:42 |
+| `05_app/backend/core/static/core/bath-plan-experience.js` | `EE49B4FEBEFAE40A964A7537B0B9830B22963C16C655D2E18F53A82BD1529F71`・2026-12-04 13:59:43 | `3AAB0310D8CC80E4CBC39BBA0161AE6A40F00F6786BB091FE2FB4BAB600F9B86`・2026-12-04 14:24:28 |
+| `05_app/backend/core/tests.py` | `01B23CF3721EB9EFC59C5951DDF020136E18105E5D469DEEED3A5961F28F16B3`・2026-12-04 13:50:35 | `FF3BA074706EB7D5D0274DABDB36783A58935B1438A4F87BB1E3CC1D1EDAE645`・2026-12-04 14:25:32 |
+
+上記時刻はファイルの最終更新時刻の記録で、内容の保存時刻を独立監査したものではない。横幅超過の主因は日別枠表の `.bath-slots { min-width: 650px }` が狭い画面で縮まらず、モバイル幅を超えていたこと。v1.1は899px以下でPC表を隠し、カード表示を使う。レビュー環境は旧Django PID 21420を停止し、専用スクリプトで新PID 18424を起動した。専用スクリプトのDB接続事前確認は `project_a_ui_review_20261125_r1` と一致。回帰後の隔離テストDBはテストランナーの `Destroying test database` を確認した。認証済みブラウザー操作・T06-Qは未確認。
+
+### 画面レビューと最終受入残件
+
+ユーザー提供画像の報告対象は、v1.0 PC月間・日別画面と左右配置、v1.0スマートフォン横幅超過、v1.1カード表示・2列×2段集計・未割当／割当変更／空き枠への割当モーダル・固定操作領域。設計側が記載したチェックリスト17/17の結果を示すユーザーメッセージは確認できず、全17項目の検証済みとは記録しない。スクリーンショットで確認できる表示と実操作を分ける。Codexの認証済みブラウザー確認は未実施。
+
+後工程の受入残件：PCドラッグ、スマートフォンの割当・移動・解除・担当職員操作、連続移動、仮操作と集計・未割当一覧の同期、モーダル取消と入力破棄、T06-Q、画面幅切替時の状態保持、未保存変更保護、固定フッター追従・最終カード非遮蔽、48px寸法、狭幅・実機、過去日・未来日、No.18ロック、正式保存時のDB・No.29整合、権限別操作、A-1・A-3整合、最新コードの独立確認、TEST-R01。A33-F01、入浴希望事後訂正未実装、FR-48・FR-49実AI読取未達等も維持する。
+
+BR18／FR113／NFR50／DR57／Entity34／Attribute352／設計ルール189、Traceability Requirements238／Links429／Coverage238／Checks10/10 OKを維持する。要件・モデル・Excel・トレーサビリティは更新しない。

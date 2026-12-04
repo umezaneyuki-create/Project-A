@@ -1,18 +1,9 @@
-<!doctype html>
-<html lang="ja">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入浴予定管理 | Project A</title></head>
-<body>
-<main>
-  <h1>入浴予定管理</h1>
-  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-  <form method="get" action="{% url 'bath-plan-calendar' %}">
-    <label for="bath-date">対象日</label> <input id="bath-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required>
-    <button type="submit">対象日を表示</button>
-  </form>
-  <p>営業状態：{% if opening.operating is True %}営業{% elif opening.operating is False %}休業{% else %}営業設定の適用対象外{% endif %}（{{ opening.reason }}）{% if opening.holiday_name %}／{{ opening.holiday_name }}{% endif %}</p>
-  {% if opening.holiday_unconfirmed %}<p role="status">祝日情報未確認のため、基本営業曜日による暫定判定です。</p>{% endif %}
-  <p><a href="{% url 'bath-plan-day' %}?date={{ target_date|date:'Y-m-d' }}">この日の入浴予定へ</a></p>
-  <p>過去日は参照、当日は割当編集、未来日は入浴希望候補の確認を行います。</p>
-</main>
-</body>
-</html>
+{% load static %}<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入浴予定管理 | Project A</title><link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0"><link rel="stylesheet" href="{% static 'core/bath-plan-experience.css' %}?v=1.0"></head>
+<body class="activity-page bath-experience"><header class="activity-header"><a class="activity-back" href="{% url 'staff-home' %}">‹ 職員ページへ戻る</a><h1>入浴予定管理</h1><span></span></header><main class="activity-shell bath-shell">
+<section class="bath-panel"><div class="bath-heading"><h2>{{ target_date|date:'Y年n月' }}の入浴予定</h2><p>日付を選んで入浴予定を確認します。</p></div>
+<nav class="bath-nav" aria-label="月の移動"><a class="activity-button activity-button--secondary" href="?date={{ previous_month|date:'Y-m-d' }}&amp;origin={{ origin }}">‹ 前月</a><a class="activity-button activity-button--secondary" href="?date={{ today|date:'Y-m-d' }}&amp;origin={{ origin }}">今日</a><a class="activity-button activity-button--secondary" href="?date={{ next_month|date:'Y-m-d' }}&amp;origin={{ origin }}">翌月 ›</a><form method="get"><label for="bath-date">対象日</label><input id="bath-date" type="date" name="date" value="{{ target_date|date:'Y-m-d' }}" required><input type="hidden" name="origin" value="{{ origin }}"><button class="activity-button activity-button--secondary">表示</button></form></nav>
+<div class="bath-calendar-wrap"><table class="bath-calendar"><thead><tr><th>月</th><th>火</th><th>水</th><th>木</th><th>金</th><th>土</th><th>日</th></tr></thead><tbody>{% for week in weeks %}<tr>{% for cell in week %}<td class="{% if cell.date.month != target_date.month %}outside {% endif %}{% if cell.date == target_date %}selected {% endif %}{% if cell.date == today %}today{% endif %}"><a href="?date={{ cell.date|date:'Y-m-d' }}&amp;origin={{ origin }}"><strong>{{ cell.date|date:'j' }}{% if cell.date == today %} <small>今日</small>{% endif %}</strong><span>{% if cell.opening.operating is True %}営業{% elif cell.opening.operating is False %}休業{% else %}営業状態未設定{% endif %}{% if cell.opening.holiday_unconfirmed %}・要確認{% endif %}</span><span>{% if cell.past %}{% if can_view_records %}{% if cell.has_records %}入浴実施 {{ cell.count }}名{% else %}記録なし{% endif %}{% else %}実績は権限が必要です{% endif %}{% else %}入浴希望 {{ cell.count }}名{% endif %}</span></a></td>{% endfor %}</tr>{% endfor %}</tbody></table></div>
+<p class="bath-note">過去日の営業状態は現在保存されている情報に基づく判定です。過去の人数は保存済みの入浴実績、当日・未来は現在の情報から導出した入浴希望です。</p>
+<div class="bath-selected"><div><strong>{{ target_date|date:'Y年n月j日（D）' }}</strong><p>営業状態：{% if opening.operating is True %}営業{% elif opening.operating is False %}休業{% else %}営業設定の適用対象外{% endif %}（{{ opening.reason }}）{% if opening.holiday_unconfirmed %}・祝日情報未確認{% endif %}</p></div><a class="activity-button activity-button--primary" href="{% url 'bath-plan-day' %}?date={{ target_date|date:'Y-m-d' }}&amp;origin={{ origin }}">この日の入浴予定へ</a></div></section>
+</main></body></html>

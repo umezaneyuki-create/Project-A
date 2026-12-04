@@ -1,84 +1,17 @@
-<!doctype html>
-<html lang="ja">
-<head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>日別入浴予定 | Project A</title>
-  <style>
-    body{font-family:system-ui,sans-serif;margin:1rem;color:#20252b;background:#f5f7f9}main{max-width:75rem;margin:auto}header,.tools{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap}table{width:100%;border-collapse:collapse;background:white}th,td{padding:.55rem;border:1px solid #ccd4da;text-align:left}select,button{font:inherit;min-height:2.5rem;padding:.3rem}.notice{padding:.6rem;background:#fff4d6}.status{color:#175c36}
-  </style>
-</head>
-<body><main>
-  <header><h1>日別入浴予定</h1><a href="{% url 'staff-home' %}">職員ページへ戻る</a><a href="{% url 'bath-plan-calendar' %}">日付選択</a></header>
-  <nav class="tools"><a href="?date={{ target_date|date:'Y-m-d'|urlencode }}">更新</a><a href="?date={{ today|date:'Y-m-d' }}">今日</a></nav>
-  <form method="get" action="{% url 'bath-plan-day' %}"><label>対象日 <input type="date" name="date" value="{{ target_date|date:'Y-m-d' }}"></label><button>表示</button></form>
-  <p class="status" role="status">{{ message }}</p>
-  <h2>{{ target_date|date:'Y年m月d日' }}（{% if mode == 'past' %}過去日・参照{% elif mode == 'today' %}当日{% else %}未来日・候補参照{% endif %}）</h2>
-  <p>施設営業状態：{% if opening.operating is True %}営業{% elif opening.operating is False %}休業{% else %}営業設定の適用対象外{% endif %}（{{ opening.reason }}）{% if opening.holiday_name %}／{{ opening.holiday_name }}{% endif %}</p>
-  {% if holiday_unconfirmed %}<p class="notice">祝日情報未確認のため、No.31・No.38による暫定判定を表示しています。</p>{% endif %}
-  {% if mode == 'past' %}
-    <p class="notice">過去日は参照専用です。</p>
-    {% if past_summary %}<p>入浴希望あり {{ past_summary.wish }}人／実施 {{ past_summary.performed }}人／未実施 {{ past_summary.not_performed }}人／記録なし {{ past_summary.no_record }}人</p>{% endif %}
-    {% if rows %}<table><thead><tr><th>予定開始時刻</th><th>枠</th><th>利用者</th><th>担当職員</th>{% if can_view_bath_records %}<th>No.18実績</th>{% endif %}{% if can_view_notebooks %}<th>No.26連絡帳</th>{% endif %}</tr></thead><tbody>
-    {% for row in rows %}<tr>
-      <td>{{ row.slot.start_time|time:'H:i' }}</td><td>{{ row.slot.slot_number }}（{{ row.slot.slot_type }}）</td><td>{{ row.user.full_name }}</td><td>{{ row.staff.full_name|default:'未設定' }}</td>
-      {% if can_view_bath_records %}<td>{% if row.record %}{{ row.record.implementation_status }}{% if row.record.implementation_status == '実施' %}（{{ row.record.started_at|time:'H:i' }}〜{{ row.record.ended_at|time:'H:i' }}）{% endif %}／{{ row.record.confirmation_status }}{% else %}記録なし{% endif %}</td>{% endif %}
-      {% if can_view_notebooks %}<td>{% if row.notebook_url %}<a href="{{ row.notebook_url }}">連絡帳を開く</a>{% else %}連絡帳なし{% endif %}</td>{% endif %}
-    </tr>{% endfor %}
-    </tbody></table>{% else %}<p>保存済みの入浴予定はありません。</p>{% endif %}
-  {% elif mode == 'future' %}
-    <p>未来日は候補の参照のみです。入浴枠への割当は当日になってから行います。</p>
-    <p>入浴希望候補 {{ candidates|length }}人</p>
-    <table><thead><tr><th>利用者</th><th>区分</th><th>入浴希望</th></tr></thead><tbody>
-    {% for candidate in candidates %}<tr><td>{{ candidate.name }}</td><td>{{ candidate.kind }}</td><td>{{ candidate.bathing_preference }}</td></tr>{% empty %}<tr><td colspan="3">候補者はいません。</td></tr>{% endfor %}
-    </tbody></table>
-    <p>基本利用 {{ basic_count }}人／追加利用 {{ additional_count }}人</p>
-  {% else %}
-    {% if can_edit_today %}
-    <form method="post" id="bath-plan-form">
-      {% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}">
-      <input type="hidden" name="planned_rows" id="planned-rows" value="">
-      <input type="hidden" name="state_token" value="{{ state_token }}">
-      <div class="tools">
-        <label><input type="checkbox" id="bulk-all"> 全件選択</label>
-        <label>選択枠の担当職員
-          <select id="bulk-staff"><option value="">未設定（担当解除）</option>{% for staff in active_staff_options %}<option value="{{ staff.pk }}">{{ staff.full_name }}</option>{% endfor %}</select>
-        </label><button type="button" id="apply-staff">選択枠へ仮反映</button>
-        <label><input type="checkbox" name="confirm_deletions" value="on"> 利用者・担当職員とも未設定となる枠の削除を確認</label>
-      </div>
-      <table><thead><tr><th>選択</th><th>枠</th><th>開始〜終了</th><th>利用者</th><th>担当職員</th></tr></thead><tbody>
-      {% for row in rows %}<tr data-slot-id="{{ row.slot.pk }}">
-        <td><input type="checkbox" class="bulk-target" aria-label="{{ row.slot.slot_number }}枠を一括設定対象にする"></td>
-        <td>{{ row.slot.slot_number }}（{{ row.slot.slot_type }}）</td><td>{{ row.slot.start_time|time:'H:i' }}〜{{ row.slot.end_time|time:'H:i' }}</td>
-        <td><select class="plan-user" aria-label="{{ row.slot.slot_number }}枠の利用者" {% if row.plan %}{% if not permissions.edit and not permissions.delete %}disabled{% endif %}{% elif not permissions.create %}disabled{% endif %}><option value="">未設定</option>{% for candidate in row.user_options %}<option value="{{ candidate.id }}" {% if row.plan.facility_user_id == candidate.id %}selected{% endif %}>{{ candidate.name }}（{{ candidate.kind }}）</option>{% endfor %}</select></td>
-        <td><select class="plan-staff" aria-label="{{ row.slot.slot_number }}枠の担当職員" {% if row.plan %}{% if not permissions.edit and not permissions.delete %}disabled{% endif %}{% elif not permissions.create %}disabled{% endif %}><option value="">未設定（担当解除）</option>{% for staff in staff_options %}<option value="{{ staff.pk }}" {% if row.plan.assigned_staff_id == staff.pk %}selected{% endif %}>{{ staff.display_name }}</option>{% endfor %}</select></td>
-      </tr>{% endfor %}
-      </tbody></table>
-      <p><button type="submit">確定</button> <button type="reset">やり直す</button></p>
-    </form>
-    <script>
-      const form=document.getElementById('bath-plan-form');
-      let changed=false;
-      form.addEventListener('change',()=>{changed=true;});
-      window.addEventListener('beforeunload',event=>{if(changed){event.preventDefault();event.returnValue='';}});
-      document.getElementById('apply-staff').addEventListener('click',()=>{
-        const value=document.getElementById('bulk-staff').value;
-        document.querySelectorAll('tr[data-slot-id]').forEach(row=>{
-          if(row.querySelector('.bulk-target').checked) row.querySelector('.plan-staff').value=value;
-        }); changed=true;
-      });
-      document.getElementById('bulk-all').addEventListener('change',event=>{
-        document.querySelectorAll('.bulk-target').forEach(box=>{if(!box.disabled) box.checked=event.target.checked;});
-      });
-      form.addEventListener('reset',()=>{setTimeout(()=>{changed=false;},0);});
-      form.addEventListener('submit',()=>{
-        const rows=[...document.querySelectorAll('tr[data-slot-id]')].map(row=>({
-          slot_id:Number(row.dataset.slotId),
-          facility_user_id:row.querySelector('.plan-user').value||null,
-          assigned_staff_id:row.querySelector('.plan-staff').value||null
-        }));
-        document.getElementById('planned-rows').value=JSON.stringify(rows);
-      });
-    </script>
-    {% else %}<p>当日割当を変更する権限がありません。</p>{% endif %}
-  {% endif %}
-</main></body></html>
+{% load static %}<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>日別入浴予定 | Project A</title><link rel="stylesheet" href="{% static 'core/staff-activity/staff-activity-theme.css' %}?v=1.0"><link rel="stylesheet" href="{% static 'core/bath-plan-experience.css' %}?v=1.1"></head>
+<body class="activity-page bath-experience"><header class="activity-header"><a class="activity-back" href="{% if origin == 'a1' %}{% url 'bath-record-list' %}{% else %}{% url 'bath-plan-calendar' %}?date={{ target_date|date:'Y-m-d' }}&amp;origin={{ origin }}{% endif %}">‹ {% if origin == 'a1' %}本日の入浴へ戻る{% else %}カレンダーへ戻る{% endif %}</a><h1>日別入浴予定</h1><span></span></header><main class="activity-shell bath-shell">
+<section class="bath-panel bath-date"><nav class="bath-nav"><a class="activity-button activity-button--secondary" href="?date={{ previous_date|date:'Y-m-d' }}&amp;origin={{ origin }}">‹ 前日</a><a class="activity-button activity-button--secondary" href="?date={{ today|date:'Y-m-d' }}&amp;origin={{ origin }}">今日</a><a class="activity-button activity-button--secondary" href="?date={{ next_date|date:'Y-m-d' }}&amp;origin={{ origin }}">翌日 ›</a><form method="get"><label>対象日 <input type="date" name="date" value="{{ target_date|date:'Y-m-d' }}"></label><input type="hidden" name="origin" value="{{ origin }}"><button class="activity-button activity-button--secondary">表示</button></form></nav><h2>{{ target_date|date:'Y年m月d日（D）' }} <span class="bath-mode">{% if mode == 'past' %}過去日・参照{% elif mode == 'today' %}当日・割当管理{% else %}未来日・候補参照{% endif %}</span></h2><p>施設営業状態：{% if opening.operating is True %}営業{% elif opening.operating is False %}休業{% else %}営業設定の適用対象外{% endif %}（{{ opening.reason }}）{% if opening.holiday_name %}／{{ opening.holiday_name }}{% endif %}{% if mode == 'past' %}・現在保存情報に基づく判定{% endif %}</p>{% if holiday_unconfirmed %}<p class="bath-warning">祝日情報未確認のため、No.31・No.38による暫定判定を表示しています。</p>{% endif %}{% if message %}<p class="bath-warning" role="status">{{ message }}</p>{% endif %}</section>
+{% if mode == 'past' %}
+<p class="bath-note">過去日は参照専用です。現在保存されている予定・実績を表示します。</p>{% if past_summary %}<section class="bath-stats"><article><span>割当済み</span><strong>{{ past_summary.assigned }}名</strong></article><article><span>実施</span><strong>{{ past_summary.performed }}名</strong></article><article><span>未実施</span><strong>{{ past_summary.not_performed }}名</strong></article><article><span>記録なし</span><strong>{{ past_summary.no_record }}名</strong></article></section>{% endif %}
+<section class="bath-panel"><h2>保存済みの入浴予定・実績</h2>{% if rows %}<div class="bath-table-wrap"><table class="bath-table bath-past-table"><thead><tr><th>予定開始時刻</th><th>枠</th><th>利用者</th><th>担当職員</th>{% if can_view_bath_records %}<th>No.18実績</th>{% endif %}{% if can_view_notebooks %}<th>No.26連絡帳</th>{% endif %}</tr></thead><tbody>{% for row in rows %}<tr><td data-label="予定開始時刻">{{ row.slot.start_time|time:'H:i' }}</td><td data-label="枠">{{ row.slot.slot_number }}（{{ row.slot.slot_type }}）</td><td data-label="利用者">{{ row.user.full_name }}</td><td data-label="担当職員">{{ row.staff.full_name|default:'未設定' }}</td>{% if can_view_bath_records %}<td data-label="入浴実績">{% if row.record %}{{ row.record.implementation_status }}{% if row.record.implementation_status == '実施' %}（{{ row.record.started_at|time:'H:i' }}〜{{ row.record.ended_at|time:'H:i' }}）{% endif %}／{{ row.record.confirmation_status }}{% else %}記録なし{% endif %}</td>{% endif %}{% if can_view_notebooks %}<td data-label="連絡帳">{% if row.notebook_url %}<a href="{{ row.notebook_url }}">連絡帳を開く</a>{% else %}連絡帳なし{% endif %}</td>{% endif %}</tr>{% endfor %}</tbody></table></div>{% else %}<p>保存済みの入浴予定はありません。</p>{% endif %}</section>
+{% elif mode == 'future' %}
+<p class="bath-note">未来日は候補の参照のみです。入浴枠・担当職員の割当は、対象日当日に行います。</p><section class="bath-stats"><article><span>入浴希望あり</span><strong>{{ candidates|length }}名</strong></article><article><span>基本利用</span><strong>{{ basic_count }}名</strong></article><article><span>追加利用</span><strong>{{ additional_count }}名</strong></article></section><section class="bath-panel"><h2>入浴希望者</h2><table class="bath-table bath-future-table"><thead><tr><th>利用者</th><th>区分</th><th>入浴希望</th></tr></thead><tbody>{% for candidate in candidates %}<tr><td data-label="利用者">{{ candidate.name }}</td><td data-label="区分">{{ candidate.kind }}</td><td data-label="入浴希望">{{ candidate.bathing_preference }}</td></tr>{% empty %}<tr><td colspan="3">候補者はいません。</td></tr>{% endfor %}</tbody></table></section>
+{% else %}
+{% if can_edit_today %}<section class="bath-stats" aria-label="当日の集計"><article><span>入浴希望</span><strong id="count-candidates">{{ candidates|length }}名</strong></article><article><span>割当済み</span><strong id="count-assigned">0名</strong></article><article><span>未割当</span><strong id="count-unassigned">0名</strong></article><article><span>空き枠</span><strong id="count-empty">0枠</strong></article></section>
+<form method="post" id="bath-plan-form" data-candidate-count="{{ candidates|length }}">{% csrf_token %}<input type="hidden" name="target_date" value="{{ target_date|date:'Y-m-d' }}"><input type="hidden" name="origin" value="{{ origin }}"><input type="hidden" name="planned_rows" id="planned-rows"><input type="hidden" name="operation_sequence" id="operation-sequence"><input type="hidden" name="state_token" value="{{ state_token }}">
+<div class="bath-mobile-top"><button type="button" class="activity-button activity-button--secondary" id="mobile-unassigned-open">未割当利用者（<span id="mobile-unassigned-count">0名</span>）</button></div><div class="bath-workspace"><section class="bath-panel"><h2>入浴枠・割当</h2><button type="button" class="activity-button activity-button--secondary bath-mobile-only" id="mobile-bulk-open">担当職員一括設定</button><div id="mobile-slot-cards" class="bath-mobile-only"></div><div class="bath-bulk"><label><input type="checkbox" id="bulk-all"> 全件選択</label><label>選択枠の担当職員 <select id="bulk-staff"><option value="">未設定（担当解除）</option>{% for staff in active_staff_options %}<option value="{{ staff.pk }}">{{ staff.full_name }}</option>{% endfor %}</select></label><button type="button" class="activity-button activity-button--secondary" id="apply-staff">選択枠へ仮反映</button></div>
+<div class="bath-table-wrap bath-desktop-slots"><table class="bath-table bath-slots"><thead><tr><th>選択</th><th>入浴枠・時間</th><th>利用者</th><th>担当職員</th></tr></thead><tbody>{% for row in rows %}{% ifchanged row.slot.slot_type %}<tr class="bath-group"><th colspan="4">{{ row.slot.slot_type }}</th></tr>{% endifchanged %}<tr data-slot-id="{{ row.slot.pk }}" data-locked="{% if row.locked %}1{% else %}0{% endif %}" data-initial-user="{{ row.plan.facility_user_id|default:'' }}" data-editable="{% if row.locked %}0{% elif row.plan %}{% if permissions.edit or permissions.delete %}1{% else %}0{% endif %}{% elif permissions.create %}1{% else %}0{% endif %}"><td><input type="checkbox" class="bulk-target" aria-label="{{ row.slot.slot_number }}枠を一括設定対象にする" {% if row.locked %}disabled{% elif row.plan %}{% if not permissions.edit and not permissions.delete %}disabled{% endif %}{% elif not permissions.create %}disabled{% endif %}></td><td>{{ row.slot.slot_number }}枠<br>{{ row.slot.start_time|time:'H:i' }}〜{{ row.slot.end_time|time:'H:i' }}{% if row.locked %}<br><strong>🔒 {% if can_view_bath_records %}入浴記録登録済み・変更不可{% else %}変更不可{% endif %}</strong>{% endif %}</td><td><select class="plan-user bath-native" aria-label="{{ row.slot.slot_number }}枠の利用者" {% if row.locked %}disabled{% endif %}><option value="">未設定</option>{% for candidate in row.user_options %}<option value="{{ candidate.id }}" {% if row.plan.facility_user_id == candidate.id %}selected{% endif %}>{{ candidate.name }}（{{ candidate.kind }}）</option>{% endfor %}</select><div class="bath-slot-user"></div></td><td><select class="plan-staff" aria-label="{{ row.slot.slot_number }}枠の担当職員" {% if row.locked %}disabled{% elif row.plan %}{% if not permissions.edit and not permissions.delete %}disabled{% endif %}{% elif not permissions.create %}disabled{% endif %}><option value="">未設定（担当解除）</option>{% for staff in staff_options %}<option value="{{ staff.pk }}" {% if row.plan.assigned_staff_id == staff.pk %}selected{% endif %}>{{ staff.display_name }}</option>{% endfor %}</select></td></tr>{% endfor %}</tbody></table></div></section>
+<aside class="bath-panel bath-unassigned"><h2>未割当利用者 <span id="unassigned-count">0名</span></h2><p>利用者をドラッグ、または選択して空き枠を選んでください。</p><div id="candidate-data" hidden>{% for candidate in candidates %}<span data-user-id="{{ candidate.id }}" data-name="{{ candidate.name }}" data-kind="{{ candidate.kind }}"></span>{% endfor %}</div><div id="unassigned-list"></div><button type="button" class="activity-button activity-button--secondary" id="clear-selection">選択解除</button><p id="bath-operation-status" role="status"></p></aside></div>
+<footer class="bath-panel bath-footer"><strong id="dirty-status">未保存の変更はありません</strong><label><input type="checkbox" name="confirm_deletions" value="on"> 利用者・担当職員とも未設定となる枠の削除を確認</label><span id="deletion-summary"></span><button type="reset" class="activity-button activity-button--secondary">やり直す</button><button type="submit" class="activity-button activity-button--primary">確定する</button></footer></form><script src="{% static 'core/bath-plan-experience.js' %}?v=1.1" defer></script>
+{% else %}<section class="bath-panel"><p>当日割当を変更できません。営業状態・入浴枠設定・権限を確認してください。</p></section>{% endif %}{% endif %}
+<dialog id="bath-mobile-dialog" class="bath-mobile-dialog" aria-labelledby="bath-mobile-title"><div class="bath-modal-frame"><header class="bath-modal-header"><h2 id="bath-mobile-title"></h2><button type="button" class="bath-modal-close" data-bath-modal-close aria-label="閉じる">×</button></header><div id="bath-mobile-body" class="bath-modal-body"></div><footer class="bath-modal-footer"><button type="button" class="activity-button activity-button--secondary" data-bath-modal-close>キャンセル</button><button type="button" class="activity-button activity-button--primary" id="bath-mobile-apply">仮反映する</button></footer></div></dialog></main></body></html>

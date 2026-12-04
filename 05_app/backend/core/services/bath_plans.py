@@ -156,7 +156,7 @@ def _has_bath_record_or_deleted_record(plan_id):
     ).exists()
 
 
-def save_day_plan(request, *, target_date, posted_rows, state_token, confirm_deletions=False):
+def save_day_plan(request, *, target_date, posted_rows, state_token, confirm_deletions=False, operation_sequence=None):
     if target_date != timezone.localdate():
         raise BathPlanError("入浴予定の割当は当日分だけ確定できます。")
     try:
@@ -165,6 +165,16 @@ def save_day_plan(request, *, target_date, posted_rows, state_token, confirm_del
         raise BathPlanError("入浴予定の入力内容を確認してください。") from exc
     if not isinstance(submitted, list):
         raise BathPlanError("入浴予定の入力内容を確認してください。")
+    operations = None
+    if operation_sequence is not None:
+        if not isinstance(operation_sequence, str) or len(operation_sequence) > 100000:
+            raise BathPlanError("仮操作情報の形式または件数を確認してください。")
+        try:
+            operations = json.loads(operation_sequence)
+        except (TypeError, ValueError) as exc:
+            raise BathPlanError("仮操作情報を確認してください。") from exc
+        if not isinstance(operations, list) or len(operations) > 1000:
+            raise BathPlanError("仮操作情報の形式または件数を確認してください。")
     try:
         with transaction.atomic():
             actor = _actor(request, "view")
@@ -219,6 +229,39 @@ def save_day_plan(request, *, target_date, posted_rows, state_token, confirm_del
                 desired_pair = desired.get(slot_id, (None, None))
                 if (current.facility_user_id, current.assigned_staff_id) != desired_pair and _has_bath_record_or_deleted_record(current.pk):
                     raise BathPlanError("入浴記録がある、または記録後に削除された枠は通常変更できません。")
+            if operations is not None:
+                simulated = {slot.pk: (current_by_slot[slot.pk].facility_user_id if slot.pk in current_by_slot else None) for slot in slots}
+                for operation in operations:
+                    if not isinstance(operation, dict):
+                        raise BathPlanError("仮操作情報を確認してください。")
+                    kind = operation.get("type")
+                    fields = {"assign": {"type", "user_id", "to"}, "move": {"type", "user_id", "from", "to"}, "release": {"type", "user_id", "from"}}
+                    if kind not in fields or set(operation) != fields[kind]:
+                        raise BathPlanError("仮操作の種類を確認してください。")
+                    user_id = operation["user_id"]
+                    src, dst = operation.get("from"), operation.get("to")
+                    if type(user_id) is not int or user_id <= 0 or any(type(x) is not int or x not in slot_map for x in (src, dst) if x is not None):
+                        raise BathPlanError("仮操作の利用者または枠を確認してください。")
+                    if (kind in {"move", "release"} and src is None) or (kind in {"move", "assign"} and dst is None) or (src is not None and src == dst):
+                        raise BathPlanError("仮操作の移動元・移動先を確認してください。")
+                    for slot_id in (src, dst):
+                        plan = current_by_slot.get(slot_id)
+                        if plan and _has_bath_record_or_deleted_record(plan.pk):
+                            raise BathPlanError("入浴記録がある、または記録後に削除された枠は通常変更できません。")
+                    if kind in {"move", "release"} and simulated[src] != user_id:
+                        raise BathPlanError("仮操作の移動元の利用者が一致しません。")
+                    if kind == "assign" and (user_id not in candidate_map or user_id in simulated.values()):
+                        raise BathPlanError("入浴希望者候補または割当状態を確認してください。")
+                    if kind in {"assign", "move"} and simulated[dst] is not None:
+                        raise BathPlanError("この入浴枠には別の利用者が割り当てられています。移動する場合は、先に現在の利用者の割当を解除してください。")
+                    if kind == "move" and user_id not in candidate_map:
+                        raise BathPlanError("入浴希望者候補が変更されています。最新の候補を確認してください。")
+                    if src is not None:
+                        simulated[src] = None
+                    if dst is not None:
+                        simulated[dst] = user_id
+                if any(simulated[slot_id] != pair[0] for slot_id, pair in desired.items()):
+                    raise BathPlanError("仮操作と最終割当状態が一致しません。")
             changed_ops = set()
             deletions = []
             for slot_id, (user_id, staff_id) in desired.items():
@@ -226,7 +269,7 @@ def save_day_plan(request, *, target_date, posted_rows, state_token, confirm_del
                 before_pair = (current.facility_user_id, current.assigned_staff_id) if current else (None, None)
                 if before_pair == (user_id, staff_id):
                     continue
-                if current and current.facility_user_id and user_id not in (None, current.facility_user_id):
+                if operations is None and current and current.facility_user_id and user_id not in (None, current.facility_user_id):
                     # Moving directly into a user-occupied slot is prohibited.
                     if current.facility_user_id != user_id:
                         raise BathPlanError("移動先に別の利用者が割り当てられています。自動入替はできません。")
@@ -250,40 +293,36 @@ def save_day_plan(request, *, target_date, posted_rows, state_token, confirm_del
                     old_desired = desired.get(current_users[user_id], (None, None))[0]
                     if old_desired == user_id:
                         raise BathPlanError("移動元の利用者を解除してから確定してください。")
-            # Free moved users first so the immediate (day, user) unique index
-            # remains satisfied regardless of slot ordering.
-            moved_user_ids = {
-                row.facility_user_id for row in current_rows
-                if row.facility_user_id and desired.get(row.bath_slot_id, (None, None))[0] != row.facility_user_id
-                and any(user_id == row.facility_user_id and slot_id != row.bath_slot_id
-                        for slot_id, (user_id, _staff_id) in desired.items())
-            }
-            preprocessed_slots = set()
+            # Release changed users before applying final assignments. Keep original
+            # snapshots for a single audit per final change; all writes are atomic.
+            before_by_slot = {row.bath_slot_id: _plan_snapshot(row) for row in current_rows}
+            original_pairs = {row.bath_slot_id: (row.facility_user_id, row.assigned_staff_id) for row in current_rows}
+            original_ids = {row.bath_slot_id: row.pk for row in current_rows}
+            deleted_slots = set()
             for row in current_rows:
-                if row.facility_user_id not in moved_user_ids:
+                if not row.facility_user_id or desired[row.bath_slot_id][0] == row.facility_user_id:
                     continue
-                if desired.get(row.bath_slot_id, (None, None))[0] == row.facility_user_id:
-                    continue
-                before = _plan_snapshot(row)
-                if row.assigned_staff_id is None:
-                    row_id = row.pk
+                final_user_id, final_staff_id = desired[row.bath_slot_id]
+                if final_user_id is None and final_staff_id is None:
                     row.delete()
-                    _write_history(row_id, OperationHistory.OperationType.DELETE, before, None, actor,
-                                   reason=DELETE_EMPTY_REASON)
+                    deleted_slots.add(row.bath_slot_id)
                 else:
-                    row.facility_user = None
-                    row.save(update_fields=("facility_user", "updated_at"))
-                    _write_history(row.pk, OperationHistory.OperationType.UPDATE, before, _plan_snapshot(row), actor)
-                preprocessed_slots.add(row.bath_slot_id)
+                    row.facility_user_id = None
+                    # No.10 forbids two empty IDs even inside the transaction.
+                    # The authorized actor is temporary only; final staff is set below.
+                    row.assigned_staff_id = row.assigned_staff_id or final_staff_id or actor.pk
+                    row.save(update_fields=("facility_user", "assigned_staff", "updated_at"))
             for slot in slots:
-                if slot.pk in preprocessed_slots:
-                    continue
                 current = current_by_slot.get(slot.pk)
                 user_id, staff_id = desired[slot.pk]
-                before_pair = (current.facility_user_id, current.assigned_staff_id) if current else (None, None)
+                before_pair = original_pairs.get(slot.pk, (None, None))
                 if before_pair == (user_id, staff_id):
                     continue
-                before = _plan_snapshot(current) if current else None
+                before = before_by_slot.get(slot.pk)
+                if slot.pk in deleted_slots:
+                    _write_history(original_ids[slot.pk], OperationHistory.OperationType.DELETE, before, None, actor,
+                                   reason=DELETE_EMPTY_REASON)
+                    continue
                 if user_id is None and staff_id is None:
                     if current:
                         pk = current.pk

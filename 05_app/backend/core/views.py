@@ -18,7 +18,7 @@ from django.db import DatabaseError, transaction
 from django.http import FileResponse, Http404, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
-from django.db.models import Q
+from django.db.models import Q, Count
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 from django.utils import timezone
 from django.utils.http import content_disposition_header
@@ -6834,9 +6834,41 @@ def bath_plan_calendar(request):
     except (TypeError, ValueError):
         target_date = today
     opening = evaluate_facility_opening(target_date)
+    can_view_records = _can(request, "BATH_RECORD", "view")
+    weeks = calendar.Calendar(firstweekday=0).monthdatescalendar(target_date.year, target_date.month)
+    all_dates = [day for week in weeks for day in week]
+    records = {}
+    if can_view_records:
+        grouped = BathRecord.objects.filter(
+            bath_plan__target_date__range=(min(all_dates), max(all_dates)),
+            bath_plan__facility_user__isnull=False,
+        ).values("bath_plan__target_date", "implementation_status").annotate(total=Count("pk"))
+        for item in grouped:
+            counts = records.setdefault(item["bath_plan__target_date"], {"total": 0, "performed": 0})
+            counts["total"] += item["total"]
+            if item["implementation_status"] == BathRecord.ImplementationStatus.PERFORMED:
+                counts["performed"] += item["total"]
+    calendar_weeks = []
+    for week in weeks:
+        days = []
+        for day in week:
+            day_opening = evaluate_facility_opening(day)
+            counts = records.get(day, {"total": 0, "performed": 0})
+            days.append({"date": day, "opening": day_opening,
+                         "count": counts["performed"] if day < today and can_view_records else len(bath_plan_candidates(day)) if day >= today else None,
+                         "has_records": bool(counts["total"]), "past": day < today})
+        calendar_weeks.append(days)
+    month_start = target_date.replace(day=1)
+    previous_month = month_start - timedelta(days=1)
+    next_month = (month_start + timedelta(days=32)).replace(day=1)
+    origin = request.GET.get("origin", "")
+    if origin not in {"a1", "a3"}:
+        origin = "a1" if urlsplit(request.META.get("HTTP_REFERER", "")).path == reverse("bath-record-list") else "a3"
     form = BathPlanDateForm(initial={"target_date": target_date})
     return render(request, "core/bath_plan_calendar.html", {
-        "form": form, "target_date": target_date, "opening": opening,
+        "form": form, "target_date": target_date, "opening": opening, "today": today,
+        "weeks": calendar_weeks, "previous_month": previous_month, "next_month": next_month,
+        "origin": origin, "can_view_records": can_view_records,
     })
 
 
@@ -6866,8 +6898,9 @@ def bath_plan_day(request):
                     posted_rows=save_form.cleaned_data["planned_rows"],
                     state_token=save_form.cleaned_data["state_token"],
                     confirm_deletions=save_form.cleaned_data["confirm_deletions"],
+                    operation_sequence=save_form.cleaned_data["operation_sequence"] or None,
                 )
-                return redirect(f"{reverse('bath-plan-day')}?date={target_date.isoformat()}&result=saved")
+                return redirect(f"{reverse('bath-plan-day')}?date={target_date.isoformat()}&result=saved&origin={request.POST.get('origin', 'a3') if request.POST.get('origin') in {'a1', 'a3'} else 'a3'}")
             except BathPlanError as exc:
                 message = str(exc)
         else:
@@ -6913,7 +6946,7 @@ def bath_plan_day(request):
             })
         if can_view_bath_records:
             past_summary = {
-                "wish": len(candidates),
+                "assigned": len(rows),
                 "performed": sum(
                     row["record"] is not None and row["record"].implementation_status == BathRecord.ImplementationStatus.PERFORMED
                     for row in rows
@@ -6925,6 +6958,7 @@ def bath_plan_day(request):
                 "no_record": sum(row["record"] is None for row in rows),
             }
     else:
+        from core.services.bath_plans import _has_bath_record_or_deleted_record
         for slot in slots:
             plan = by_slot.get(slot.pk)
             user_options = list(candidates)
@@ -6932,7 +6966,8 @@ def bath_plan_day(request):
                 user_options.append({"id": plan.facility_user_id,
                                      "name": plan.facility_user.full_name + "（候補外・既存割当）",
                                      "kind": "既存割当", "bathing_preference": "要確認"})
-            rows.append({"slot": slot, "plan": plan,
+            locked = bool(plan and _has_bath_record_or_deleted_record(plan.pk)) if mode == "today" else False
+            rows.append({"slot": slot, "plan": plan, "locked": locked,
                          "user": getattr(plan, "facility_user", None),
                          "staff": getattr(plan, "assigned_staff", None), "user_options": user_options})
     active_staff = list(SystemUser.objects.filter(
@@ -6950,6 +6985,9 @@ def bath_plan_day(request):
     staff_options = active_staff + retired_staff
     state_token = issue_bath_plan_token(request, target_date, version_id, list(by_slot.values())) if mode == "today" and version_id else ""
     opening = evaluate_facility_opening(target_date)
+    origin = request.POST.get("origin", "a3") if request.method == "POST" else request.GET.get("origin", "a3")
+    if origin not in {"a1", "a3"}:
+        origin = "a3"
     return render(request, "core/bath_plan_day.html", {
         "target_date": target_date, "today": today, "mode": mode, "rows": rows,
         "candidates": candidates, "staff_options": staff_options,
@@ -6960,10 +6998,12 @@ def bath_plan_day(request):
         "opening": opening,
         "state_token": state_token, "message": message, "version_id": version_id,
         "permissions": permissions, "save_form": save_form,
-        "can_edit_today": mode == "today" and any(permissions[op] for op in ("create", "edit", "delete")),
+        "can_edit_today": mode == "today" and opening.operating is True and bool(version_id) and any(permissions[op] for op in ("create", "edit", "delete")),
         "can_view_bath_records": can_view_bath_records,
         "can_view_notebooks": can_view_notebooks,
         "past_summary": past_summary,
+        "origin": origin, "previous_date": target_date - timedelta(days=1),
+        "next_date": target_date + timedelta(days=1),
     })
 
 

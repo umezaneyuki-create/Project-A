@@ -12105,6 +12105,321 @@ class BathPlanTests(TestCase):
             state_token=state_token or self.token(), confirm_deletions=confirm_deletions,
         )
 
+    def _r16_staff(self, identifier):
+        return SystemUser.objects.create_user(
+            login_identifier=identifier, password="Bath-Plan-Test-Password-1",
+            permission_role=self.role, full_name=identifier,
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+
+    def _r16_move_scenario(self, initial_staff, final_staff, *, confirm_deletions=False):
+        destination_staff = self._r16_staff("PA-R16DEST00001")
+        source = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0],
+                                         facility_user=self.facility_user, assigned_staff=initial_staff)
+        destination = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[1],
+                                              assigned_staff=destination_staff)
+        self.save({self.slots[0].pk: (None, final_staff.pk if final_staff else None),
+                   self.slots[1].pk: (self.facility_user.pk, destination_staff.pk)},
+                  confirm_deletions=confirm_deletions)
+        return source, destination, destination_staff
+
+    def test_a34_r16_t01_move_with_new_source_staff(self):
+        new_staff = self._r16_staff("PA-R16NEW000001")
+        source, destination, destination_staff = self._r16_move_scenario(None, new_staff)
+        source.refresh_from_db()
+        destination.refresh_from_db()
+        self.assertIsNone(source.facility_user_id)
+        self.assertEqual(source.assigned_staff_id, new_staff.pk)
+        self.assertEqual(destination.facility_user_id, self.facility_user.pk)
+        self.assertEqual(destination.assigned_staff_id, destination_staff.pk)
+
+    def test_a34_r16_t02_move_with_changed_source_staff(self):
+        old_staff = self._r16_staff("PA-R16OLD000001")
+        new_staff = self._r16_staff("PA-R16NEW000001")
+        source, destination, destination_staff = self._r16_move_scenario(old_staff, new_staff)
+        source.refresh_from_db()
+        destination.refresh_from_db()
+        self.assertIsNone(source.facility_user_id)
+        self.assertEqual(source.assigned_staff_id, new_staff.pk)
+        self.assertEqual(destination.facility_user_id, self.facility_user.pk)
+        self.assertEqual(destination.assigned_staff_id, destination_staff.pk)
+
+    def test_a34_r16_t03_move_with_removed_source_staff(self):
+        old_staff = self._r16_staff("PA-R16OLD000001")
+        source, destination, destination_staff = self._r16_move_scenario(old_staff, None, confirm_deletions=True)
+        self.assertFalse(BathPlan.objects.filter(pk=source.pk).exists())
+        destination.refresh_from_db()
+        self.assertEqual(destination.facility_user_id, self.facility_user.pk)
+        self.assertEqual(destination.assigned_staff_id, destination_staff.pk)
+
+    def test_a34_r16_t05_move_with_bulk_staff_final_values(self):
+        staff = self._r16_staff("PA-R16NEW000001")
+        source = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user, assigned_staff=self.staff)
+        destination = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[1], assigned_staff=self.staff)
+        self.save({self.slots[0].pk: (None, staff.pk), self.slots[1].pk: (self.facility_user.pk, staff.pk)})
+        source.refresh_from_db()
+        destination.refresh_from_db()
+        self.assertEqual(source.assigned_staff_id, staff.pk)
+        self.assertEqual(destination.facility_user_id, self.facility_user.pk)
+        self.assertEqual(destination.assigned_staff_id, staff.pk)
+
+    def test_a34_r16_t06_multiple_moves_to_empty_slots(self):
+        second_user = FacilityUser.objects.create(full_name="移動利用者2", name_kana="イドウ2",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=1))
+        values = {f.name: getattr(WeeklyPlanVersion.objects.get(facility_user=self.facility_user), f.name)
+                  for f in WeeklyPlanVersion._meta.fields if f.name.startswith(('attendance_', 'bathing_'))}
+        WeeklyPlanVersion.objects.create(facility_user=second_user, effective_date=self.today, **values)
+        slot4 = BathSlot.objects.create(setting_version_id=self.version, slot_number=4,
+            start_time="13:00", end_time="14:00", slot_type="区分なし", is_active=True)
+        first = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user, assigned_staff=self.staff)
+        second = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[1], facility_user=second_user, assigned_staff=self.staff)
+        new_staff = self._r16_staff("PA-R16NEW000001")
+        from core.services.bath_plans import save_day_plan
+        assignments = {self.slots[0].pk: (None, new_staff.pk), self.slots[1].pk: (None, self.staff.pk),
+                       self.slots[2].pk: (self.facility_user.pk, None), slot4.pk: (second_user.pk, None)}
+        save_day_plan(self.request, target_date=self.today, posted_rows=self.payload(assignments=assignments, slots=[*self.slots, slot4]), state_token=self.token())
+        first.refresh_from_db(); second.refresh_from_db()
+        self.assertEqual((first.facility_user_id, first.assigned_staff_id), (None, new_staff.pk))
+        self.assertEqual((second.facility_user_id, second.assigned_staff_id), (None, self.staff.pk))
+        self.assertEqual(BathPlan.objects.get(bath_slot=self.slots[2]).facility_user_id, self.facility_user.pk)
+        self.assertEqual(BathPlan.objects.get(bath_slot=slot4).facility_user_id, second_user.pk)
+
+    def test_a34_r16_t07_delete_confirmation_uses_final_values(self):
+        from core.services.bath_plans import BathPlanError
+        source = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user, assigned_staff=self.staff)
+        payload = {self.slots[0].pk: (None, None), self.slots[1].pk: (self.facility_user.pk, None)}
+        with self.assertRaisesRegex(BathPlanError, "削除を確認"):
+            self.save(payload)
+        self.assertTrue(BathPlan.objects.filter(pk=source.pk).exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.10").exists())
+        self.save(payload, confirm_deletions=True)
+        self.assertFalse(BathPlan.objects.filter(pk=source.pk).exists())
+        self.assertEqual(BathPlan.objects.get(bath_slot=self.slots[1]).facility_user_id, self.facility_user.pk)
+
+    def test_a34_r16_t08_record_after_screen_blocks_move_and_staff_changes(self):
+        from core.services.bath_plans import BathPlanError
+        source = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user, assigned_staff=self.staff)
+        token = self.token()
+        BathRecord.objects.create(bath_plan=source, recorded_by=self.staff, implementation_status="未実施",
+                                  not_performed_reason="本人都合", special_note_publish_status="非公開")
+        for pair in [(None, self.staff.pk), (self.facility_user.pk, None)]:
+            with self.subTest(pair=pair), self.assertRaises(BathPlanError):
+                self.save({self.slots[0].pk: pair, self.slots[1].pk: (self.facility_user.pk if pair[0] is None else None, None)}, state_token=token)
+        source.refresh_from_db()
+        self.assertEqual((source.facility_user_id, source.assigned_staff_id), (self.facility_user.pk, self.staff.pk))
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.10").exists())
+
+    def test_a34_r16_t08_recorded_destination_and_staff_change_are_rejected(self):
+        from core.services.bath_plans import BathPlanError
+        other = FacilityUser.objects.create(full_name="記録済利用者", name_kana="キロクズミ",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=1))
+        source = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user, assigned_staff=self.staff)
+        destination = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[1], facility_user=other, assigned_staff=self.staff)
+        BathRecord.objects.create(bath_plan=destination, recorded_by=self.staff, implementation_status="未実施",
+                                  not_performed_reason="本人都合", special_note_publish_status="非公開")
+        new_staff = self._r16_staff("PA-R16NEW000001")
+        for dest_values in [(self.facility_user.pk, self.staff.pk), (other.pk, new_staff.pk), (other.pk, None)]:
+            with self.subTest(dest_values=dest_values), self.assertRaises(BathPlanError):
+                self.save({self.slots[0].pk: (None, self.staff.pk), self.slots[1].pk: dest_values})
+        source.refresh_from_db(); destination.refresh_from_db()
+        self.assertEqual(source.facility_user_id, self.facility_user.pk)
+        self.assertEqual((destination.facility_user_id, destination.assigned_staff_id), (other.pk, self.staff.pk))
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.10").exists())
+
+    def test_a34_r16_t09_move_rolls_back_on_second_audit_failure(self):
+        from core.services.bath_plans import BathPlanError, _write_history
+        source = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user, assigned_staff=self.staff)
+        destination = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[1], assigned_staff=self.staff)
+        calls = []
+        def fail_second(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("test audit failure")
+            return _write_history(*args, **kwargs)
+        with patch("core.services.bath_plans._write_history", side_effect=fail_second), self.assertRaises(BathPlanError):
+            self.save({self.slots[0].pk: (None, self.staff.pk), self.slots[1].pk: (self.facility_user.pk, self.staff.pk)})
+        source.refresh_from_db(); destination.refresh_from_db()
+        self.assertEqual(source.facility_user_id, self.facility_user.pk)
+        self.assertIsNone(destination.facility_user_id)
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.10").exists())
+
+    def test_a34_r16_t10_audit_records_original_and_final_once_per_plan(self):
+        staff = self._r16_staff("PA-R16NEW000001")
+        old_staff = self._r16_staff("PA-R16OLD000001")
+        unchanged = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[2], assigned_staff=self.staff)
+        source = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user, assigned_staff=old_staff)
+        destination = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[1], assigned_staff=self.staff)
+        self.save({self.slots[0].pk: (None, staff.pk), self.slots[1].pk: (self.facility_user.pk, self.staff.pk), self.slots[2].pk: (None, self.staff.pk)})
+        events = list(OperationHistory.objects.filter(target_entity="No.10").order_by("pk"))
+        self.assertEqual(len(events), 2)
+        by_id = {event.target_record_id: event for event in events}
+        self.assertNotIn(str(unchanged.pk), by_id)
+        self.assertEqual(set(by_id), {str(source.pk), str(destination.pk)})
+        event = by_id[str(source.pk)]
+        self.assertEqual(event.operation_type, OperationHistory.OperationType.UPDATE)
+        self.assertEqual(event.change_details["before"]["assigned_staff_id"], old_staff.pk)
+        self.assertEqual(event.change_details["before"]["facility_user_id"], self.facility_user.pk)
+        self.assertEqual(event.change_details["after"]["assigned_staff_id"], staff.pk)
+        self.assertIsNone(event.change_details["after"]["facility_user_id"])
+        dest_event = by_id[str(destination.pk)]
+        self.assertEqual(dest_event.operation_type, OperationHistory.OperationType.UPDATE)
+        self.assertIsNone(dest_event.change_details["before"]["facility_user_id"])
+        self.assertEqual(dest_event.change_details["after"]["facility_user_id"], self.facility_user.pk)
+        self.assertEqual(dest_event.change_details["before"]["assigned_staff_id"], self.staff.pk)
+        self.assertEqual(dest_event.change_details["after"]["assigned_staff_id"], self.staff.pk)
+
+    def _r17_setup(self):
+        user = FacilityUser.objects.create(full_name="連続移動対象", name_kana="レンゾク",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=self.today - timedelta(days=1))
+        weekly = WeeklyPlanVersion.objects.get(facility_user=self.facility_user)
+        values = {f.name: getattr(weekly, f.name) for f in WeeklyPlanVersion._meta.fields
+                  if f.name.startswith(("attendance_", "bathing_"))}
+        WeeklyPlanVersion.objects.create(facility_user=user, effective_date=self.today, **values)
+        a = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user)
+        b = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[1], facility_user=user)
+        return user, a, b
+
+    def _r17_save(self, assignments, operations, *, token=None, confirm=False):
+        from core.services.bath_plans import save_day_plan
+        return save_day_plan(self.request, target_date=self.today, posted_rows=self.payload(assignments=assignments),
+                             state_token=token or self.token(), confirm_deletions=confirm,
+                             operation_sequence=json.dumps(operations) if operations is not None else None)
+
+    def test_a34_r17_t06_b_e_sequential_vacated_slot_and_swap(self):
+        user, a, b = self._r17_setup()
+        s1, s2, s3 = [s.pk for s in self.slots]
+        ops = [{"type":"move", "user_id":self.facility_user.pk, "from":s1, "to":s3},
+               {"type":"move", "user_id":user.pk, "from":s2, "to":s1},
+               {"type":"move", "user_id":self.facility_user.pk, "from":s3, "to":s2}]
+        self._r17_save({s1:(user.pk,None), s2:(self.facility_user.pk,None)}, ops)
+        a.refresh_from_db(); b.refresh_from_db()
+        self.assertEqual((a.facility_user_id, b.facility_user_id), (user.pk, self.facility_user.pk))
+        self.assertFalse(BathPlan.objects.filter(bath_slot_id=s3).exists())
+        history = list(OperationHistory.objects.filter(target_entity="No.10"))
+        self.assertEqual(len(history), 2)
+        self.assertEqual({h.target_record_id for h in history}, {str(a.pk), str(b.pk)})
+        self.assertEqual({h.change_details['before']['facility_user_id'] for h in history}, {user.pk, self.facility_user.pk})
+
+    def test_a34_r17_t06_c_d_f_release_assign_and_staff(self):
+        user, a, b = self._r17_setup()
+        s1, s2, s3 = [s.pk for s in self.slots]
+        ops = [{"type":"release", "user_id":user.pk, "from":s2},
+               {"type":"move", "user_id":self.facility_user.pk, "from":s1, "to":s2},
+               {"type":"move", "user_id":self.facility_user.pk, "from":s2, "to":s3},
+               {"type":"assign", "user_id":user.pk, "to":s1}]
+        self._r17_save({s1:(user.pk,self.staff.pk), s2:(None,self.staff.pk), s3:(self.facility_user.pk,self.staff.pk)}, ops)
+        a.refresh_from_db(); b.refresh_from_db()
+        self.assertEqual((a.facility_user_id, a.assigned_staff_id), (user.pk, self.staff.pk))
+        self.assertEqual((b.facility_user_id, b.assigned_staff_id), (None, self.staff.pk))
+        self.assertEqual(BathPlan.objects.get(bath_slot_id=s3).facility_user_id, self.facility_user.pk)
+
+    def test_a34_r17_t06_g_h_i_j_k_invalid_operations_leave_no_writes(self):
+        from core.services.bath_plans import BathPlanError
+        user, a, b = self._r17_setup()
+        s1, s2, s3 = [s.pk for s in self.slots]
+        desired = {s1:(user.pk,None),s2:(self.facility_user.pk,None)}
+        cases = [None, [{"type":"move","user_id":self.facility_user.pk,"from":s1,"to":s2}],
+                 [{"type":"unknown","user_id":1}], [{"type":"move","user_id":user.pk,"from":s1,"to":s3}],
+                 [{"type":"move","user_id":self.facility_user.pk,"from":s1,"to":999999}],
+                 [{"type":"assign","user_id":user.pk,"to":s3}], [],
+                 [{"type":"move","user_id":self.facility_user.pk,"from":s1,"to":s3}]]
+        for operations in cases:
+            with self.subTest(operations=operations), self.assertRaises(BathPlanError):
+                self._r17_save(desired, operations)
+        a.refresh_from_db(); b.refresh_from_db()
+        self.assertEqual((a.facility_user_id,b.facility_user_id),(self.facility_user.pk,user.pk))
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.10").exists())
+
+    def test_a34_r17_t06_l_m_recorded_intermediate_slot_rejected(self):
+        from core.services.bath_plans import BathPlanError
+        user, a, b = self._r17_setup()
+        token = self.token()
+        BathRecord.objects.create(bath_plan=b, recorded_by=self.staff, implementation_status="未実施", not_performed_reason="本人都合", special_note_publish_status="非公開")
+        s1,s2,s3 = [s.pk for s in self.slots]
+        ops = [{"type":"move","user_id":user.pk,"from":s2,"to":s3}, {"type":"move","user_id":user.pk,"from":s3,"to":s2}]
+        with self.assertRaises(BathPlanError):
+            self._r17_save({s1:(self.facility_user.pk,None),s2:(user.pk,None)},ops,token=token)
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.10").exists())
+
+    def test_a34_r17_t06_n_o_p_conflict_noop_and_rollback(self):
+        from core.services.bath_plans import BathPlanError, _write_history
+        user, a, b = self._r17_setup()
+        s1,s2,s3 = [s.pk for s in self.slots]
+        ops = [{"type":"move","user_id":self.facility_user.pk,"from":s1,"to":s3}, {"type":"move","user_id":self.facility_user.pk,"from":s3,"to":s1}]
+        token = self.token()
+        self._r17_save({s1:(self.facility_user.pk,None),s2:(user.pk,None)},ops,token=token)
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.10").exists())
+        stale = self.token()
+        a.assigned_staff = self.staff; a.save(update_fields=['assigned_staff','updated_at'])
+        with self.assertRaises(BathPlanError):
+            self._r17_save({s1:(self.facility_user.pk,None),s2:(user.pk,None)},ops,token=stale)
+        count = []
+        def fail(*args, **kwargs):
+            count.append(1)
+            if len(count)==2: raise RuntimeError('audit failure')
+            return _write_history(*args, **kwargs)
+        seq = [{"type":"move","user_id":self.facility_user.pk,"from":s1,"to":s3}, {"type":"move","user_id":user.pk,"from":s2,"to":s1}]
+        with patch('core.services.bath_plans._write_history',side_effect=fail), self.assertRaises(BathPlanError):
+            self._r17_save({s1:(user.pk,self.staff.pk),s2:(None,None),s3:(self.facility_user.pk,None)},seq,confirm=True)
+        a.refresh_from_db(); b.refresh_from_db()
+        self.assertEqual((a.facility_user_id,b.facility_user_id),(self.facility_user.pk,user.pk))
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.10").exists())
+
+    def test_a34_calendar_past_records_are_not_current_candidates_and_are_read_only(self):
+        past = self.today - timedelta(days=1)
+        plan = BathPlan.objects.create(target_date=past, bath_slot=self.slots[0], facility_user=self.facility_user, assigned_staff=self.staff)
+        BathRecord.objects.create(bath_plan=plan, recorded_by=self.staff, implementation_status="未実施",
+                                  not_performed_reason="本人都合", special_note_publish_status="非公開")
+        before = (BathPlan.objects.count(), BathRecord.objects.count(), OperationHistory.objects.count())
+        response = self.client.get("/staff/bath-plans/", {"date":past.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        cells = {cell['date']: cell for week in response.context['weeks'] for cell in week}
+        self.assertEqual(cells[past]['count'], 0)
+        self.assertTrue(cells[past]['has_records'])
+        self.assertFalse(cells[past - timedelta(days=1)]['has_records'])
+        self.assertContains(response, "入浴実施 0名")
+        self.assertContains(response, "記録なし")
+        self.assertEqual((BathPlan.objects.count(), BathRecord.objects.count(), OperationHistory.objects.count()), before)
+        day = self.client.get("/staff/bath-plans/day/", {"date":past.isoformat()})
+        self.assertEqual(day.context['past_summary']['assigned'], 1)
+        self.assertEqual(day.context['past_summary']['performed'], cells[past]['count'])
+        self.assertEqual(day.context['past_summary']['not_performed'], 1)
+
+    def test_a34_recorded_slot_is_locked_and_retains_existing_form_values(self):
+        plan = BathPlan.objects.create(target_date=self.today, bath_slot=self.slots[0], facility_user=self.facility_user, assigned_staff=self.staff)
+        BathRecord.objects.create(bath_plan=plan, recorded_by=self.staff, implementation_status="未実施", not_performed_reason="本人都合", special_note_publish_status="非公開")
+        response = self.client.get("/staff/bath-plans/day/", {"date":self.today.isoformat()})
+        row = next(row for row in response.context['rows'] if row['slot'].pk == self.slots[0].pk)
+        self.assertTrue(row['locked'])
+        self.assertEqual(row['plan'].facility_user_id, self.facility_user.pk)
+        self.assertEqual(row['plan'].assigned_staff_id, self.staff.pk)
+        self.assertContains(response, 'data-locked="1"')
+        self.assertContains(response, '入浴記録登録済み・変更不可')
+        self.assertContains(response, 'operation_sequence')
+
+    def test_a34_v11_mobile_controls_share_existing_single_submission(self):
+        response = self.client.get('/staff/bath-plans/day/', {'date':self.today.isoformat()})
+        self.assertEqual(response.status_code, 200)
+        for marker in ('id="mobile-slot-cards"', 'id="mobile-unassigned-open"',
+                       'id="mobile-bulk-open"', 'id="bath-mobile-dialog"',
+                       'id="planned-rows"', 'id="operation-sequence"'):
+            self.assertContains(response, marker, count=1)
+        self.assertContains(response, 'bath-plan-experience.js?v=1.1')
+        self.assertFalse(BathPlan.objects.exists())
+        self.assertFalse(OperationHistory.objects.filter(target_entity='No.10').exists())
+
+    def test_a34_v11_read_only_days_have_no_editing_controls(self):
+        for target in (self.today - timedelta(days=1), self.today + timedelta(days=1)):
+            with self.subTest(target=target):
+                response = self.client.get('/staff/bath-plans/day/', {'date':target.isoformat()})
+                self.assertEqual(response.status_code, 200)
+                self.assertNotContains(response, 'id="mobile-slot-cards"')
+                self.assertNotContains(response, 'id="mobile-bulk-open"')
+                self.assertNotContains(response, 'class="bath-panel bath-footer"')
+        self.assertFalse(BathPlan.objects.exists())
+
     def test_t19_2_01_model_has_only_seven_attributes_and_protected_foreign_keys(self):
         names = {field.name for field in BathPlan._meta.fields}
         self.assertEqual(names, {"id", "target_date", "bath_slot", "facility_user", "assigned_staff", "created_at", "updated_at"})
@@ -12279,7 +12594,9 @@ class BathPlanTests(TestCase):
         self.assertContains(response, 'id="bulk-all"')
         self.assertContains(response, 'id="apply-staff"')
         self.assertContains(response, 'type="reset"')
-        self.assertContains(response, "beforeunload")
+        from pathlib import Path
+        script = (Path(__file__).parent / "static/core/bath-plan-experience.js").read_text(encoding="utf-8")
+        self.assertIn("beforeunload", script)
         self.assertFalse(BathPlan.objects.exists())
 
     def test_t19_2_13_permission_operations_are_independent(self):
@@ -12575,7 +12892,9 @@ class BathPlanTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "過去日は参照専用です。")
-        self.assertContains(response, "入浴希望あり 3人／実施 1人／未実施 1人／記録なし 1人")
+        self.assertEqual(response.context["past_summary"], {"assigned": 3, "performed": 1, "not_performed": 1, "no_record": 1})
+        self.assertContains(response, "割当済み")
+        self.assertNotContains(response, "入浴希望あり")
         self.assertContains(response, "過去入浴利用者1")
         self.assertContains(response, "過去入浴利用者2")
         self.assertContains(response, "過去入浴利用者3")

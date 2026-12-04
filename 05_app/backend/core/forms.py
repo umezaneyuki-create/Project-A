@@ -672,6 +672,7 @@ class BathPlanDateForm(forms.Form):
 class BathPlanSaveForm(forms.Form):
     planned_rows = forms.CharField(widget=forms.HiddenInput())
     state_token = forms.CharField(widget=forms.HiddenInput())
+    operation_sequence = forms.CharField(widget=forms.HiddenInput(), required=False, max_length=100000)
     confirm_deletions = forms.BooleanField(required=False)
 
 
