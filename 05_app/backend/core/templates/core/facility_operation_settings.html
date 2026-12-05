@@ -1,65 +1,221 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>施設運営設定 | Project A</title>
-<style>
-body{font-family:system-ui,sans-serif;margin:1.5rem;color:#20252b;background:#f5f7f9}main{max-width:78rem;margin:auto;background:#fff;padding:1.5rem;border:1px solid #d7dde3;border-radius:.5rem}section,dialog{margin:1rem 0;padding:1rem;border:1px solid #ccd4dc;border-radius:.35rem}label{display:inline-grid;gap:.25rem;margin:.35rem}input,select,textarea,button{font:inherit;padding:.4rem}button{cursor:pointer}table{border-collapse:collapse;width:100%;margin:.75rem 0}th,td{border:1px solid #ccd4dc;padding:.5rem;text-align:left;vertical-align:top}.error{color:#a40000}.notice{padding:.7rem;background:#fff6d7}dialog{max-width:70rem;width:90vw;max-height:85vh;overflow:auto}dialog::backdrop{background:#17212b99}
-</style></head>
-<body><main><h1>施設運営設定</h1>
-{% if can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}?target_entity=No.38">施設運営設定の変更履歴</a></p>{% endif %}
-{% if holiday_notice %}<p role="status" class="notice">{{ holiday_notice }}</p>{% endif %}
-{% if operation_notice %}<p role="status" class="notice">{{ operation_notice }}</p>{% endif %}
-{% if holiday_error %}<p role="alert" class="error">{{ holiday_error }}</p>{% endif %}
-{% if current %}
-<section><h2>No.38施設営業設定版</h2>
-<p>基本営業曜日7項目・祝日営業区分・適用開始日を設定版として管理します。通常変更は翌日以降です。保存前に対象版と影響を確認し、明示確定します。</p>
-<table><thead><tr><th>版ID</th><th>状態</th><th>適用開始日</th><th>月〜日</th><th>祝日営業区分</th></tr></thead><tbody>
-{% for version in operation_versions %}<tr><td>{{ version.pk }}</td><td>{{ version.version_status }}</td><td>{{ version.effective_date }}</td><td>{{ version.monday }}・{{ version.tuesday }}・{{ version.wednesday }}・{{ version.thursday }}・{{ version.friday }}・{{ version.saturday }}・{{ version.sunday }}</td><td>{{ version.holiday_policy }}</td></tr>{% endfor %}
-</tbody></table></section>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>施設運営設定 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/facility-operation-experience.css' %}?v=1.3">
+</head>
+<body class="facility-operation">
+  <header class="fo-header">
+    <a class="fo-header__back" href="{% url 'staff-home' %}">職員ホームへ戻る</a>
+    <h1>施設運営設定</h1>
+  </header>
 
-<section><h2>No.38設定版の変更</h2>
-{% if can_manage_operation_settings %}
-{% if operation_form.errors %}<div role="alert" class="error">{{ operation_form.errors }}</div>{% endif %}
-<form method="post">{% csrf_token %}<input type="hidden" name="operation_action" value="preview">
-{{ operation_form.as_p }}
-<p>「将来版ID」は将来版の編集・取下げ・適用開始日変更で選択します。当日訂正では理由が必須です。No.10やNo.16〜23の記録等がある場合は当日訂正を保存できません。</p>
-<button type="submit">変更内容と影響を確認</button></form>
-{% if operation_preview %}<h3>変更前後の確認</h3><p>操作：{{ operation_preview.action }}</p>
-<h4>変更前</h4><table><thead><tr><th>版ID</th><th>状態</th><th>開始日</th><th>曜日・祝日設定</th></tr></thead><tbody>
-{% for row in operation_preview.before %}<tr><td>{{ row.id }}</td><td>{{ row.version_status }}</td><td>{{ row.effective_date }}</td><td>月{{ row.monday }} 火{{ row.tuesday }} 水{{ row.wednesday }} 木{{ row.thursday }} 金{{ row.friday }} 土{{ row.saturday }} 日{{ row.sunday }}／祝日{{ row.holiday_policy }}</td></tr>{% empty %}<tr><td colspan="4">登録版なし</td></tr>{% endfor %}
-</tbody></table>
-<h4>変更後</h4><table><thead><tr><th>版ID</th><th>状態</th><th>開始日</th><th>曜日・祝日設定</th></tr></thead><tbody>
-{% for row in operation_preview.after %}<tr><td>{{ row.id }}</td><td>{{ row.version_status }}</td><td>{{ row.effective_date }}</td><td>月{{ row.monday }} 火{{ row.tuesday }} 水{{ row.wednesday }} 木{{ row.thursday }} 金{{ row.friday }} 土{{ row.saturday }} 日{{ row.sunday }}／祝日{{ row.holiday_policy }}</td></tr>{% endfor %}
-</tbody></table>
-{% if operation_preview.no31_warnings %}<h4>No.31例外日の確認</h4><ul>{% for item in operation_preview.no31_warnings %}<li>{{ item.date }} {{ item.day_type }}：{{ item.reason }}（自動変更・削除しません）</li>{% endfor %}</ul>{% endif %}
-{% if operation_preview.schedule_warnings %}<h4>既存予定への影響</h4><ul>{% for item in operation_preview.schedule_warnings %}<li>{{ item.date }}：{{ item.before }}→{{ item.after }}{% if item.visit %}／No.9利用予定あり{% endif %}{% if item.bath %}／No.10入浴予定あり{% endif %}（予定・実績は自動変更・削除しません）</li>{% endfor %}</ul>{% else %}<p>対象範囲内で営業状態が変わる既存予定はありません。</p>{% endif %}
-{% if operation_preview.blockers %}<div role="alert" class="error"><strong>保存不可</strong><ul>{% for item in operation_preview.blockers %}<li>{{ item }}</li>{% endfor %}</ul></div>
-{% else %}<form method="post">{% csrf_token %}<input type="hidden" name="operation_action" value="confirm"><input type="hidden" name="operation_preview_token" value="{{ operation_preview_token }}"><label><input type="checkbox" name="confirm_operation" value="yes" required>変更前後と影響を確認し、この内容で確定します。</label><button type="submit">No.38設定変更を確定</button></form>{% endif %}{% endif %}
-{% else %}<p>設定版の変更は施設管理者またはシステム管理者に限られます。</p>{% endif %}
-</section>
+  <main class="fo-shell">
+    <nav class="fo-breadcrumb" aria-label="現在位置">管理・設定 <span aria-hidden="true">›</span> システム設定</nav>
+    <div class="fo-intro">
+      <div>
+        <p class="fo-eyebrow">施設の営業日・祝日運用</p>
+        <h2>営業日の設定を確認</h2>
+        <p>今日の日付を基準に、現在適用中の設定と変更予定を分けて表示します。</p>
+      </div>
+      <p class="fo-today"><span>本日</span><strong>{{ today|date:"Y年n月j日" }}</strong></p>
+    </div>
 
-<section><h2>祝日年データ</h2>
-<p>CSVに対象年のデータが1件以上ある年を対象にします。未公開年の祝日は推測登録しません。</p>
-{% if can_view_holidays %}<button type="button" id="open-holiday-dialog">祝日データ管理</button>{% endif %}</section>
-<dialog id="holiday-dialog" {% if holiday_preview or holiday_error %}open{% endif %}><h2>祝日データ管理</h2>
-{% if holiday_error %}<p role="alert" class="error">{{ holiday_error }}</p>{% endif %}
-{% if holiday_years %}<h3>No.39年別確認状態</h3><table><thead><tr><th>対象年</th><th>確認状態</th><th>明細件数</th><th>最終確認日時</th></tr></thead><tbody>{% for year, detail_count in holiday_years %}<tr><td>{{ year.target_year }}</td><td>{{ year.confirmation_status }}</td><td>{{ detail_count }}</td><td>{{ year.last_confirmed_at|default:"未確認" }}</td></tr>{% endfor %}</tbody></table>{% else %}<p>No.39祝日年データはありません。</p>{% endif %}
-<p>No.39年別確認状態を参照し、内閣府公式CSVとの差分と影響を確認します。No.31・既存予定・実績は自動変更しません。</p>
-{% if can_manage_holidays %}<form method="post">{% csrf_token %}<input type="hidden" name="holiday_action" value="preview"><button type="submit">公式CSVを取得して差分確認</button></form>{% endif %}
-{% if holiday_preview %}<h3>公式CSVとの差分確認</h3><p>対象年：{{ holiday_preview.published_years|join:", " }}</p>
-<ul><li>追加：{{ holiday_preview.counts.追加 }}件</li><li>変更：{{ holiday_preview.counts.変更 }}件</li><li>削除：{{ holiday_preview.counts.削除 }}件</li></ul>
-{% if holiday_preview.changes %}<table><thead><tr><th>日付</th><th>操作</th><th>変更前</th><th>変更後</th></tr></thead><tbody>{% for change in holiday_preview.changes %}<tr><td>{{ change.date }}</td><td>{{ change.action }}</td><td>{{ change.old_name|default:"—" }}</td><td>{{ change.new_name|default:"—" }}</td></tr>{% endfor %}</tbody></table>{% else %}<p>当日・過去日を除き、保存対象の差分はありません。対象年の確認日時は更新されます。</p>{% endif %}
-{% if holiday_preview.no31_warnings %}<h3>No.31施設カレンダーへの影響</h3><ul>{% for warning in holiday_preview.no31_warnings %}<li>{{ warning.date }}：{{ warning.day_type }} {{ warning.name_reason }}（自動変更・削除しません）</li>{% endfor %}</ul>{% endif %}
-{% if holiday_preview.schedule_warnings %}<h3>既存予定への影響</h3><ul>{% for warning in holiday_preview.schedule_warnings %}<li>{{ warning.date }}：{% if warning.visit_plan %}利用予定変更あり {% endif %}{% if warning.bath_plan %}入浴予定あり{% endif %}（予定・実績は自動変更しません）</li>{% endfor %}</ul>{% endif %}
-{% if can_manage_holidays %}<form method="post">{% csrf_token %}<input type="hidden" name="holiday_action" value="confirm"><input type="hidden" name="preview_token" value="{{ preview_token }}"><label><input type="checkbox" name="confirm_import" value="yes" required>差分と影響を確認し、この内容で確定します。</label><button type="submit">祝日差分を確定</button></form>{% endif %}{% endif %}
-<form method="dialog"><button>閉じる</button></form></dialog>
-{% else %}
-<p>初回設定です。7曜日・祝日営業区分・適用開始日を明示入力してください。登録確定後、公式祝日CSVの取得を自動で試行します。取得失敗時もNo.38登録を維持します。</p>
-<form method="post">{% csrf_token %}{{ form.as_p }}<button type="submit">初回登録</button></form>
-{% endif %}
-<p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p></main>
-<script>
-const holidayDialog=document.getElementById('holiday-dialog');
-const openHolidayDialog=document.getElementById('open-holiday-dialog');
-if(openHolidayDialog){openHolidayDialog.addEventListener('click',()=>holidayDialog.showModal());}
-if(holidayDialog&&holidayDialog.hasAttribute('open')){holidayDialog.removeAttribute('open');holidayDialog.showModal();}
-</script></body></html>
+    {% if holiday_notice %}<p class="fo-message fo-message--success" role="status">{{ holiday_notice }}</p>{% endif %}
+    {% if operation_notice %}<p class="fo-message fo-message--success" role="status">{{ operation_notice }}</p>{% endif %}
+    {% if holiday_error %}<p class="fo-message fo-message--error" role="alert">{{ holiday_error }}</p>{% endif %}
+    {% if operation_form and operation_form.errors %}<div class="fo-message fo-message--error" role="alert"><strong>入力内容を確認してください</strong>{{ operation_form.errors }}</div>{% endif %}
+    {% if form and form.errors %}<div class="fo-message fo-message--error" role="alert"><strong>入力内容を確認してください</strong>{{ form.errors }}</div>{% endif %}
+
+    <section class="fo-settings-grid" aria-label="営業設定">
+      <article class="fo-card fo-setting-card" aria-labelledby="current-setting-title">
+        <div class="fo-card__heading">
+          <div><p class="fo-eyebrow">現在適用中の設定・参照のみ</p><h2 id="current-setting-title">基本営業曜日・定休日の設定</h2></div>
+          {% if current_version %}<span class="fo-status fo-status--current">適用中</span>{% else %}<span class="fo-status fo-status--pending">設定なし</span>{% endif %}
+        </div>
+        {% if current_version %}
+          <p class="fo-effective-date">{{ current_version.effective_date|date:"Y年n月j日" }}から適用</p>
+          <div class="fo-weekdays" aria-label="現在の営業曜日">
+            {% for day in current_days %}<div class="fo-weekday fo-weekday--readonly {% if day.is_open %}fo-weekday--open{% else %}fo-weekday--closed{% endif %}" aria-label="{{ day.label }}:{{ day.value }}"><span>{{ day.label|slice:":1" }}</span><strong>{{ day.value }}</strong></div>{% endfor %}
+          </div>
+          <div class="fo-summary"><span>営業 {{ current_opened_days }}曜日</span><span>休業 {{ current_closed_days }}曜日</span></div>
+          <dl class="fo-policy"><dt>祝日の営業</dt><dd>{{ current_version.get_holiday_policy_display }}</dd></dl>
+          {% if can_manage_operation_settings and future_version_count == 0 %}
+            <button class="fo-button fo-button--primary" type="button" data-open-dialog="operation-dialog-create">営業曜日・定休日を変更</button>
+          {% endif %}
+          {% if can_manage_operation_settings and can_correct_today %}
+            <button class="fo-button fo-button--danger" type="button" data-open-dialog="operation-dialog-correct_today">当日の誤登録を訂正</button>
+          {% endif %}
+        {% else %}
+          <div class="fo-empty-state">
+            <strong>{% if future_version %}現在適用中の設定はありません{% else %}現在の営業設定が未登録です{% endif %}</strong>
+            <p>{% if future_version %}変更予定の設定は{{ future_version.effective_date|date:"Y年n月j日" }}から適用されます。{% else %}初回設定を登録すると、ここに適用中の曜日と祝日方針が表示されます。{% endif %}</p>
+          </div>
+        {% endif %}
+        {% if can_manage_operation_settings and not has_registered_versions %}
+          <button class="fo-button fo-button--primary" type="button" data-open-dialog="initial-registration-dialog">初回登録</button>
+        {% endif %}
+      </article>
+
+      <article class="fo-card fo-setting-card" aria-labelledby="future-setting-title">
+        <div class="fo-card__heading">
+          <div><p class="fo-eyebrow">次回の適用</p><h2 id="future-setting-title">変更予定の営業設定</h2></div>
+          {% if future_version_count == 1 %}<span class="fo-status fo-status--pending">適用予定</span>{% elif future_version_count > 1 %}<span class="fo-status fo-status--warning">要確認</span>{% else %}<span class="fo-status">予定なし</span>{% endif %}
+        </div>
+        {% if future_version_count == 1 and future_version %}
+          <p class="fo-effective-date">{{ future_version.effective_date|date:"Y年n月j日" }}から適用</p>
+          <div class="fo-weekdays" aria-label="変更予定の営業曜日">
+            {% for day in future_days %}<div class="fo-weekday {% if day.is_open %}fo-weekday--open{% else %}fo-weekday--closed{% endif %}"><span>{{ day.label|slice:":1" }}</span><strong>{{ day.value }}</strong></div>{% endfor %}
+          </div>
+          <div class="fo-summary"><span>営業 {{ future_opened_days }}曜日</span><span>休業 {{ future_closed_days }}曜日</span></div>
+          <dl class="fo-policy"><dt>祝日の営業</dt><dd>{{ future_version.get_holiday_policy_display }}</dd></dl>
+          {% if can_manage_operation_settings %}
+            <div class="fo-action-row">
+              <button class="fo-button fo-button--secondary" type="button" data-open-dialog="operation-dialog-edit_future">設定を編集</button>
+              <button class="fo-button fo-button--secondary" type="button" data-open-dialog="operation-dialog-change_future_date">適用日を変更</button>
+              <button class="fo-button fo-button--danger-outline" type="button" data-open-dialog="operation-dialog-retract_future">変更予定を取り下げ</button>
+            </div>
+          {% endif %}
+        {% elif future_version_count > 1 %}
+          <p class="fo-message fo-message--error" role="alert">登録済みの変更予定が複数あります。安全のため、変更操作は表示していません。管理者に確認してください。</p>
+          <ul class="fo-version-list">{% for version in future_versions %}<li>{{ version.effective_date|date:"Y年n月j日" }}から適用予定</li>{% endfor %}</ul>
+        {% else %}
+          <div class="fo-empty-state"><strong>変更予定はありません</strong><p>次回から変更する場合は、適用日と新しい営業曜日を登録します。</p></div>
+        {% endif %}
+        {% if not can_manage_operation_settings %}<p class="fo-help">変更操作は施設管理者またはシステム管理者に限られます。</p>{% endif %}
+      </article>
+    </section>
+
+    <section class="fo-card fo-holiday-card" aria-labelledby="holiday-title">
+      <div class="fo-card__heading">
+        <div><p class="fo-eyebrow">国民の祝日・休日</p><h2 id="holiday-title">祝日データの確認状況</h2></div>
+        {% if can_view_holidays %}<button class="fo-button fo-button--secondary" type="button" data-open-dialog="holiday-dialog">祝日データ管理</button>{% endif %}
+      </div>
+      <p class="fo-help">公式データとの差分と影響を確認してから更新します。未公開年の祝日は推測登録しません。</p>
+      {% if holiday_years %}
+        <div class="fo-table-wrap"><table class="fo-table"><thead><tr><th scope="col">対象年</th><th scope="col">確認状況</th><th scope="col">登録件数</th><th scope="col">最終確認日時</th></tr></thead><tbody>
+        {% for year, detail_count in holiday_years %}<tr><td>{{ year.target_year }}年</td><td><span class="fo-status {% if year.confirmation_status == '確認済み' %}fo-status--current{% else %}fo-status--warning{% endif %}">{{ year.get_confirmation_status_display }}</span></td><td>{{ detail_count }}件</td><td>{{ year.last_confirmed_at|date:"Y年n月j日 H:i"|default:"未確認" }}</td></tr>{% endfor %}
+        </tbody></table></div>
+      {% else %}<p class="fo-empty-inline">祝日データはまだ登録されていません。</p>{% endif %}
+    </section>
+
+    {% if history_versions %}
+      <details class="fo-history">
+        <summary>設定履歴を見る <span>{{ history_versions|length }}件</span></summary>
+        <div class="fo-table-wrap"><table class="fo-table"><thead><tr><th scope="col">適用開始日</th><th scope="col">状態</th><th scope="col">営業曜日</th><th scope="col">祝日の営業</th></tr></thead><tbody>
+          {% for version in history_versions %}<tr><td>{{ version.effective_date|date:"Y年n月j日" }}</td><td>{{ version.get_version_status_display }}</td><td>月 {{ version.get_monday_display }}・火 {{ version.get_tuesday_display }}・水 {{ version.get_wednesday_display }}・木 {{ version.get_thursday_display }}・金 {{ version.get_friday_display }}・土 {{ version.get_saturday_display }}・日 {{ version.get_sunday_display }}</td><td>{{ version.get_holiday_policy_display }}</td></tr>{% endfor %}
+        </tbody></table></div>
+      </details>
+    {% endif %}
+
+    {% if can_view_operation_history %}<p class="fo-history-link"><a href="{% url 'operation-history-list' %}?target_entity=No.38">変更・操作履歴を見る</a></p>{% endif %}
+  </main>
+
+  {% if can_manage_operation_settings and form and not has_registered_versions %}
+    <dialog class="fo-dialog" id="initial-registration-dialog" aria-labelledby="initial-registration-title" data-discard-on-close="true"{% if form.errors %} data-auto-open="true"{% endif %}>
+      <div class="fo-dialog__header"><h2 id="initial-registration-title">初回登録</h2><button class="fo-dialog__close" type="button" aria-label="閉じる" data-close-dialog>×</button></div>
+      <form method="post" class="fo-dialog__form">{% csrf_token %}
+        <div class="fo-dialog__body">
+          <p class="fo-help">初回適用日、7曜日、祝日営業区分を入力してください。登録確定後に公式祝日CSVの取得を試行します。取得に失敗しても営業設定の登録は維持されます。</p>
+          <label class="fo-field"><span>{{ form.effective_date.label }}</span>{{ form.effective_date }}{{ form.effective_date.errors }}</label>
+          <fieldset class="fo-weekday-field"><legend>基本営業曜日</legend><div class="fo-weekday-inputs">
+            <fieldset class="fo-day-input"><legend>月</legend><label for="initial-monday-open"><input id="initial-monday-open" type="radio" name="monday" value="営業" data-reset-checked="false" {% if form.monday.value == '営業' %}checked{% endif %} required>営業</label><label for="initial-monday-closed"><input id="initial-monday-closed" type="radio" name="monday" value="休業" data-reset-checked="false" {% if form.monday.value == '休業' %}checked{% endif %} required>休業</label>{{ form.monday.errors }}</fieldset>
+            <fieldset class="fo-day-input"><legend>火</legend><label for="initial-tuesday-open"><input id="initial-tuesday-open" type="radio" name="tuesday" value="営業" data-reset-checked="false" {% if form.tuesday.value == '営業' %}checked{% endif %} required>営業</label><label for="initial-tuesday-closed"><input id="initial-tuesday-closed" type="radio" name="tuesday" value="休業" data-reset-checked="false" {% if form.tuesday.value == '休業' %}checked{% endif %} required>休業</label>{{ form.tuesday.errors }}</fieldset>
+            <fieldset class="fo-day-input"><legend>水</legend><label for="initial-wednesday-open"><input id="initial-wednesday-open" type="radio" name="wednesday" value="営業" data-reset-checked="false" {% if form.wednesday.value == '営業' %}checked{% endif %} required>営業</label><label for="initial-wednesday-closed"><input id="initial-wednesday-closed" type="radio" name="wednesday" value="休業" data-reset-checked="false" {% if form.wednesday.value == '休業' %}checked{% endif %} required>休業</label>{{ form.wednesday.errors }}</fieldset>
+            <fieldset class="fo-day-input"><legend>木</legend><label for="initial-thursday-open"><input id="initial-thursday-open" type="radio" name="thursday" value="営業" data-reset-checked="false" {% if form.thursday.value == '営業' %}checked{% endif %} required>営業</label><label for="initial-thursday-closed"><input id="initial-thursday-closed" type="radio" name="thursday" value="休業" data-reset-checked="false" {% if form.thursday.value == '休業' %}checked{% endif %} required>休業</label>{{ form.thursday.errors }}</fieldset>
+            <fieldset class="fo-day-input"><legend>金</legend><label for="initial-friday-open"><input id="initial-friday-open" type="radio" name="friday" value="営業" data-reset-checked="false" {% if form.friday.value == '営業' %}checked{% endif %} required>営業</label><label for="initial-friday-closed"><input id="initial-friday-closed" type="radio" name="friday" value="休業" data-reset-checked="false" {% if form.friday.value == '休業' %}checked{% endif %} required>休業</label>{{ form.friday.errors }}</fieldset>
+            <fieldset class="fo-day-input"><legend>土</legend><label for="initial-saturday-open"><input id="initial-saturday-open" type="radio" name="saturday" value="営業" data-reset-checked="false" {% if form.saturday.value == '営業' %}checked{% endif %} required>営業</label><label for="initial-saturday-closed"><input id="initial-saturday-closed" type="radio" name="saturday" value="休業" data-reset-checked="false" {% if form.saturday.value == '休業' %}checked{% endif %} required>休業</label>{{ form.saturday.errors }}</fieldset>
+            <fieldset class="fo-day-input"><legend>日</legend><label for="initial-sunday-open"><input id="initial-sunday-open" type="radio" name="sunday" value="営業" data-reset-checked="false" {% if form.sunday.value == '営業' %}checked{% endif %} required>営業</label><label for="initial-sunday-closed"><input id="initial-sunday-closed" type="radio" name="sunday" value="休業" data-reset-checked="false" {% if form.sunday.value == '休業' %}checked{% endif %} required>休業</label>{{ form.sunday.errors }}</fieldset>
+          </div></fieldset>
+          <label class="fo-field"><span>{{ form.holiday_policy.label }}</span>{{ form.holiday_policy }}{{ form.holiday_policy.errors }}</label>
+          <label class="fo-confirm"><input type="checkbox" name="confirm" value="yes" data-reset-checked="false" required {% if form.confirm.value %}checked{% endif %}><span>入力した初回設定内容を確認しました</span></label>{{ form.confirm.errors }}
+        </div>
+        <div class="fo-dialog__footer"><button class="fo-button fo-button--secondary" type="button" data-close-dialog>キャンセル</button><button class="fo-button fo-button--primary" type="submit">初回設定を登録</button></div>
+      </form>
+    </dialog>
+  {% endif %}
+
+  {% if can_manage_operation_settings %}
+    {% for item in operation_actions %}
+      <dialog class="fo-dialog" id="operation-dialog-{{ item.key }}" aria-labelledby="operation-title-{{ item.key }}" data-discard-on-close="true"{% if item.auto_open %} data-auto-open="true"{% endif %}>
+        <div class="fo-dialog__header"><h2 id="operation-title-{{ item.key }}">{% if item.key == 'create' %}営業曜日・定休日を変更{% else %}{{ item.title }}{% endif %}</h2><button class="fo-dialog__close" type="button" aria-label="閉じる" data-close-dialog>×</button></div>
+        <form method="post" class="fo-dialog__form">{% csrf_token %}
+          <input type="hidden" name="operation_action" value="preview"><input type="hidden" name="action" value="{{ item.key }}" data-reset-value="{{ item.key }}"><input type="hidden" name="version_id" value="{{ item.version_id|default_if_none:'' }}" data-reset-value="{{ item.reset_values.version_id|default_if_none:'' }}">
+          <div class="fo-dialog__body">
+            {{ item.form.non_field_errors }}{{ item.action_errors }}
+            {% if item.key == 'edit_future' or item.key == 'change_future_date' or item.key == 'retract_future' %}<p class="fo-help fo-target-version">対象：{{ future_version.effective_date|date:"Y年n月j日" }}から適用予定の設定</p>{% endif %}
+            {% if item.show_date %}
+              {% if item.key == 'correct_today' %}<p class="fo-field"><span>適用日</span><strong>{{ today|date:"Y年n月j日" }}（本日固定）</strong></p><input type="hidden" name="effective_date" value="{{ today|date:'Y-m-d' }}" data-reset-value="{{ item.reset_values.effective_date }}">
+              {% else %}<label class="fo-field"><span>適用開始日</span><input type="date" name="effective_date" value="{{ item.effective_date_value|default_if_none:'' }}" data-reset-value="{{ item.reset_values.effective_date }}" {% if item.key == 'create' or item.key == 'change_future_date' %}required{% endif %}>{{ item.effective_date_errors }}</label>{% endif %}
+            {% endif %}
+            {% if item.show_weekdays %}
+              <fieldset class="fo-weekday-field"><legend>基本営業曜日</legend><div class="fo-weekday-inputs">
+                {% for day in item.weekdays %}<fieldset class="fo-day-input"><legend>{{ day.label|slice:":1" }}</legend><label for="{{ item.key }}-{{ day.name }}-open"><input id="{{ item.key }}-{{ day.name }}-open" type="radio" name="{{ day.name }}" value="営業" data-reset-checked="{% if day.reset_value == '営業' %}true{% else %}false{% endif %}" {% if day.value == '営業' %}checked{% endif %} required>営業</label><label for="{{ item.key }}-{{ day.name }}-closed"><input id="{{ item.key }}-{{ day.name }}-closed" type="radio" name="{{ day.name }}" value="休業" data-reset-checked="{% if day.reset_value == '休業' %}true{% else %}false{% endif %}" {% if day.value == '休業' %}checked{% endif %} required>休業</label>{{ day.errors }}</fieldset>{% endfor %}
+              </div></fieldset>
+              <label class="fo-field"><span>祝日営業区分</span><select name="holiday_policy" data-reset-value="{{ item.reset_values.holiday_policy }}" required>{% for value,label in item.holiday_policy_choices %}<option value="{{ value }}" data-reset-selected="{% if item.reset_values.holiday_policy == value %}true{% else %}false{% endif %}" {% if item.holiday_policy_value == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select>{{ item.holiday_policy_errors }}</label>
+            {% endif %}
+            {% if item.show_reason %}<label class="fo-field"><span>操作理由{% if item.key == 'correct_today' %}（必須）{% else %}（任意）{% endif %}</span><textarea name="reason" maxlength="300" data-reset-value="" {% if item.key == 'correct_today' %}required{% endif %}>{{ item.reason_value|default_if_none:'' }}</textarea>{{ item.reason_errors }}</label>{% endif %}
+            {% if item.key == 'correct_today' %}<p class="fo-message fo-message--warning">当日の設定を訂正できるか、既存記録や施設カレンダーとの整合をプレビューで確認します。</p>{% endif %}
+          </div>
+          <div class="fo-dialog__footer"><button class="fo-button fo-button--secondary" type="button" data-close-dialog>キャンセル</button><button class="fo-button fo-button--primary" type="submit">{{ item.confirm_label }}</button></div>
+        </form>
+      </dialog>
+    {% endfor %}
+  {% endif %}
+
+  {% if operation_preview %}
+    <dialog class="fo-dialog fo-dialog--preview" id="operation-preview-dialog" aria-labelledby="operation-preview-title" data-auto-open="true" data-cancel-preview="true">
+      <div class="fo-dialog__header"><h2 id="operation-preview-title">{{ operation_preview_action_label }}｜変更内容と影響の確認</h2><button class="fo-dialog__close" type="button" aria-label="閉じる" data-close-dialog>×</button></div>
+      <div class="fo-dialog__body">
+        <p class="fo-help">対象版と適用開始日、変更前後の設定、既存予定への影響を確認してください。設定変更だけで既存予定・実績は自動変更しません。</p>
+        <div class="fo-preview-comparison">
+          <section class="fo-preview-card" aria-labelledby="fo-before-title"><h3 id="fo-before-title">変更前</h3>
+            {% for row in operation_preview_display.before %}<article class="fo-preview-version"><h4 class="{% if row.date_changed %}is-changed{% endif %}">適用開始日：{{ row.effective_date }}</h4><p class="fo-preview-status {% if row.status_changed %}is-changed{% endif %}">設定の状態：{{ row.status }}</p>
+              <ul class="fo-preview-weekdays">{% for day in row.weekdays %}<li class="{% if day.changed %}is-changed{% endif %}"><span>{{ day.label }}</span><strong>{{ day.value }}</strong></li>{% endfor %}</ul><p class="fo-preview-day-count">営業 {{ row.open_count }}曜日・休業 {{ row.closed_count }}曜日</p>
+              <p class="fo-preview-policy {% if row.holiday_policy_changed %}is-changed{% endif %}">祝日営業区分：{{ row.holiday_policy }}</p></article>
+            {% empty %}<p class="fo-empty-inline">登録済みの設定はありません。</p>{% endfor %}
+          </section>
+          <section class="fo-preview-card" aria-labelledby="fo-after-title"><h3 id="fo-after-title">変更後</h3>
+            {% for row in operation_preview_display.after %}<article class="fo-preview-version"><h4 class="{% if row.date_changed %}is-changed{% endif %}">適用開始日：{{ row.effective_date }}</h4><p class="fo-preview-status {% if row.status_changed %}is-changed{% endif %}">設定の状態：{{ row.status }}</p>
+              <ul class="fo-preview-weekdays">{% for day in row.weekdays %}<li class="{% if day.changed %}is-changed{% endif %}"><span>{{ day.label }}</span><strong>{{ day.value }}</strong></li>{% endfor %}</ul><p class="fo-preview-day-count">営業 {{ row.open_count }}曜日・休業 {{ row.closed_count }}曜日</p>
+              <p class="fo-preview-policy {% if row.holiday_policy_changed %}is-changed{% endif %}">祝日営業区分：{{ row.holiday_policy }}</p></article>
+            {% endfor %}
+          </section>
+        </div>
+        {% if operation_preview_display.schedule %}<section class="fo-preview-schedule" aria-labelledby="fo-schedule-title"><h3 id="fo-schedule-title">適用スケジュール</h3><ul>{% for item in operation_preview_display.schedule %}<li><strong>{{ item.label }}：</strong>{{ item.value }}</li>{% endfor %}</ul></section>{% endif %}
+        <section class="fo-preview-changes" aria-labelledby="fo-changes-title"><h3 id="fo-changes-title">変更箇所</h3>{% if operation_preview_display.changes %}<ul>{% for change in operation_preview_display.changes %}<li>{{ change }}</li>{% endfor %}</ul>{% else %}<p>変更箇所はありません（影響確認のみ）。</p>{% endif %}</section>
+        {% if operation_preview.no31_warnings %}<h3>臨時営業・休業日設定への影響</h3><ul class="fo-warning-list">{% for item in operation_preview.no31_warnings %}<li>{{ item.date }} {{ item.day_type }}：{{ item.reason }}（自動変更・削除しません）</li>{% endfor %}</ul>{% endif %}
+        <h3>既存予定への影響</h3>{% if operation_preview.schedule_warnings %}<ul class="fo-warning-list">{% for item in operation_preview.schedule_warnings %}<li>{{ item.date }}：{{ item.before }} → {{ item.after }}{% if item.visit %}／利用予定あり{% endif %}{% if item.bath %}／入浴予定あり{% endif %}（予定・実績は自動変更・削除しません）</li>{% endfor %}</ul>{% else %}<p>対象範囲内で営業状態が変わる既存予定はありません。</p>{% endif %}
+        {% if operation_preview.blockers %}<div class="fo-message fo-message--error" role="alert"><strong>この内容では確定できません</strong><ul>{% for item in operation_preview.blockers %}<li>{{ item }}</li>{% endfor %}</ul></div>{% endif %}
+      </div>
+      <form method="post" class="fo-dialog__form">{% csrf_token %}<input type="hidden" name="operation_action" value="confirm"><input type="hidden" name="operation_preview_token" value="{{ operation_preview_token }}">
+        <div class="fo-dialog__footer fo-preview-footer"><label class="fo-confirm"><input type="checkbox" name="confirm_operation" value="yes" data-confirm-enable required><span>変更前後と影響を確認し、この内容で確定します</span></label><div class="fo-action-row"><button class="fo-button fo-button--secondary" type="button" data-return-dialog="operation-dialog-{{ operation_preview.action }}">戻って修正</button><button class="fo-button fo-button--primary" type="submit" data-confirm-button data-confirm-allowed="{% if operation_preview.blockers %}false{% else %}true{% endif %}" disabled>確認して確定</button></div></div>
+      </form>
+    </dialog>
+  {% endif %}
+
+  <dialog class="fo-dialog" id="holiday-dialog" aria-labelledby="holiday-dialog-title"{% if holiday_preview or holiday_error %} data-auto-open="true"{% endif %}>
+    <div class="fo-dialog__header"><h2 id="holiday-dialog-title">祝日データ管理</h2><button class="fo-dialog__close" type="button" aria-label="閉じる" data-close-dialog>×</button></div>
+    <div class="fo-dialog__body">
+      {% if holiday_error %}<p class="fo-message fo-message--error" role="alert">{{ holiday_error }}</p>{% endif %}
+      {% if holiday_years %}<div class="fo-table-wrap"><table class="fo-table"><thead><tr><th>対象年</th><th>確認状況</th><th>登録件数</th><th>最終確認日時</th></tr></thead><tbody>{% for year, detail_count in holiday_years %}<tr><td>{{ year.target_year }}年</td><td>{{ year.get_confirmation_status_display }}</td><td>{{ detail_count }}件</td><td>{{ year.last_confirmed_at|date:"Y年n月j日 H:i"|default:"未確認" }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="fo-empty-inline">祝日データはまだ登録されていません。</p>{% endif %}
+      <ul class="fo-help-list"><li>公式データとの差分・影響を確認してから更新します。</li><li>施設運営設定、臨時営業・休業日、予定、実績は自動変更しません。</li><li>未公開年の祝日は推測登録しません。</li></ul>
+      {% if holiday_preview %}<h3>公式データとの差分</h3><p>対象年：{{ holiday_preview.published_years|join:", " }}</p><ul class="fo-summary-list"><li>追加 {{ holiday_preview.counts.追加 }}件</li><li>変更 {{ holiday_preview.counts.変更 }}件</li><li>削除 {{ holiday_preview.counts.削除 }}件</li></ul>
+        {% if holiday_preview.changes %}<div class="fo-table-wrap"><table class="fo-table"><thead><tr><th>日付</th><th>操作</th><th>変更前</th><th>変更後</th></tr></thead><tbody>{% for change in holiday_preview.changes %}<tr><td>{{ change.date }}</td><td>{{ change.action }}</td><td>{{ change.old_name|default:"—" }}</td><td>{{ change.new_name|default:"—" }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p>当日・過去日を除き、保存対象の差分はありません。対象年の確認日時は更新されます。</p>{% endif %}
+        {% if holiday_preview.no31_warnings %}<h3>臨時営業・休業日設定への影響</h3><ul class="fo-warning-list">{% for warning in holiday_preview.no31_warnings %}<li>{{ warning.date }}：{{ warning.day_type }} {{ warning.name_reason }}（自動変更・削除しません）</li>{% endfor %}</ul>{% endif %}
+        {% if holiday_preview.schedule_warnings %}<h3>既存予定への影響</h3><ul class="fo-warning-list">{% for warning in holiday_preview.schedule_warnings %}<li>{{ warning.date }}：{% if warning.visit_plan %}利用予定変更あり {% endif %}{% if warning.bath_plan %}入浴予定あり{% endif %}（予定・実績は自動変更しません）</li>{% endfor %}</ul>{% endif %}
+      {% endif %}
+    </div>
+    {% if can_manage_holidays %}<div class="fo-dialog__footer fo-dialog__footer--stack">
+      {% if holiday_preview %}<form method="post">{% csrf_token %}<input type="hidden" name="holiday_action" value="confirm"><input type="hidden" name="preview_token" value="{{ preview_token }}"><label class="fo-confirm"><input type="checkbox" name="confirm_import" value="yes" required><span>差分と影響を確認し、この内容で確定します</span></label><div class="fo-action-row fo-holiday-actions"><button class="fo-button fo-button--secondary" type="button" data-close-dialog>閉じる</button><button class="fo-button fo-button--primary" type="submit">確認して確定</button></div></form>
+      {% else %}<form method="post">{% csrf_token %}<input type="hidden" name="holiday_action" value="preview"><div class="fo-action-row fo-holiday-actions"><button class="fo-button fo-button--secondary" type="button" data-close-dialog>閉じる</button><button class="fo-button fo-button--primary" type="submit">公式データを取得して差分確認</button></div></form>{% endif %}
+    </div>{% else %}<div class="fo-dialog__footer"><button class="fo-button fo-button--secondary" type="button" data-close-dialog>閉じる</button></div>{% endif %}
+  </dialog>
+
+  {% if can_manage_operation_settings %}<form method="post" id="operation-preview-cancel-form" hidden>{% csrf_token %}<input type="hidden" name="operation_action" value="cancel_preview"></form>{% endif %}
+  <script src="{% static 'core/facility-operation-experience.js' %}?v=1.3" defer></script>
+</body>
+</html>

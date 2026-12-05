@@ -2745,9 +2745,13 @@ def facility_operation_settings(request):
         version_status=FacilityOperationVersion.VersionStatus.REGISTERED
     ).order_by("-effective_date", "-pk").first()
     action = request.POST.get("operation_action")
-    if action in {"preview", "confirm"}:
+    if action in {"preview", "confirm", "cancel_preview"}:
         if not _can(request, "FACILITY_OPERATION_SETTING", "manage"):
             raise PermissionDenied("施設営業設定を変更する権限がありません。")
+        if action == "cancel_preview":
+            request.session.pop("operation_change_token", None)
+            request.session.pop("operation_change_values", None)
+            return redirect("facility-operation-settings")
         from core.services.facility_operations import FacilityOperationError
         if action == "preview":
             operation_form = FacilityOperationChangeForm(request.POST)
@@ -3049,33 +3053,272 @@ def _public_defaults_preview(before, after, preview_id):
     }
 
 
+def _facility_operation_preview_display(plan):
+    weekday_labels = (
+        ("monday", "月曜日"), ("tuesday", "火曜日"), ("wednesday", "水曜日"),
+        ("thursday", "木曜日"), ("friday", "金曜日"), ("saturday", "土曜日"),
+        ("sunday", "日曜日"),
+    )
+    before_by_id = {row["id"]: row for row in plan["before"]}
+    after_by_id = {row["id"]: row for row in plan["after"]}
+    status_labels = dict(FacilityOperationVersion.VersionStatus.choices)
+    changed_fields = {}
+    changes = []
+    field_labels = (("effective_date", "適用開始日"), ("version_status", "設定の状態"),
+                    *((name, label) for name, label in weekday_labels),
+                    ("holiday_policy", "祝日営業区分"))
+    pairs = {version_id: version_id for version_id in set(before_by_id) & set(after_by_id)}
+    action = plan.get("action")
+    new_rows = [row for row in plan["after"] if row["id"] not in before_by_id]
+    if action in {"create", "correct_today"} and new_rows:
+        target_date = plan.get("values", {}).get("effective_date", "")
+        prior_versions = [
+            row for row in plan["before"]
+            if row["version_status"] == FacilityOperationVersion.VersionStatus.REGISTERED
+            and row["effective_date"] <= target_date
+        ]
+        if prior_versions:
+            prior = max(prior_versions, key=lambda row: (row["effective_date"], row["id"] or 0))
+            pairs[new_rows[-1]["id"]] = prior["id"]
+    elif action == "change_future_date" and new_rows:
+        prior_id = plan.get("values", {}).get("version_id")
+        if prior_id in before_by_id:
+            pairs[new_rows[-1]["id"]] = prior_id
+
+    paired_before_ids = set()
+    paired_after_ids = set()
+    for after_id, before_id in pairs.items():
+        before = before_by_id.get(before_id)
+        after = after_by_id.get(after_id)
+        if before is None or after is None:
+            continue
+        paired_before_ids.add(before_id)
+        paired_after_ids.add(after_id)
+        fields = set()
+        for field, label in field_labels:
+            old_value, new_value = before.get(field), after.get(field)
+            if old_value == new_value:
+                continue
+            fields.add(field)
+            if field == "version_status":
+                old_value = status_labels.get(old_value, old_value)
+                new_value = status_labels.get(new_value, new_value)
+            changes.append(f"{label}：{old_value} → {new_value}")
+        changed_fields[before_id] = changed_fields.get(before_id, set()) | fields
+        changed_fields[after_id] = changed_fields.get(after_id, set()) | fields
+
+    for version_id, row in before_by_id.items():
+        if version_id not in paired_before_ids:
+            changed_fields[version_id] = set()
+            if version_id not in after_by_id:
+                changes.append(f"適用開始日 {row['effective_date']} の設定版を一覧から除外します。")
+    for version_id, row in after_by_id.items():
+        if version_id not in paired_after_ids:
+            changed_fields[version_id] = set(field for field, _label in field_labels)
+            if version_id not in before_by_id:
+                changes.append(f"適用開始日 {row['effective_date']} の設定版を追加します。")
+
+    def display_rows(rows):
+        result = []
+        for row in rows:
+            changed = changed_fields.get(row["id"], set())
+            result.append({
+                "effective_date": row["effective_date"],
+                "status": status_labels.get(row["version_status"], row["version_status"]),
+                "date_changed": "effective_date" in changed,
+                "status_changed": "version_status" in changed,
+                "holiday_policy": row["holiday_policy"],
+                "holiday_policy_changed": "holiday_policy" in changed,
+                "open_count": sum(row[name] == FacilityOperationVersion.DayValue.OPEN for name, _label in weekday_labels),
+                "closed_count": sum(row[name] == FacilityOperationVersion.DayValue.CLOSED for name, _label in weekday_labels),
+                "weekdays": [{
+                    "label": label,
+                    "value": row[name],
+                    "changed": name in changed,
+                } for name, label in weekday_labels],
+            })
+        return result
+
+    before_rows = plan["before"]
+    after_rows = plan["after"]
+    schedule = []
+    if action == "create" and new_rows:
+        target_date = plan.get("values", {}).get("effective_date", "")
+        prior_versions = [
+            row for row in plan["before"]
+            if row["version_status"] == FacilityOperationVersion.VersionStatus.REGISTERED
+            and row["effective_date"] <= target_date
+        ]
+        if prior_versions:
+            prior = max(prior_versions, key=lambda row: (row["effective_date"], row["id"] or 0))
+            proposal = new_rows[-1]
+            before_rows = [prior]
+            after_rows = [proposal]
+            current_start = date.fromisoformat(prior["effective_date"])
+            proposal_start = date.fromisoformat(proposal["effective_date"])
+            proposal_start_label = f"{proposal_start.year}年{proposal_start.month}月{proposal_start.day}日"
+            current_start_label = f"{current_start.year}年{current_start.month}月{current_start.day}日"
+            current_end = proposal_start - timedelta(days=1)
+            current_end_label = f"{current_end.year}年{current_end.month}月{current_end.day}日"
+            schedule = [
+                {"label": f"{current_start_label}から{current_end_label}まで", "value": "現在の設定"},
+                {"label": f"{proposal_start_label}以降", "value": "新しい設定"},
+            ]
+
+    return {
+        "before": display_rows(before_rows),
+        "after": display_rows(after_rows),
+        "schedule": schedule,
+        "changes": changes,
+    }
+
+
 def _render_facility_operation_settings(request, current, *, form=None, holiday_preview=None,
                                         preview_token="", holiday_error="", operation_form=None,
                                         operation_preview=None, operation_preview_token=""):
+    today = timezone.localdate()
     years = HolidayYear.objects.order_by("target_year")
-    if operation_form is None:
-        effective_today = timezone.localdate()
-        applicable = FacilityOperationVersion.objects.filter(
-            version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
-            effective_date__lte=effective_today,
-        ).order_by("-effective_date", "-pk").first()
-        initial_operation = {"action": "create", "effective_date": effective_today + timedelta(days=1)}
-        if applicable:
-            initial_operation.update({
-                field: getattr(applicable, field)
-                for field in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "holiday_policy")
-            })
-        operation_form = FacilityOperationChangeForm(initial=initial_operation)
+    operation_versions = list(FacilityOperationVersion.objects.order_by("effective_date", "pk"))
+    registered_versions = [
+        version for version in operation_versions
+        if version.version_status == FacilityOperationVersion.VersionStatus.REGISTERED
+    ]
+    applicable_versions = [version for version in registered_versions if version.effective_date <= today]
+    future_versions = [version for version in registered_versions if version.effective_date > today]
+    current_version = max(applicable_versions, key=lambda version: (version.effective_date, version.pk)) if applicable_versions else None
+    future_version = future_versions[0] if len(future_versions) == 1 else None
+    active_operation_action = ""
+    if operation_form is not None:
+        source = operation_form.data if operation_form.is_bound else operation_form.initial
+        active_operation_action = source.get("action", "") if source else ""
+
+    base_values = {}
+    if current_version:
+        base_values.update({
+            field: getattr(current_version, field)
+            for field in (*FacilityOperationChangeForm.WEEKDAY_FIELDS, "holiday_policy")
+        })
+    actions = (
+        {"key": "create", "title": "変更予定を登録", "show_date": True, "show_weekdays": True,
+         "show_reason": True, "confirm_label": "変更内容と影響を確認", "initial": {"effective_date": today + timedelta(days=1), **base_values}},
+        {"key": "edit_future", "title": "設定を編集", "show_date": False, "show_weekdays": True,
+         "show_reason": True, "confirm_label": "変更内容と影響を確認", "initial": dict(base_values)},
+        {"key": "change_future_date", "title": "適用日を変更", "show_date": True, "show_weekdays": False,
+         "show_reason": True, "confirm_label": "変更内容と影響を確認", "initial": {}},
+        {"key": "retract_future", "title": "変更予定を取り下げ", "show_date": False, "show_weekdays": False,
+         "show_reason": True, "confirm_label": "変更内容と影響を確認", "initial": {}},
+        {"key": "correct_today", "title": "当日の誤登録を訂正", "show_date": True, "show_weekdays": True,
+         "show_reason": True, "confirm_label": "訂正内容と影響を確認", "initial": {"effective_date": today, **base_values}},
+    )
+    operation_actions = []
+    weekday_labels = (
+        ("monday", "月曜日"), ("tuesday", "火曜日"), ("wednesday", "水曜日"),
+        ("thursday", "木曜日"), ("friday", "金曜日"), ("saturday", "土曜日"),
+        ("sunday", "日曜日"),
+    )
+    reset_base_values = {
+        field: getattr(current_version, field)
+        for field in (*FacilityOperationChangeForm.WEEKDAY_FIELDS, "holiday_policy")
+    } if current_version else {}
+    reset_future_values = {
+        field: getattr(future_version, field)
+        for field in (*FacilityOperationChangeForm.WEEKDAY_FIELDS, "holiday_policy")
+    } if future_version else reset_base_values
+    for spec in actions:
+        action_key = spec["key"]
+        initial = {"action": action_key, **spec["initial"]}
+        if action_key == "edit_future" and future_version:
+            initial.update(reset_future_values)
+        if action_key in {"edit_future", "change_future_date", "retract_future"} and future_version:
+            initial["version_id"] = future_version.pk
+        reset_values = {"effective_date": "", "reason": "", **reset_base_values}
+        if action_key == "create":
+            reset_values.update(reset_base_values)
+            reset_values["effective_date"] = (today + timedelta(days=1)).isoformat()
+        elif action_key == "edit_future":
+            reset_values.update(reset_future_values)
+        elif action_key == "change_future_date":
+            reset_values.update({"version_id": future_version.pk if future_version else ""})
+        elif action_key == "retract_future":
+            reset_values.update({"version_id": future_version.pk if future_version else ""})
+        elif action_key == "correct_today":
+            reset_values.update(reset_base_values)
+            reset_values["effective_date"] = today.isoformat()
+        active_form = operation_form if active_operation_action == action_key else None
+        action_form = active_form or FacilityOperationChangeForm(initial=initial)
+        operation_actions.append({
+            **spec,
+            "reset_values": reset_values,
+            "form": action_form,
+            "version_id": action_form["version_id"].value(),
+            "effective_date_value": action_form["effective_date"].value(),
+            "effective_date_errors": action_form["effective_date"].errors,
+            "reason_value": action_form["reason"].value(),
+            "reason_errors": action_form["reason"].errors,
+            "action_errors": action_form["action"].errors,
+            "weekdays": [
+                {"name": name, "label": label, "value": action_form[name].value(),
+                 "reset_value": reset_values.get(name, ""),
+                 "errors": action_form[name].errors}
+                for name, label in weekday_labels
+            ],
+            "holiday_policy_value": action_form["holiday_policy"].value(),
+            "holiday_policy_errors": action_form["holiday_policy"].errors,
+            "holiday_policy_choices": list(action_form.fields["holiday_policy"].choices),
+            "auto_open": active_operation_action == action_key and operation_preview is None,
+        })
+
+    current_days = [
+        {"label": label, "value": getattr(current_version, name), "is_open": getattr(current_version, name) == FacilityOperationVersion.DayValue.OPEN}
+        for name, label in weekday_labels
+    ] if current_version else []
+    future_days = [
+        {"label": label, "value": getattr(future_version, name), "is_open": getattr(future_version, name) == FacilityOperationVersion.DayValue.OPEN}
+        for name, label in weekday_labels
+    ] if future_version else []
+    excluded_history_ids = {version.pk for version in ([current_version] + future_versions) if version}
+    history_versions = [version for version in operation_versions if version.pk not in excluded_history_ids]
+    opened_days = sum(1 for day in current_days if day["is_open"])
+    closed_days = len(current_days) - opened_days
+    future_opened_days = sum(1 for day in future_days if day["is_open"])
+    future_closed_days = len(future_days) - future_opened_days
+
+    if form is None and not registered_versions:
+        form = FacilityOperationInitialForm()
+    if form is not None and not registered_versions:
+        reset_initial_form = FacilityOperationInitialForm()
+        for name in ("effective_date", "holiday_policy"):
+            form.fields[name].widget.attrs["data-reset-value"] = reset_initial_form[name].value() or ""
     return render(request, "core/facility_operation_settings.html", {
         "current": current,
-        "operation_versions": FacilityOperationVersion.objects.order_by("effective_date", "pk"),
+        "today": today,
+        "current_version": current_version,
+        "current_days": current_days,
+        "current_opened_days": opened_days,
+        "current_closed_days": closed_days,
+        "future_version": future_version,
+        "future_versions": future_versions,
+        "future_days": future_days,
+        "future_opened_days": future_opened_days,
+        "future_closed_days": future_closed_days,
+        "has_registered_versions": bool(registered_versions),
+        "future_version_count": len(future_versions),
+        "can_correct_today": bool(current_version and current_version.effective_date == today),
+        "history_versions": history_versions,
+        "operation_versions": operation_versions,
+        "operation_actions": operation_actions,
+        "active_operation_action": active_operation_action,
         "can_manage_operation_settings": _can(request, "FACILITY_OPERATION_SETTING", "manage"),
         "can_view_holidays": _can(request, "FACILITY_OPERATION_SETTING", "view"),
         "operation_form": operation_form,
         "operation_preview": operation_preview,
+        "operation_preview_display": _facility_operation_preview_display(operation_preview) if operation_preview else None,
         "operation_preview_token": operation_preview_token,
+        "operation_preview_action_label": dict(FacilityOperationChangeForm.ACTIONS).get(
+            operation_preview["action"], "設定変更"
+        ) if operation_preview else "",
         "operation_notice": request.session.pop("operation_change_notice", ""),
-        "form": form if form is not None else (FacilityOperationInitialForm() if current is None else None),
+        "form": form,
         "holiday_years": [(year, year.details.count()) for year in years],
         "can_manage_holidays": _can(request, "FACILITY_OPERATION_SETTING", "manage"),
         "holiday_notice": request.session.pop("holiday_import_notice", ""),

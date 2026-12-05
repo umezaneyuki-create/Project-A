@@ -9,6 +9,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
@@ -14378,7 +14379,7 @@ class HolidayImportServiceTests(TestCase):
                 "/staff/settings/facility-operation/", {"holiday_action": "preview"}
             )
             self.assertEqual(preview.status_code, 200)
-            self.assertContains(preview, "公式CSVとの差分確認")
+            self.assertContains(preview, "公式データとの差分")
             self.assertContains(preview, "2026-11-13")
             self.assertContains(preview, "name=\"confirm_import\"")
             token = self.client.session["holiday_import_preview_token"]
@@ -14852,14 +14853,16 @@ class FacilityDayIntegrationTests(TestCase):
         }
         preview = self.client.post("/staff/settings/facility-operation/", post)
         self.assertEqual(preview.status_code, 200)
-        self.assertContains(preview, "No.38設定変更を確定")
+        self.assertContains(preview, "変更前後と影響を確認し、この内容で確定します")
+        self.assertContains(preview, "確認して確定")
         token = preview.context["operation_preview_token"]
         unconfirmed = self.client.post("/staff/settings/facility-operation/", {
             "operation_action": "confirm", "operation_preview_token": token,
         })
         self.assertEqual(unconfirmed.status_code, 200)
         self.assertContains(unconfirmed, "変更内容を確認し、確定に同意してください")
-        self.assertContains(unconfirmed, "No.38設定変更を確定")
+        self.assertContains(unconfirmed, "変更前後と影響を確認し、この内容で確定します")
+        self.assertContains(unconfirmed, "確認して確定")
         token = unconfirmed.context["operation_preview_token"]
         confirmed = self.client.post("/staff/settings/facility-operation/", {
             "operation_action": "confirm", "operation_preview_token": token, "confirm_operation": "yes",
@@ -14893,5 +14896,424 @@ class FacilityDayIntegrationTests(TestCase):
         response = self.client.get("/staff/settings/facility-operation/")
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "祝日データ管理")
-        self.assertContains(response, "設定版の変更は施設管理者")
+        self.assertContains(response, "変更操作は施設管理者またはシステム管理者に限られます")
         self.assertNotContains(response, "変更内容と影響を確認")
+        self.assertNotContains(response, 'name="holiday_action"')
+        self.assertNotContains(response, "公式データを取得して差分確認")
+
+
+class FacilityOperationExperienceUITests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.role = PermissionRole.objects.create(
+            role_name="A41画面改善管理者",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        cls.admin = SystemUser.objects.create_user(
+            login_identifier="PA-A41TEST00001",
+            password="A41-Visual-Test-Password-1",
+            permission_role=cls.role,
+            full_name="A41画面改善テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=cls.role,
+            business_function="FACILITY_OPERATION_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.ALLOW,
+        )
+        FunctionPermission.objects.create(
+            permission_role=cls.role,
+            business_function="OPERATION_HISTORY_VIEW",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            edit_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+        )
+
+    def setUp(self):
+        self.today = django_timezone.localdate()
+        self.client.force_login(self.admin)
+
+    @staticmethod
+    def create_version(effective_date, *, weekdays=None, holiday_policy="原則休業", status="登録済み"):
+        values = weekdays or {name: "営業" for name in (
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        )}
+        return FacilityOperationVersion.objects.create(
+            effective_date=effective_date,
+            holiday_policy=holiday_policy,
+            version_status=status,
+            **values,
+        )
+
+    def get_page(self):
+        return self.client.get("/staff/settings/facility-operation/")
+
+    def test_a41_t01_current_and_future_versions_are_presented_in_separate_cards(self):
+        self.create_version(self.today - timedelta(days=30))
+        future = self.create_version(self.today + timedelta(days=10), weekdays={
+            name: "休業" if name in {"saturday", "sunday"} else "営業"
+            for name in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+        }, holiday_policy="原則営業")
+
+        response = self.get_page()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "基本営業曜日・定休日の設定")
+        self.assertContains(response, "現在適用中の設定・参照のみ")
+        self.assertContains(response, "変更予定の営業設定")
+        self.assertNotContains(response, 'data-open-dialog="operation-dialog-correct_today"')
+        self.assertEqual(response.context["current_version"].effective_date, self.today - timedelta(days=30))
+        self.assertEqual(response.context["future_version"].pk, future.pk)
+        self.assertEqual(response.context["future_version"].holiday_policy, "原則営業")
+
+    def test_a41_t02_no_future_version_shows_registration_entry(self):
+        self.create_version(self.today)
+
+        response = self.get_page()
+
+        self.assertContains(response, "変更予定はありません")
+        self.assertContains(response, 'data-open-dialog="operation-dialog-create"')
+        self.assertContains(response, "営業曜日・定休日を変更")
+        self.assertContains(response, '<h2 id="operation-title-create">営業曜日・定休日を変更</h2>', html=True)
+        self.assertNotContains(response, "変更予定を登録")
+        self.assertEqual(response.context["future_version_count"], 0)
+
+    def test_a41_t03_existing_future_version_has_direct_actions_and_suppresses_new_registration(self):
+        self.create_version(self.today - timedelta(days=5))
+        future = self.create_version(self.today + timedelta(days=12))
+
+        response = self.get_page()
+
+        self.assertContains(response, 'data-open-dialog="operation-dialog-edit_future"')
+        self.assertContains(response, 'data-open-dialog="operation-dialog-change_future_date"')
+        self.assertContains(response, 'data-open-dialog="operation-dialog-retract_future"')
+        self.assertNotContains(response, 'data-open-dialog="operation-dialog-create"')
+        self.assertContains(response, f'name="version_id" value="{future.pk}"')
+
+    def test_a41_t04_unregistered_facility_shows_only_the_initial_registration_entry(self):
+        response = self.get_page()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "初回登録")
+        self.assertContains(response, 'id="initial-registration-dialog"')
+        self.assertContains(response, "現在の営業設定が未登録です")
+        self.assertFalse(response.context["has_registered_versions"])
+        self.assertIsNone(response.context["current_version"])
+
+    def test_a41_t05_weekday_order_and_submitted_values_match_named_weekdays(self):
+        weekdays = {
+            "monday": "休業", "tuesday": "営業", "wednesday": "休業", "thursday": "営業",
+            "friday": "営業", "saturday": "休業", "sunday": "営業",
+        }
+        self.create_version(self.today, weekdays=weekdays)
+
+        response = self.get_page()
+
+        self.assertEqual(
+            [(day["label"], day["value"]) for day in response.context["current_days"]],
+            [("月曜日", "休業"), ("火曜日", "営業"), ("水曜日", "休業"), ("木曜日", "営業"),
+             ("金曜日", "営業"), ("土曜日", "休業"), ("日曜日", "営業")],
+        )
+        self.assertContains(response, 'aria-label="月曜日:休業"')
+        self.assertContains(response, 'name="monday" value="営業"')
+        self.assertContains(response, 'name="sunday" value="休業"')
+
+    def test_a41_t06_future_version_id_is_hidden_and_not_exposed_as_an_input_label(self):
+        self.create_version(self.today - timedelta(days=1))
+        future = self.create_version(self.today + timedelta(days=8))
+
+        response = self.get_page()
+
+        self.assertContains(response, f'<input type="hidden" name="version_id" value="{future.pk}" data-reset-value="{future.pk}">', html=True)
+        self.assertNotContains(response, "将来版ID")
+        self.assertNotContains(response, "版ID")
+
+    def test_a41_t07_view_only_staff_sees_no_change_controls(self):
+        self.create_version(self.today - timedelta(days=1))
+        self.create_version(self.today + timedelta(days=8))
+        role = PermissionRole.objects.create(
+            role_name="A41画面改善参照者",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        viewer = SystemUser.objects.create_user(
+            login_identifier="PA-A41VIEW00001",
+            password="A41-View-Test-Password-1",
+            permission_role=role,
+            full_name="A41参照テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=role,
+            business_function="FACILITY_OPERATION_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        self.client.force_login(viewer)
+
+        response = self.get_page()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, 'data-open-dialog="operation-dialog-edit_future"')
+        self.assertNotContains(response, 'data-open-dialog="operation-dialog-create"')
+        self.assertNotContains(response, 'name="holiday_action"')
+        self.assertContains(response, "変更操作は施設管理者またはシステム管理者に限られます")
+
+    def test_a41_t08_operations_use_separate_accessible_dialogs_and_existing_fields(self):
+        self.create_version(self.today - timedelta(days=1))
+
+        response = self.get_page()
+
+        for key in ("create", "edit_future", "change_future_date", "retract_future", "correct_today"):
+            self.assertContains(response, f'id="operation-dialog-{key}"')
+        self.assertContains(response, 'aria-labelledby="operation-title-correct_today"')
+        self.assertContains(response, 'name="holiday_policy"')
+        self.assertContains(response, 'name="reason"')
+
+    def test_a41_t09_preview_confirm_and_expired_input_flow_remains_explicit(self):
+        self.create_version(self.today - timedelta(days=2))
+        payload = {
+            "operation_action": "preview", "action": "create",
+            "effective_date": (self.today + timedelta(days=9)).isoformat(),
+            "version_id": "", "reason": "", "holiday_policy": "原則休業",
+            **{name: "営業" for name in (
+                "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+            )},
+        }
+
+        preview = self.client.post("/staff/settings/facility-operation/", payload)
+
+        self.assertEqual(preview.status_code, 200)
+        self.assertContains(preview, 'id="operation-preview-dialog"')
+        self.assertContains(preview, "変更前")
+        self.assertContains(preview, "変更後")
+        self.assertContains(preview, "変更前後と影響を確認し、この内容で確定します")
+        token = preview.context["operation_preview_token"]
+        unconfirmed = self.client.post("/staff/settings/facility-operation/", {
+            "operation_action": "confirm", "operation_preview_token": token,
+        })
+        self.assertEqual(unconfirmed.status_code, 200)
+        self.assertContains(unconfirmed, "変更内容を確認し、確定に同意してください")
+        self.assertEqual(
+            unconfirmed.context["operation_form"]["effective_date"].value(),
+            (self.today + timedelta(days=9)).isoformat(),
+        )
+
+    def test_a41_t10_same_day_correction_has_fixed_date_required_reason_and_existing_blocker_flow(self):
+        self.create_version(self.today)
+
+        response = self.get_page()
+
+        self.assertContains(response, f'name="effective_date" value="{self.today.isoformat()}" data-reset-value="{self.today.isoformat()}"')
+        self.assertContains(response, 'name="reason" maxlength="300" data-reset-value="" required')
+        self.assertContains(response, "当日の誤登録を訂正")
+        self.assertTrue(any(
+            name == "test_today_correction_blocked_by_closed_no31_and_keeps_old_version"
+            for name in dir(FacilityDayIntegrationTests)
+        ))
+
+    def test_a41_t11_future_edit_date_change_and_retraction_use_the_same_target_version(self):
+        self.create_version(self.today - timedelta(days=1))
+        future = self.create_version(self.today + timedelta(days=20))
+
+        response = self.get_page()
+
+        for key in ("edit_future", "change_future_date", "retract_future"):
+            self.assertContains(response, f'id="operation-dialog-{key}"')
+            self.assertContains(response, f'name="version_id" value="{future.pk}"')
+        self.assertEqual(response.context["future_version_count"], 1)
+
+    def test_a41_t12_holiday_management_shows_real_status_values_without_fetch_on_page_load(self):
+        year = HolidayYear.objects.create(
+            target_year=self.today.year,
+            confirmation_status=HolidayYear.ConfirmationStatus.UNCONFIRMED,
+        )
+        HolidayDetail.objects.create(holiday_year=year, target_date=date(self.today.year, 1, 1), holiday_name="元日")
+
+        response = self.get_page()
+
+        self.assertContains(response, 'id="holiday-dialog"')
+        self.assertContains(response, "祝日データ管理")
+        self.assertContains(response, "確認状況")
+        self.assertContains(response, "登録件数")
+        self.assertContains(response, "公式データを取得して差分確認")
+        self.assertEqual(response.context["holiday_years"][0][0].pk, year.pk)
+        self.assertEqual(response.context["holiday_years"][0][1], 1)
+
+    def test_a41_t13_settings_history_is_collapsed_and_operation_history_link_keeps_permission_gate(self):
+        self.create_version(self.today - timedelta(days=60))
+        self.create_version(self.today - timedelta(days=1))
+
+        response = self.get_page()
+
+        self.assertContains(response, '<details class="fo-history">')
+        self.assertContains(response, "設定履歴を見る")
+        self.assertContains(response, "変更・操作履歴を見る")
+        self.assertContains(response, "target_entity=No.38")
+
+    def test_a41_t14_a41_styles_and_cancel_controls_are_scoped_to_this_page(self):
+        response = self.get_page()
+        stylesheet = Path(__file__).parent / "static" / "core" / "facility-operation-experience.css"
+
+        self.assertContains(response, "core/facility-operation-experience.css?v=1.3")
+        self.assertContains(response, "core/facility-operation-experience.js?v=1.3")
+        self.assertTrue(stylesheet.is_file())
+        css = stylesheet.read_text(encoding="utf-8")
+        self.assertIn(".facility-operation", css)
+        self.assertIn(".fo-dialog", css)
+        self.assertIn(".fo-dialog:not([open]) { display: none; }", css)
+        self.assertIn(".fo-dialog[open] { display: flex;", css)
+        self.assertNotIn(".staff-home", css)
+        self.assertContains(response, 'type="button" data-close-dialog')
+
+    def test_a41_t15_modal_keyboard_and_minimum_target_styles_are_present(self):
+        stylesheet = Path(__file__).parent / "static" / "core" / "facility-operation-experience.css"
+        script = Path(__file__).parent / "static" / "core" / "facility-operation-experience.js"
+        css = stylesheet.read_text(encoding="utf-8")
+        js = script.read_text(encoding="utf-8")
+
+        self.assertIn("min-height: 48px", css)
+        self.assertIn("min-height: 50px", css)
+        self.assertIn("flex: 0 1 auto", css)
+        self.assertIn("@media (max-width: 720px)", css)
+        self.assertIn("grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr)", css)
+        self.assertIn("showModal()", js)
+        self.assertIn('dialog.close("cancel")', js)
+        self.assertIn("focus({ preventScroll: true })", js)
+        self.assertIn("returnFocusTargets", js)
+
+    def test_a41_v12_wave_header_and_latest_assets_use_shared_staff_theme(self):
+        response = self.get_page()
+        stylesheet = Path(__file__).parent / "static" / "core" / "facility-operation-experience.css"
+        css = stylesheet.read_text(encoding="utf-8")
+
+        self.assertContains(response, "facility-operation-experience.css?v=1.3")
+        self.assertContains(response, "facility-operation-experience.js?v=1.3")
+        self.assertIn('url("staff-notebook/decor/header-wave-green.svg")', css)
+        self.assertIn("background: #426B57 url(", css)
+        self.assertIn("sunlight-green-page.webp", css)
+
+    def test_a41_v12_cancel_dialog_has_saved_baselines_and_preview_session_cleanup(self):
+        weekdays = {name: "営業" for name in (
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        )}
+        self.create_version(self.today - timedelta(days=5), weekdays=weekdays, holiday_policy="原則休業")
+        response = self.get_page()
+
+        self.assertContains(response, 'id="operation-preview-cancel-form"')
+        self.assertContains(response, 'data-discard-on-close="true"')
+        self.assertContains(response, 'name="saturday" value="営業" data-reset-checked="true"')
+        self.assertContains(response, 'name="saturday" value="休業" data-reset-checked="false"')
+        self.assertContains(response, 'data-reset-value=""')
+        script = Path(__file__).parent / "static" / "core" / "facility-operation-experience.js"
+        self.assertIn("clearPendingPreview", script.read_text(encoding="utf-8"))
+
+    def test_a41_v12_preview_uses_two_full_comparison_cards_and_textual_differences(self):
+        weekdays = {name: "営業" for name in (
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        )}
+        self.create_version(self.today - timedelta(days=30), weekdays=weekdays, holiday_policy="原則休業")
+        payload = {
+            "operation_action": "preview", "action": "create",
+            "effective_date": (self.today + timedelta(days=9)).isoformat(),
+            "version_id": "", "reason": "", "holiday_policy": "原則営業",
+            **{name: "営業" for name in weekdays},
+            "saturday": "休業",
+        }
+
+        response = self.client.post("/staff/settings/facility-operation/", payload)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'class="fo-preview-comparison"')
+        self.assertContains(response, 'class="fo-preview-card"')
+        self.assertContains(response, 'class="fo-preview-weekdays"')
+        self.assertContains(response, "土曜日：営業 → 休業")
+        self.assertContains(response, "祝日営業区分：原則休業 → 原則営業")
+        self.assertContains(response, 'data-return-dialog="operation-dialog-create"')
+        self.assertContains(response, 'name="confirm_operation" value="yes" data-confirm-enable required')
+        self.assertContains(response, 'data-confirm-button data-confirm-allowed="true" disabled')
+        display = response.context["operation_preview_display"]
+        self.assertEqual(len(display["before"]), 1)
+        self.assertEqual(len(display["after"]), 1)
+        self.assertEqual(display["before"][0]["effective_date"], (self.today - timedelta(days=30)).isoformat())
+        self.assertEqual(display["after"][0]["effective_date"], (self.today + timedelta(days=9)).isoformat())
+        self.assertEqual(display["before"][0]["open_count"], 7)
+        self.assertEqual(display["after"][0]["open_count"], 6)
+        self.assertEqual([item["value"] for item in display["schedule"]], ["現在の設定", "新しい設定"])
+        self.assertIn("まで", display["schedule"][0]["label"])
+        self.assertIn("以降", display["schedule"][1]["label"])
+        self.assertContains(response, "適用スケジュール")
+        self.assertContains(response, "営業 7曜日・休業 0曜日")
+        self.assertContains(response, "営業 6曜日・休業 1曜日")
+        self.assertNotContains(response, 'class="fo-table-wrap"><table class="fo-table"><thead><tr><th>適用開始日</th>')
+
+    def test_a41_v13_preview_footer_remains_present_and_disabled_when_blocked(self):
+        self.create_version(self.today, weekdays={name: "営業" for name in (
+            "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        )})
+        payload = {
+            "operation_action": "preview", "action": "correct_today",
+            "effective_date": self.today.isoformat(), "version_id": "", "reason": "訂正確認",
+            "holiday_policy": "原則休業",
+            **{name: "営業" for name in (
+                "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+            )},
+        }
+        with patch("core.services.facility_operations._correct_today_blockers", return_value=["既存の安全条件による確認"]):
+            response = self.client.post("/staff/settings/facility-operation/", payload)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'class="fo-dialog fo-dialog--preview"')
+        self.assertContains(response, 'data-confirm-button data-confirm-allowed="false" disabled')
+        self.assertContains(response, "確認して確定")
+        self.assertContains(response, "既存の安全条件による確認")
+
+    def test_a41_v13_preview_layout_uses_fixed_three_row_dialog_and_confirm_gate(self):
+        stylesheet = Path(__file__).parent / "static" / "core" / "facility-operation-experience.css"
+        script = Path(__file__).parent / "static" / "core" / "facility-operation-experience.js"
+        css = stylesheet.read_text(encoding="utf-8")
+        js = script.read_text(encoding="utf-8")
+
+        self.assertIn(".fo-dialog--preview[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto;", css)
+        self.assertIn(".fo-dialog--preview > .fo-dialog__form { display: contents; }", css)
+        self.assertIn("min-height: 50px", css)
+        self.assertIn("grid-template-columns: minmax(0, 1fr) minmax(0, 1fr)", css)
+        self.assertIn('button.dataset.confirmAllowed !== "false"', js)
+
+    def test_a41_v12_cancelling_preview_clears_session_only_without_changing_saved_versions(self):
+        saved = self.create_version(self.today - timedelta(days=2))
+        before_count = FacilityOperationVersion.objects.count()
+        session = self.client.session
+        session["operation_change_token"] = "pending-token"
+        session["operation_change_values"] = {"action": "create", "reason": "unsaved"}
+        session.save()
+
+        response = self.client.post("/staff/settings/facility-operation/", {
+            "operation_action": "cancel_preview",
+        })
+
+        self.assertRedirects(response, "/staff/settings/facility-operation/")
+        self.assertNotIn("operation_change_token", self.client.session)
+        self.assertNotIn("operation_change_values", self.client.session)
+        self.assertEqual(FacilityOperationVersion.objects.count(), before_count)
+        self.assertTrue(FacilityOperationVersion.objects.filter(pk=saved.pk).exists())
