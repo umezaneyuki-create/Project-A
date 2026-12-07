@@ -19,7 +19,7 @@ from core.models import (
     PermissionRole, SystemLog, SystemSetting, SystemUser,
 )
 from core.services.notebook_automation import (
-    NotebookAutomationError, _claim_run, execute_scheduled_kind, run_due_automation,
+    NotebookAutomationConflict, NotebookAutomationError, _claim_run, execute_scheduled_kind, run_due_automation,
     save_schedule, schedule_display, schedule_for_day,
 )
 from core.services.notebook_ai import _generate_notebook_draft_for_system_automation
@@ -436,9 +436,11 @@ class NotebookAutomationTests(TransactionTestCase):
             "notebook_automation_action": "preview", "generate_time": "07:45", "publish_time": "16:15",
         })
         self.assertEqual(preview.status_code, 200)
-        self.assertContains(preview, "変更内容の確認")
+        self.assertContains(preview, "自動処理時刻の変更確認")
+        preview_id = client.session["notebook_automation_preview"]["preview_id"]
         saved = client.post(reverse("notebook-public-settings"), {
             "notebook_automation_action": "confirm", "confirm_change": "on",
+            "notebook_automation_preview_id": preview_id,
         })
         self.assertRedirects(saved, reverse("notebook-public-settings"))
         setting = SystemSetting.objects.get(setting_code="NOTEBOOK_AUTOMATION_TIMES")
@@ -448,17 +450,127 @@ class NotebookAutomationTests(TransactionTestCase):
         history = OperationHistory.objects.get(target_entity="No.32", target_record_id=str(setting.pk))
         self.assertEqual(history.actor_id, self.staff.pk)
 
+    def test_u13_schedule_preview_conflict_preserves_input_and_requires_fresh_confirmation(self):
+        client = self._staff_client()
+        first_preview = client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "preview", "generate_time": "07:30", "publish_time": "16:30",
+        })
+        preview_id = client.session["notebook_automation_preview"]["preview_id"]
+        self._save("08:15", "17:15")
+        histories_before_stale_submit = OperationHistory.objects.filter(target_entity="No.32").count()
+
+        stale = client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "confirm", "confirm_change": "on",
+            "notebook_automation_preview_id": preview_id,
+        })
+        self.assertEqual(stale.status_code, 200)
+        self.assertContains(stale, "確認後に自動処理時刻の設定が変更されています")
+        self.assertIsNone(client.session.get("notebook_automation_preview"))
+        self.assertContains(stale, 'value="07:30"')
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), histories_before_stale_submit)
+        self.assertEqual(json.loads(SystemSetting.objects.get(setting_code="NOTEBOOK_AUTOMATION_TIMES").setting_value)
+                         ["pending"]["generate"], "08:15")
+
+        refreshed = client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "preview", "generate_time": "07:30", "publish_time": "16:30",
+        })
+        fresh_id = client.session["notebook_automation_preview"]["preview_id"]
+        saved = client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "confirm", "confirm_change": "on",
+            "notebook_automation_preview_id": fresh_id,
+        })
+        self.assertEqual(saved.status_code, 302)
+        self.assertEqual(json.loads(SystemSetting.objects.get(setting_code="NOTEBOOK_AUTOMATION_TIMES").setting_value)
+                         ["pending"]["generate"], "07:30")
+        self.assertGreater(len(first_preview.content), 0)
+        self.assertGreater(len(refreshed.content), 0)
+
+    def test_u14_invalid_time_confirmation_keeps_both_time_inputs(self):
+        response = self._staff_client().post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "preview", "generate_time": "17:00", "publish_time": "16:00",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "自動公開時刻はAI下書き生成時刻より後にしてください")
+        self.assertContains(response, 'value="17:00"')
+        self.assertContains(response, 'value="16:00"')
+
+    def test_u15_automation_preview_cancel_keeps_values_and_creates_no_history(self):
+        client = self._staff_client()
+        client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "preview", "generate_time": "07:15", "publish_time": "16:45",
+        })
+        preview_id = client.session["notebook_automation_preview"]["preview_id"]
+        cancelled = client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "cancel", "notebook_automation_preview_id": preview_id,
+        }, follow=True)
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertContains(cancelled, 'value="07:15"')
+        self.assertContains(cancelled, 'value="16:45"')
+        self.assertIsNone(client.session.get("notebook_automation_preview"))
+        self.assertFalse(SystemSetting.objects.filter(setting_code="NOTEBOOK_AUTOMATION_TIMES").exists())
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_u16_schedule_confirmation_requires_matching_session_actor_and_id(self):
+        client = self._staff_client()
+        client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "preview", "generate_time": "07:15", "publish_time": "16:45",
+        })
+        rejected = client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "confirm", "notebook_automation_preview_id": "wrong",
+            "confirm_change": "on",
+        })
+        self.assertEqual(rejected.status_code, 200)
+        self.assertContains(rejected, "確認情報が失効しました")
+        self.assertIsNone(client.session.get("notebook_automation_preview"))
+        self.assertFalse(SystemSetting.objects.filter(setting_code="NOTEBOOK_AUTOMATION_TIMES").exists())
+
+    def test_u17_save_schedule_rejects_changed_effective_date_before_audit_or_write(self):
+        before = schedule_display()
+        history_before = OperationHistory.objects.filter(target_entity="No.32").count()
+        with self.assertRaises(NotebookAutomationConflict):
+            save_schedule(
+                self.request, generate="07:15", publish="16:45",
+                expected_state=before,
+                expected_effective_date=self.today.isoformat(),
+            )
+        self.assertFalse(SystemSetting.objects.filter(setting_code="NOTEBOOK_AUTOMATION_TIMES").exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), history_before)
+
+    def test_u18_schedule_state_change_including_active_flag_is_a_conflict(self):
+        client = self._staff_client()
+        client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "preview", "generate_time": "07:15", "publish_time": "16:45",
+        })
+        preview_id = client.session["notebook_automation_preview"]["preview_id"]
+        setting = SystemSetting.objects.create(
+            setting_code="NOTEBOOK_AUTOMATION_TIMES", setting_name="自動処理時刻",
+            setting_category="連絡帳自動処理",
+            setting_value=json.dumps({"version": 1, "current": None, "pending": None}),
+            value_type="JSON", is_active=False,
+        )
+        stale = client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "confirm", "confirm_change": "on",
+            "notebook_automation_preview_id": preview_id,
+        })
+        self.assertEqual(stale.status_code, 200)
+        self.assertContains(stale, "確認後に自動処理時刻の設定が変更されています")
+        self.assertFalse(OperationHistory.objects.filter(
+            target_entity="No.32", target_record_id=str(setting.pk),
+        ).exists())
+        setting.refresh_from_db()
+        self.assertFalse(setting.is_active)
+
     def test_u09_public_defaults_section_fails_closed_when_settings_are_missing(self):
         response = self._staff_client().get(reverse("notebook-public-settings"))
         html = response.content.decode()
-        match = re.search(r'<section id="daytime-record-public-defaults">(.*?)</section>', html, re.S)
+        match = re.search(r'<section\b[^>]*\bid="daytime-record-public-defaults"[^>]*>(.*?)</section>', html, re.S)
         self.assertIsNotNone(match)
         section = match.group(1)
         self.assertIn("日中記録の公開初期値", section)
-        self.assertIn("No.32", section)
-        self.assertEqual(section.count("<th>No."), 8)
+        self.assertIn("No.32公開初期値が未登録", section)
+        self.assertNotIn("No.18", section)
         self.assertFalse(SystemSetting.objects.exists())
-        for control in ("<form", "<input", "<button", "<select", "<textarea"):
+        for control in ("<form", "<input", "<button", "<select", "<textarea", 'type="radio"'):
             self.assertNotIn(control, section)
 
     def test_u10_legacy_facility_url_rejects_notebook_schedule_post(self):

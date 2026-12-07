@@ -126,6 +126,7 @@ from core.services.notebooks import (
 )
 from core.services.record_publication_defaults import (
     PUBLICATION_DEFAULTS_DISPLAY_ROWS,
+    PUBLICATION_DEFAULTS_FORM_FIELDS,
     PublicationDefaultsError,
     read_publication_defaults,
     requires_ai_reference_confirmation,
@@ -2893,140 +2894,244 @@ def facility_operation_settings(request):
     return _render_facility_operation_settings(request, current, form=form if current is None else None)
 
 
+_A42_SESSION_DRAFTS = "notebook_public_settings_drafts"
+_A42_PUBLIC_FIELDS = tuple(PUBLICATION_DEFAULTS_FORM_FIELDS)
+_A42_TIME_FIELDS = ("generate_time", "publish_time")
+
+
+def _a42_set_draft(request, section, values):
+    drafts = request.session.get(_A42_SESSION_DRAFTS)
+    drafts = dict(drafts) if isinstance(drafts, dict) else {}
+    drafts[section] = dict(values)
+    request.session[_A42_SESSION_DRAFTS] = drafts
+
+
+def _a42_clear_draft(request, section):
+    drafts = request.session.get(_A42_SESSION_DRAFTS)
+    if not isinstance(drafts, dict):
+        return
+    drafts = dict(drafts)
+    drafts.pop(section, None)
+    if drafts:
+        request.session[_A42_SESSION_DRAFTS] = drafts
+    else:
+        request.session.pop(_A42_SESSION_DRAFTS, None)
+
+
+def _a42_capture_sibling_draft(request, section):
+    """Persist only the other section's unsaved input; never include it in a save."""
+    if section == "automation":
+        names = {field: f"preserve_automation_{field}" for field in _A42_TIME_FIELDS}
+        if not all(name in request.POST for name in names.values()):
+            return
+        values = {field: request.POST.get(name, "")[:16] for field, name in names.items()}
+        _a42_set_draft(request, "automation", values)
+    else:
+        names = {field: f"preserve_public_{field}" for field in _A42_PUBLIC_FIELDS}
+        if not all(name in request.POST for name in names.values()):
+            return
+        values = {field: request.POST.get(name, "") for field, name in names.items()}
+        if all(value in {"非公開", "公開"} for value in values.values()):
+            _a42_set_draft(request, "public_defaults", values)
+
+
 @require_http_methods(["GET", "POST"])
 def notebook_public_settings(request):
-    from core.services.notebook_automation import NotebookAutomationError, save_schedule, schedule_display
+    from core.services.notebook_automation import (
+        NotebookAutomationConflict, NotebookAutomationError, save_schedule, schedule_display,
+    )
 
+    automation_values_key = "notebook_automation_values"
+    automation_preview_key = "notebook_automation_preview"
+    defaults_preview_key = "notebook_public_defaults_preview"
     if request.method == "GET":
         _require_screen_permission(request, "NOTEBOOK_SYSTEM_SETTING", "view")
+        # A confirmation is valid only for the POST response that created it.
+        request.session.pop(automation_preview_key, None)
+        request.session.pop(defaults_preview_key, None)
         return _render_notebook_public_settings(request)
 
     if not _can(request, "NOTEBOOK_SYSTEM_SETTING", "manage"):
         raise PermissionDenied("連絡帳・公開設定を変更する権限がありません。")
 
-    defaults_session_key = "notebook_public_defaults_preview"
     action = request.POST.get("public_defaults_action")
-    if action == "preview":
-        try:
-            before = read_publication_defaults()
-        except PublicationDefaultsError as exc:
-            return _render_notebook_public_settings(request, public_defaults_error=str(exc), can_manage=True)
-        defaults_form = NotebookPublicDefaultsForm(request.POST)
-        if not defaults_form.is_valid():
+    if action:
+        _a42_capture_sibling_draft(request, "automation")
+        preview = request.session.get(defaults_preview_key)
+        if action == "preview":
+            request.session.pop(defaults_preview_key, None)
+            defaults_form = NotebookPublicDefaultsForm(request.POST)
+            submitted_values = {
+                field: request.POST.get(field, "") for field in _A42_PUBLIC_FIELDS
+            }
+            if all(value in {"非公開", "公開"} for value in submitted_values.values()):
+                _a42_set_draft(request, "public_defaults", submitted_values)
+            try:
+                before = read_publication_defaults()
+            except PublicationDefaultsError as exc:
+                return _render_notebook_public_settings(
+                    request, public_defaults_form=defaults_form,
+                    public_defaults_error=str(exc), can_manage=True,
+                )
+            if not defaults_form.is_valid():
+                return _render_notebook_public_settings(
+                    request, public_defaults_form=defaults_form, can_manage=True,
+                )
+            after = dict(defaults_form.cleaned_data)
+            requires_ai = requires_ai_reference_confirmation(before, after)
+            preview_id = uuid.uuid4().hex
+            preview = {
+                "preview_id": preview_id, "actor_id": request.user.pk,
+                "before": before, "after": after,
+            }
+            request.session[defaults_preview_key] = preview
             return _render_notebook_public_settings(
-                request, public_defaults_form=defaults_form, can_manage=True,
+                request,
+                public_defaults_form=defaults_form,
+                public_defaults_preview=_public_defaults_preview(before, after, preview_id),
+                public_defaults_confirm_form=NotebookPublicDefaultsConfirmForm(
+                    requires_ai_reference=requires_ai,
+                ),
+                can_manage=True,
             )
-        after = dict(defaults_form.cleaned_data)
-        requires_ai = requires_ai_reference_confirmation(before, after)
-        preview_id = uuid.uuid4().hex
-        request.session[defaults_session_key] = {
-            "preview_id": preview_id,
-            "actor_id": request.user.pk,
-            "before": before,
-            "after": after,
-        }
-        return _render_notebook_public_settings(
-            request,
-            public_defaults_form=defaults_form,
-            public_defaults_preview=_public_defaults_preview(before, after, preview_id),
-            public_defaults_confirm_form=NotebookPublicDefaultsConfirmForm(
-                requires_ai_reference=requires_ai,
-            ),
-            can_manage=True,
-        )
 
-    if action == "confirm":
-        preview = request.session.get(defaults_session_key)
-        submitted_preview_id = request.POST.get("public_defaults_preview_id", "")
-        if (not isinstance(preview, dict)
-                or preview.get("actor_id") != request.user.pk
-                or not submitted_preview_id
-                or submitted_preview_id != preview.get("preview_id")):
-            return _render_notebook_public_settings(
-                request, error="公開初期値の確認情報が失効しました。設定を再確認してください。",
-                can_manage=True,
-            )
-        before = preview.get("before")
-        after = preview.get("after")
-        requires_ai = (isinstance(before, dict) and isinstance(after, dict)
-                       and requires_ai_reference_confirmation(before, after))
-        confirm_form = NotebookPublicDefaultsConfirmForm(
-            request.POST, requires_ai_reference=requires_ai,
-        )
-        if not confirm_form.is_valid():
-            return _render_notebook_public_settings(
-                request,
-                public_defaults_preview=_public_defaults_preview(before, after, submitted_preview_id),
-                public_defaults_confirm_form=confirm_form,
-                can_manage=True,
-            )
-        try:
-            result = save_publication_defaults(
-                request,
-                expected_values=before,
-                values=after,
-                confirm_ai_reference=confirm_form.cleaned_data.get("confirm_ai_reference", False),
-            )
-        except PublicationDefaultsError as exc:
-            return _render_notebook_public_settings(
-                request,
-                error=str(exc),
-                public_defaults_preview=_public_defaults_preview(before, after, submitted_preview_id),
-                public_defaults_confirm_form=confirm_form,
-                can_manage=True,
-            )
-        request.session.pop(defaults_session_key, None)
-        request.session["public_defaults_notice"] = (
-            f"公開初期値を保存しました（変更{result['changed']}項目）。"
-        )
-        return redirect("notebook-public-settings")
+        if action == "cancel":
+            if isinstance(preview, dict) and isinstance(preview.get("after"), dict):
+                _a42_set_draft(request, "public_defaults", preview["after"])
+            request.session.pop(defaults_preview_key, None)
+            return redirect("notebook-public-settings")
 
-    if action is not None:
+        if action == "confirm":
+            submitted_preview_id = request.POST.get("public_defaults_preview_id", "")
+            if (not isinstance(preview, dict)
+                    or preview.get("actor_id") != request.user.pk
+                    or not submitted_preview_id
+                    or submitted_preview_id != preview.get("preview_id")):
+                request.session.pop(defaults_preview_key, None)
+                return _render_notebook_public_settings(
+                    request, error="公開初期値の確認情報が失効しました。入力を保持しました。最新値を確認してやり直してください。",
+                    can_manage=True,
+                )
+            before, after = preview.get("before"), preview.get("after")
+            requires_ai = (isinstance(before, dict) and isinstance(after, dict)
+                           and requires_ai_reference_confirmation(before, after))
+            confirm_form = NotebookPublicDefaultsConfirmForm(
+                request.POST, requires_ai_reference=requires_ai,
+            )
+            if not confirm_form.is_valid():
+                return _render_notebook_public_settings(
+                    request,
+                    public_defaults_preview=_public_defaults_preview(before, after, submitted_preview_id),
+                    public_defaults_confirm_form=confirm_form,
+                    can_manage=True,
+                )
+            try:
+                result = save_publication_defaults(
+                    request,
+                    expected_values=before,
+                    values=after,
+                    confirm_ai_reference=confirm_form.cleaned_data.get("confirm_ai_reference", False),
+                )
+            except PublicationDefaultsError as exc:
+                # A failed confirmation is never reused; the draft remains available for a new preview.
+                request.session.pop(defaults_preview_key, None)
+                return _render_notebook_public_settings(
+                    request, error=str(exc), can_manage=True,
+                )
+            request.session.pop(defaults_preview_key, None)
+            _a42_clear_draft(request, "public_defaults")
+            request.session["public_defaults_notice"] = (
+                f"公開初期値を保存しました（変更{result['changed']}項目）。"
+            )
+            return redirect("notebook-public-settings")
+
+        request.session.pop(defaults_preview_key, None)
         return _render_notebook_public_settings(
             request, error="公開初期値の操作を確認してください。", can_manage=True,
         )
 
     action = request.POST.get("notebook_automation_action")
-    if action == "preview":
-        form = NotebookAutomationScheduleForm(request.POST)
-        if form.is_valid():
+    if action:
+        _a42_capture_sibling_draft(request, "public_defaults")
+        values = request.session.get(automation_values_key)
+        if action == "preview":
+            request.session.pop(automation_preview_key, None)
+            form = NotebookAutomationScheduleForm(request.POST)
+            submitted_values = {field: request.POST.get(field, "")[:16] for field in _A42_TIME_FIELDS}
+            _a42_set_draft(request, "automation", submitted_values)
+            if not form.is_valid():
+                return _render_notebook_public_settings(request, form=form, can_manage=True)
             values = {
                 "generate_time": form.cleaned_data["generate_time"].strftime("%H:%M"),
                 "publish_time": form.cleaned_data["publish_time"].strftime("%H:%M"),
             }
+            before = schedule_display()
+            preview_id = uuid.uuid4().hex
             preview = {
-                "effective_date": timezone.localdate() + timedelta(days=1),
-                "before": schedule_display(),
+                "preview_id": preview_id,
+                "actor_id": request.user.pk,
+                "effective_date": (timezone.localdate() + timedelta(days=1)).isoformat(),
+                "before": before,
                 "after": {"generate": values["generate_time"], "publish": values["publish_time"]},
+                "comparison": before.get("pending") or before.get("today"),
+                "comparison_label": (
+                    "翌日適用予定値" if before.get("pending") else
+                    "本日適用中の値" if before.get("today") else "未設定"
+                ),
             }
-            request.session["notebook_automation_values"] = values
-            request.session["notebook_automation_preview"] = preview["effective_date"].isoformat()
+            request.session[automation_values_key] = values
+            request.session[automation_preview_key] = preview
             return _render_notebook_public_settings(
                 request, form=form, preview=preview, can_manage=True,
             )
-        return _render_notebook_public_settings(request, form=form, can_manage=True)
 
-    if action == "confirm":
-        values = request.session.get("notebook_automation_values") or {}
-        expected_date = request.session.get("notebook_automation_preview")
-        confirm_form = NotebookAutomationConfirmForm(request.POST)
-        if not values or expected_date != (timezone.localdate() + timedelta(days=1)).isoformat():
-            return _render_notebook_public_settings(
-                request, error="確認情報の有効期限が切れました。時刻を再入力してください。",
-                can_manage=True,
-            )
-        if not confirm_form.is_valid():
-            return _render_notebook_public_settings(
-                request, error="変更内容と翌日適用を確認してください。", can_manage=True,
-            )
-        try:
-            save_schedule(request, generate=values["generate_time"], publish=values["publish_time"])
-        except NotebookAutomationError as exc:
-            return _render_notebook_public_settings(request, error=str(exc), can_manage=True)
-        request.session.pop("notebook_automation_values", None)
-        request.session.pop("notebook_automation_preview", None)
-        request.session["notebook_automation_notice"] = "連絡帳自動処理時刻を翌日適用として保存しました。"
-        return redirect("notebook-public-settings")
+        preview = request.session.get(automation_preview_key)
+        if action == "cancel":
+            request.session.pop(automation_preview_key, None)
+            return redirect("notebook-public-settings")
+
+        if action == "confirm":
+            submitted_preview_id = request.POST.get("notebook_automation_preview_id", "")
+            expected_date = timezone.localdate() + timedelta(days=1)
+            if (not isinstance(values, dict)
+                    or set(values) != set(_A42_TIME_FIELDS)
+                    or not isinstance(preview, dict)
+                    or preview.get("actor_id") != request.user.pk
+                    or preview.get("effective_date") != expected_date.isoformat()
+                    or not submitted_preview_id
+                    or submitted_preview_id != preview.get("preview_id")):
+                request.session.pop(automation_preview_key, None)
+                return _render_notebook_public_settings(
+                    request, error="確認情報が失効しました。入力を保持しました。最新の設定を確認してやり直してください。",
+                    can_manage=True,
+                )
+            confirm_form = NotebookAutomationConfirmForm(request.POST)
+            if not confirm_form.is_valid():
+                return _render_notebook_public_settings(
+                    request, error="変更内容と適用日を確認してください。",
+                    preview=preview, automation_confirm_form=confirm_form, can_manage=True,
+                )
+            try:
+                save_schedule(
+                    request, generate=values["generate_time"], publish=values["publish_time"],
+                    expected_state=preview.get("before"),
+                    expected_effective_date=preview.get("effective_date"),
+                )
+            except NotebookAutomationConflict as exc:
+                request.session.pop(automation_preview_key, None)
+                return _render_notebook_public_settings(
+                    request, error=str(exc), can_manage=True,
+                )
+            except NotebookAutomationError as exc:
+                request.session.pop(automation_preview_key, None)
+                return _render_notebook_public_settings(
+                    request, error=str(exc), can_manage=True,
+                )
+            request.session.pop(automation_values_key, None)
+            request.session.pop(automation_preview_key, None)
+            _a42_clear_draft(request, "automation")
+            request.session["notebook_automation_notice"] = "連絡帳自動処理時刻を翌日適用として保存しました。"
+            return redirect("notebook-public-settings")
 
     return _render_notebook_public_settings(
         request, error="設定操作を確認してください。", can_manage=True,
@@ -3036,19 +3141,23 @@ def notebook_public_settings(request):
 def _public_defaults_preview(before, after, preview_id):
     rows = []
     if not isinstance(before, dict) or not isinstance(after, dict):
-        return {"rows": rows, "preview_id": preview_id, "requires_ai_reference": False}
+        return {"rows": rows, "preview_id": preview_id, "requires_ai_reference": False, "changed_count": 0}
     for entity, target, field, editable in PUBLICATION_DEFAULTS_DISPLAY_ROWS:
-        rows.append({
-            "entity": entity,
-            "target": target,
-            "before": "非公開" if field is None else before.get(field, ""),
-            "after": "非公開" if field is None else after.get(field, ""),
-            "editable": editable,
-            "changed": editable and before.get(field) != after.get(field),
-        })
+        changed = editable and before.get(field) != after.get(field)
+        if changed:
+            rows.append({
+                "entity": entity.replace("No.16 ", "").replace("No.18 ", "")
+                             .replace("No.19 ", "").replace("No.20 ", "")
+                             .replace("No.22 ", "").replace("No.23 ", ""),
+                "target": target,
+                "before": before.get(field, ""),
+                "after": after.get(field, ""),
+                "changed": True,
+            })
     return {
         "rows": rows,
         "preview_id": preview_id,
+        "changed_count": len(rows),
         "requires_ai_reference": requires_ai_reference_confirmation(before, after),
     }
 
@@ -3331,18 +3440,34 @@ def _render_facility_operation_settings(request, current, *, form=None, holiday_
 
 def _render_notebook_public_settings(
     request, *, form=None, preview=None, error="", can_manage=None,
+    automation_confirm_form=None,
     public_defaults_form=None, public_defaults_preview=None,
     public_defaults_confirm_form=None, public_defaults_error="",
 ):
     from core.services.notebook_automation import latest_automation_results, schedule_display
 
     schedule = schedule_display()
+    if schedule.get("pending"):
+        pending = dict(schedule["pending"])
+        effective_date = date.fromisoformat(pending["effective_date"])
+        pending["effective_date_label"] = (
+            f"{effective_date.year}年{effective_date.month}月{effective_date.day}日"
+        )
+        schedule = {**schedule, "pending": pending}
+    if isinstance(preview, dict) and preview.get("effective_date"):
+        preview = {
+            **preview,
+            "effective_date_label": _a42_date_label(preview["effective_date"]),
+        }
     can_manage = _can(request, "NOTEBOOK_SYSTEM_SETTING", "manage") if can_manage is None else can_manage
     if form is None and can_manage:
-        initial = schedule.get("pending") or schedule.get("today") or {}
+        drafts = request.session.get(_A42_SESSION_DRAFTS)
+        automation_draft = drafts.get("automation") if isinstance(drafts, dict) else None
+        initial = automation_draft or request.session.get("notebook_automation_values")
+        initial = initial if isinstance(initial, dict) else (schedule.get("pending") or schedule.get("today") or {})
         form = NotebookAutomationScheduleForm(initial={
-            "generate_time": initial.get("generate", ""),
-            "publish_time": initial.get("publish", ""),
+            "generate_time": initial.get("generate_time", initial.get("generate", "")),
+            "publish_time": initial.get("publish_time", initial.get("publish", "")),
         })
     public_defaults = {}
     if not public_defaults_error:
@@ -3351,12 +3476,19 @@ def _render_notebook_public_settings(
         except PublicationDefaultsError as exc:
             public_defaults_error = str(exc)
     if public_defaults_form is None and can_manage and not public_defaults_error:
-        public_defaults_form = NotebookPublicDefaultsForm(initial=public_defaults)
+        drafts = request.session.get(_A42_SESSION_DRAFTS)
+        public_draft = drafts.get("public_defaults") if isinstance(drafts, dict) else None
+        public_defaults_form = NotebookPublicDefaultsForm(
+            initial=public_draft if isinstance(public_draft, dict) else public_defaults,
+        )
     public_default_rows = []
     for entity, target, field, editable in PUBLICATION_DEFAULTS_DISPLAY_ROWS:
         bound_field = public_defaults_form[field] if public_defaults_form is not None and field else None
         public_default_rows.append({
             "entity": entity,
+            "display_entity": entity.replace("No.16 ", "").replace("No.18 ", "")
+                                   .replace("No.19 ", "").replace("No.20 ", "")
+                                   .replace("No.22 ", "").replace("No.23 ", ""),
             "target": target,
             "field": field,
             "value": "非公開" if field is None else public_defaults.get(field, ""),
@@ -3367,6 +3499,7 @@ def _render_notebook_public_settings(
         "schedule": schedule,
         "form": form,
         "preview": preview,
+        "automation_confirm_form": automation_confirm_form or NotebookAutomationConfirmForm(),
         "error": error,
         "notice": request.session.pop("notebook_automation_notice", ""),
         "public_defaults_notice": request.session.pop("public_defaults_notice", ""),
@@ -3380,6 +3513,14 @@ def _render_notebook_public_settings(
         "results": latest_automation_results(),
         "can_view_operation_history": _can(request, "OPERATION_HISTORY_VIEW", "view"),
     })
+
+
+def _a42_date_label(value):
+    try:
+        target = date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return value
+    return f"{target.year}年{target.month}月{target.day}日"
 
 
 @require_http_methods(["GET", "POST"])

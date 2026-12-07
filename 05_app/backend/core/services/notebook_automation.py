@@ -26,6 +26,10 @@ class NotebookAutomationError(Exception):
     """Automation schedule or processing could not be completed safely."""
 
 
+class NotebookAutomationConflict(NotebookAutomationError):
+    """The schedule changed after the user reviewed the confirmation preview."""
+
+
 def _lock(lock_id):
     if connection.vendor != "postgresql":
         raise NotebookAutomationError("自動処理の排他制御にPostgreSQLが必要です。")
@@ -90,12 +94,20 @@ def schedule_for_day(target_date):
 def schedule_display(today=None):
     today = today or timezone.now().astimezone(JST).date()
     setting = SystemSetting.objects.filter(setting_code=SETTING_CODE, is_active=True).first()
+    return _schedule_state(setting, today)
+
+
+def _schedule_state(setting, today):
+    """Return the user-visible effective and pending state for one setting row."""
     if setting is None:
-        return {"today": None, "pending": None, "configured": False}
+        return {"today": None, "pending": None, "configured": False, "exists": False, "active": False}
     try:
         value = _decode(setting.setting_value)
     except NotebookAutomationError as exc:
-        return {"today": None, "pending": None, "configured": False, "error": str(exc)}
+        return {
+            "today": None, "pending": None, "configured": False,
+            "exists": True, "active": setting.is_active, "error": str(exc),
+        }
     pending = value["pending"]
     if pending and date.fromisoformat(pending["effective_date"]) <= today:
         active = {"generate": pending["generate"], "publish": pending["publish"]}
@@ -106,10 +118,12 @@ def schedule_display(today=None):
         "today": active,
         "pending": pending,
         "configured": bool(active or pending),
+        "exists": True,
+        "active": setting.is_active,
     }
 
 
-def save_schedule(request, *, generate, publish):
+def save_schedule(request, *, generate, publish, expected_state=None, expected_effective_date=None):
     if not has_staff_permission(request, "NOTEBOOK_SYSTEM_SETTING", "manage"):
         raise NotebookAutomationError("連絡帳自動処理設定の管理権限がありません。")
     _valid_times(generate, publish)
@@ -117,12 +131,21 @@ def save_schedule(request, *, generate, publish):
         actor = SystemUser.objects.get(pk=request.user.pk, account_type=SystemUser.AccountType.STAFF)
     except (AttributeError, SystemUser.DoesNotExist) as exc:
         raise NotebookAutomationError("設定変更者を確認できません。") from exc
-    today = timezone.now().astimezone(JST).date()
-    tomorrow = today + timedelta(days=1)
     try:
         with transaction.atomic():
             _lock(SETTING_LOCK_ID)
+            today = timezone.now().astimezone(JST).date()
+            tomorrow = today + timedelta(days=1)
+            if (expected_effective_date is not None
+                    and expected_effective_date != tomorrow.isoformat()):
+                raise NotebookAutomationConflict(
+                    "確認後に適用日が変わりました。最新の適用日を確認して、もう一度確認してください。"
+                )
             setting = SystemSetting.objects.select_for_update().filter(setting_code=SETTING_CODE).first()
+            if expected_state is not None and _schedule_state(setting, today) != expected_state:
+                raise NotebookAutomationConflict(
+                    "確認後に自動処理時刻の設定が変更されています。最新の設定を確認して、もう一度確認してください。"
+                )
             if setting and not setting.is_active:
                 raise NotebookAutomationError("自動処理時刻の設定が無効です。")
             old_value = _decode(setting.setting_value) if setting else {"version": 1, "current": None, "pending": None}

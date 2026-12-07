@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from io import StringIO
+import json
 from threading import Barrier, Event, Lock
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -169,11 +170,95 @@ class NotebookPublicDefaultsViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "連絡帳の自動処理時刻")
         self.assertContains(response, "日中記録の公開初期値")
-        self.assertContains(response, "No.18 入浴記録")
-        self.assertContains(response, "非公開（固定）")
-        self.assertEqual(response.content.count(b"<select"), 7)
+        self.assertContains(response, "入浴記録")
+        self.assertNotContains(response, "No.18")
+        self.assertContains(response, "非公開")
+        self.assertContains(response, "（固定）")
+        self.assertEqual(response.content.count(b'type="radio"'), 14)
         self.assertNotContains(response, 'name="bath_confirmation_comment"')
         self.assertContains(response, 'name="generate_time"')
+
+    def test_preview_lists_only_changed_editable_rows_and_cancel_keeps_both_section_drafts(self):
+        draft_values = {field: "非公開" for field in PUBLICATION_DEFAULTS_FORM_FIELDS}
+        draft_values["health_special_note"] = "公開"
+        preview = self.client.post(reverse("notebook-public-settings"), {
+            "public_defaults_action": "preview",
+            **draft_values,
+            "preserve_automation_generate_time": "07:15",
+            "preserve_automation_publish_time": "16:45",
+        })
+        self.assertEqual(preview.status_code, 200)
+        rows = preview.context["public_defaults_preview"]["rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["entity"], "健康記録")
+        self.assertEqual(rows[0]["before"], "非公開")
+        self.assertEqual(rows[0]["after"], "公開")
+        self.assertEqual(preview.context["public_defaults_preview"]["changed_count"], 1)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+        preview_id = self.client.session["notebook_public_defaults_preview"]["preview_id"]
+        cancelled = self.client.post(reverse("notebook-public-settings"), {
+            "public_defaults_action": "cancel",
+            "public_defaults_preview_id": preview_id,
+            "preserve_automation_generate_time": "07:15",
+            "preserve_automation_publish_time": "16:45",
+        }, follow=True)
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.context["public_defaults_form"]["health_special_note"].value(), "公開")
+        self.assertEqual(cancelled.context["form"]["generate_time"].value(), "07:15")
+        self.assertEqual(cancelled.context["form"]["publish_time"].value(), "16:45")
+        self.assertIsNone(self.client.session.get("notebook_public_defaults_preview"))
+        self.assertEqual(SystemSetting.objects.get(setting_code=HEALTH_RECORD_SPECIAL_NOTE_PUBLISH_CODE).setting_value,
+                         "非公開")
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_public_defaults_confirmation_success_keeps_unsaved_automation_draft(self):
+        values = {field: "非公開" for field in PUBLICATION_DEFAULTS_FORM_FIELDS}
+        values["health_special_note"] = "公開"
+        preview = self.client.post(reverse("notebook-public-settings"), {
+            "public_defaults_action": "preview", **values,
+            "preserve_automation_generate_time": "07:20",
+            "preserve_automation_publish_time": "16:40",
+        })
+        preview_id = self.client.session["notebook_public_defaults_preview"]["preview_id"]
+        saved = self.client.post(reverse("notebook-public-settings"), {
+            "public_defaults_action": "confirm",
+            "public_defaults_preview_id": preview_id,
+            "confirm_change": "on",
+            "confirm_ai_reference": "on",
+            "preserve_automation_generate_time": "07:20",
+            "preserve_automation_publish_time": "16:40",
+        })
+        self.assertEqual(saved.status_code, 302)
+        page = self.client.get(reverse("notebook-public-settings"))
+        self.assertEqual(page.context["form"]["generate_time"].value(), "07:20")
+        self.assertEqual(page.context["form"]["publish_time"].value(), "16:40")
+        self.assertEqual(SystemSetting.objects.get(setting_code=HEALTH_RECORD_SPECIAL_NOTE_PUBLISH_CODE).setting_value,
+                         "公開")
+        self.assertEqual(preview.context["public_defaults_preview"]["changed_count"], 1)
+
+    def test_automation_confirmation_success_keeps_unsaved_public_defaults_draft(self):
+        public_values = {field: "非公開" for field in PUBLICATION_DEFAULTS_FORM_FIELDS}
+        public_values["water_special_note"] = "公開"
+        preview = self.client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "preview",
+            "generate_time": "07:25", "publish_time": "16:35",
+            **{f"preserve_public_{field}": value for field, value in public_values.items()},
+        })
+        preview_id = self.client.session["notebook_automation_preview"]["preview_id"]
+        saved = self.client.post(reverse("notebook-public-settings"), {
+            "notebook_automation_action": "confirm",
+            "notebook_automation_preview_id": preview_id,
+            "confirm_change": "on",
+            **{f"preserve_public_{field}": value for field, value in public_values.items()},
+        })
+        self.assertEqual(saved.status_code, 302)
+        page = self.client.get(reverse("notebook-public-settings"))
+        self.assertEqual(page.context["public_defaults_form"]["water_special_note"].value(), "公開")
+        self.assertEqual(SystemSetting.objects.get(setting_code=WATER_RECORD_SPECIAL_NOTE_PUBLISH_CODE).setting_value,
+                         "非公開")
+        self.assertEqual(json.loads(SystemSetting.objects.get(
+            setting_code="NOTEBOOK_AUTOMATION_TIMES").setting_value)["pending"]["generate"], "07:25")
 
     def test_get_never_initializes_missing_settings_and_shows_actionable_error(self):
         SystemSetting.objects.filter(setting_code=WATER_RECORD_SPECIAL_NOTE_PUBLISH_CODE).delete()

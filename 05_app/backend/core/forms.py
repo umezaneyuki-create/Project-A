@@ -242,26 +242,34 @@ class NotebookAutomationConfirmForm(forms.Form):
 
 
 class NotebookPublicDefaultsForm(forms.Form):
+    publication_choice = forms.RadioSelect(attrs={"class": "np-radio"})
     health_special_note = forms.ChoiceField(
         label="No.16 健康記録・特記事項", choices=(("非公開", "非公開"), ("公開", "公開")),
+        widget=publication_choice,
     )
     health_confirmation_comment = forms.ChoiceField(
         label="No.16 健康記録・確認コメント", choices=(("非公開", "非公開"), ("公開", "公開")),
+        widget=publication_choice,
     )
     bath_special_note = forms.ChoiceField(
         label="No.18 入浴記録・特記事項", choices=(("非公開", "非公開"), ("公開", "公開")),
+        widget=publication_choice,
     )
     meal_special_note = forms.ChoiceField(
         label="No.19 食事記録・特記事項", choices=(("非公開", "非公開"), ("公開", "公開")),
+        widget=publication_choice,
     )
     water_special_note = forms.ChoiceField(
         label="No.20 水分記録・特記事項", choices=(("非公開", "非公開"), ("公開", "公開")),
+        widget=publication_choice,
     )
     activity_observation = forms.ChoiceField(
         label="No.22 活動観察記録・公開状態", choices=(("非公開", "非公開"), ("公開", "公開")),
+        widget=publication_choice,
     )
     insight_other = forms.ChoiceField(
         label="No.23 その他記録（気づき）・公開状態", choices=(("非公開", "非公開"), ("公開", "公開")),
+        widget=publication_choice,
     )
 
     def clean(self):
