@@ -1149,9 +1149,11 @@ class InsightDeleteForm(forms.Form):
 
 class ActivityMasterForm(forms.Form):
     activity_name = forms.CharField(label="活動名", strip=True)
-    activity_category = forms.ChoiceField(label="活動区分", choices=ActivityMaster.Category.choices)
+    activity_category = forms.ChoiceField(
+        label="活動区分", choices=[("", "活動区分を選択") , *ActivityMaster.Category.choices]
+    )
     activity_description = forms.CharField(label="活動説明", required=False, strip=True, widget=forms.Textarea(attrs={"rows": 3}))
-    is_active = forms.ChoiceField(label="有効状態", choices=ActivityMaster.Status.choices, initial=ActivityMaster.Status.ACTIVE, required=False)
+    is_active = forms.ChoiceField(label="有効状態", choices=ActivityMaster.Status.choices, initial=ActivityMaster.Status.ACTIVE)
 
 
 class ActivityOrderForm(forms.Form):

@@ -13596,6 +13596,55 @@ class ActivityMasterTests(TestCase):
             create_activity(self.request, token=token, activity_name="二重送信", activity_category="音楽")
         self.assertEqual(ActivityMaster.objects.filter(activity_name="二重送信").count(), 1)
 
+    def test_activity_master_list_uses_a44_theme_and_keeps_five_columns(self):
+        self._create("一覧確認")
+        response = self.client.get("/staff/activity-masters/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "activity-master-theme.css?v=1.4")
+        self.assertContains(response, "activity-master.js?v=1.0")
+        self.assertContains(response, "活動名")
+        self.assertContains(response, "活動区分")
+        self.assertContains(response, "説明")
+        self.assertContains(response, "有効状態")
+        self.assertContains(response, "操作")
+        self.assertContains(response, "1件")
+
+    def test_activity_master_create_form_starts_with_blank_category_and_active_status(self):
+        from core.forms import ActivityMasterForm
+        form = ActivityMasterForm()
+        self.assertEqual(form.fields["activity_category"].choices[0], ("", "活動区分を選択"))
+        self.assertTrue(form.fields["activity_category"].required)
+        self.assertEqual(form.fields["is_active"].initial, ActivityMaster.Status.ACTIVE)
+        self.assertTrue(form.fields["is_active"].required)
+        self.assertEqual(len(form.fields["activity_category"].choices) - 1, 8)
+
+    def test_activity_master_validation_error_reopens_create_dialog_and_retains_input(self):
+        from core.services.activity_master import issue_create_token
+        response = self.client.post("/staff/activity-masters/", {
+            "operation_token": issue_create_token(actor_id=self.staff.pk),
+            "activity_name": "入力保持の活動", "activity_category": "", "activity_description": "入力した説明",
+            "is_active": "有効",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'id="activity-create-dialog"')
+        self.assertContains(response, 'data-auto-open="true"')
+        self.assertEqual(response.context["form"]["activity_name"].value(), "入力保持の活動")
+        self.assertEqual(response.context["form"]["activity_description"].value(), "入力した説明")
+        self.assertTrue(response.context["form"]["activity_category"].errors)
+        self.assertFalse(ActivityMaster.objects.exists())
+
+    def test_activity_master_edit_and_order_pages_load_a44_interaction_controls(self):
+        row = self._create("編集表示活動")
+        edit = self.client.get(f"/staff/activity-masters/{row.pk}/edit/")
+        self.assertEqual(edit.status_code, 200)
+        self.assertContains(edit, 'id="activity-edit-dialog"')
+        self.assertContains(edit, "変更を保存")
+        order = self.client.get("/staff/activity-masters/order/")
+        self.assertEqual(order.status_code, 200)
+        self.assertContains(order, "表示順位")
+        self.assertContains(order, 'class="am-move-up"')
+        self.assertContains(order, 'data-order-cancel')
+
 
 class ActivityPlanTests(TestCase):
     @classmethod

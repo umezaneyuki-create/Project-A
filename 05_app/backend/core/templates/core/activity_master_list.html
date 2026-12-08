@@ -1,33 +1,57 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>活動マスタ管理 | Project A</title></head>
-<body>
-<main>
-  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-  <h1>活動マスタ管理</h1>
-  {% if message %}<p role="status">{{ message }}</p>{% endif %}
-  {% if permissions.view %}
-  <form method="get">
-    <label>活動名 <input type="search" name="q" value="{{ selected_query }}"></label>
-    <label>活動区分 <select name="category"><option value="">すべて</option>{% for value,label in categories %}<option value="{{ value }}"{% if selected_category == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
-    <label>有効状態 <select name="status"><option value="有効"{% if selected_status == '有効' %} selected{% endif %}>有効</option><option value="無効"{% if selected_status == '無効' %} selected{% endif %}>無効</option><option value="all"{% if selected_status == 'all' %} selected{% endif %}>すべて</option></select></label>
-    <button type="submit">検索・絞り込み</button>
-  </form>
-  <h2>登録済み活動</h2>
-  {% if rows %}<table><thead><tr><th>活動名</th><th>活動区分</th><th>説明</th><th>有効状態</th><th>操作</th></tr></thead><tbody>
-  {% for row in rows %}<tr><td>{{ row.activity_name }}</td><td>{{ row.get_activity_category_display }}</td><td>{{ row.activity_description|default:"－" }}</td><td>{{ row.get_is_active_display }}</td><td>
-    {% if row.edit_token %}<a href="{% url 'activity-master-edit' row.pk %}">参照・編集</a>{% endif %}
-    {% if row.status_token %}<form method="post" action="{% url 'activity-master-status' row.pk %}" onsubmit="return confirm('有効状態を変更します。よろしいですか？');">{% csrf_token %}<input type="hidden" name="operation_token" value="{{ row.status_token }}"><input type="hidden" name="is_active" value="{% if row.is_active == '有効' %}無効{% else %}有効{% endif %}"><button type="submit">{% if row.is_active == '有効' %}無効化{% else %}再有効化{% endif %}</button></form>{% endif %}
-  </td></tr>{% endfor %}</tbody></table>{% else %}<p>条件に一致する活動はありません。</p>{% endif %}
-  {% if permissions.manage %}<p><a href="{% url 'activity-master-order' %}">活動の表示順管理</a></p>{% endif %}
-  {% elif permissions.create %}<p>登録済み活動の参照には閲覧権限が必要です。</p>{% endif %}
-  {% if permissions.create %}<h2>活動を新規登録</h2>
-  <p>活動区分は初期候補8種類から選択します。表示順は一覧へ入力せず、新しい有効活動は先頭に配置します。</p>
-  <form method="post" id="activity-create-form" data-dirty="{% if form.errors %}true{% else %}false{% endif %}">{% csrf_token %}<input type="hidden" name="operation_token" value="{{ create_token }}">{{ form.as_p }}<button type="submit">登録</button></form>{% endif %}
-</main>
-<script>
-  const createForm=document.getElementById('activity-create-form');
-  if(createForm){let dirty=createForm.dataset.dirty==='true';createForm.addEventListener('input',()=>dirty=true);createForm.addEventListener('change',()=>dirty=true);createForm.addEventListener('submit',()=>dirty=false);window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});}
-</script>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>活動マスタ管理 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-activity-master/activity-master-theme.css' %}?v=1.4">
+  <script src="{% static 'core/staff-activity-master/activity-master.js' %}?v=1.0" defer></script>
+</head>
+<body class="activity-master-page">
+  <header class="am-header">
+    <a class="am-header__back" href="{% url 'staff-home' %}">職員ページへ戻る</a>
+    <div class="am-header__title"><h1>活動マスタ管理</h1><span>日々の活動に使用する活動マスタを管理します。</span></div>
+  </header>
+  <main class="am-shell">
+    {% if message %}<p class="am-message am-message--success" role="status">{{ message }}</p>{% endif %}
+    {% if status_error %}<p class="am-message am-message--error" role="alert">状態を変更できませんでした。画面を再読み込みしてご確認ください。</p>{% endif %}
+    {% if permissions.view %}
+      <div class="am-section-heading"><div><p class="am-eyebrow">活動を探す・整える</p><h2>登録済み活動</h2></div>
+        <div class="am-actions">
+          {% if permissions.manage %}<a class="am-button am-button--secondary" href="{% url 'activity-master-order' %}">表示順管理</a>{% endif %}
+          {% if permissions.create %}<button class="am-button am-button--primary" type="button" data-open-dialog="activity-create-dialog">＋ 活動を新規登録</button>{% endif %}
+        </div>
+      </div>
+      <form class="am-filter am-card" method="get" action="{% url 'activity-master-list' %}">
+        <label class="am-field"><span>活動名</span><input type="search" name="q" value="{{ selected_query }}" placeholder="活動名で検索"></label>
+        <label class="am-field"><span>活動区分</span><select name="category"><option value="">すべて</option>{% for value,label in categories %}<option value="{{ value }}"{% if selected_category == value %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+        <label class="am-field"><span>有効状態</span><select name="status"><option value="有効"{% if selected_status == '有効' %} selected{% endif %}>有効</option><option value="無効"{% if selected_status == '無効' %} selected{% endif %}>無効</option><option value="all"{% if selected_status == 'all' %} selected{% endif %}>すべて</option></select></label>
+        <div class="am-filter__actions"><a class="am-button am-button--quiet" href="{% url 'activity-master-list' %}?status=有効">クリア</a><button class="am-button am-button--primary" type="submit">検索・絞り込み</button></div>
+      </form>
+      <section class="am-card am-list-card" aria-labelledby="activity-list-title">
+        <div class="am-list-heading"><div><p class="am-eyebrow">活動一覧</p><h2 id="activity-list-title">検索結果</h2></div><span class="am-count">{{ rows|length }}件</span></div>
+        {% if rows %}<div class="am-table-scroll"><table class="am-table"><thead><tr><th scope="col">活動名</th><th scope="col">活動区分</th><th scope="col">説明</th><th scope="col">有効状態</th><th scope="col">操作</th></tr></thead><tbody>
+          {% for row in rows %}<tr><th scope="row" class="am-activity-name">{{ row.activity_name }}</th><td data-label="活動区分"><span class="am-category">{{ row.get_activity_category_display }}</span></td><td class="am-description" data-label="説明">{{ row.activity_description|default:"－" }}</td><td data-label="有効状態"><span class="am-status {% if row.is_active == '有効' %}am-status--active{% else %}am-status--inactive{% endif %}"><span aria-hidden="true"></span>{{ row.get_is_active_display }}</span></td><td class="am-actions-cell" data-label="操作"><div class="am-row-actions">
+            {% if row.edit_token %}<a class="am-button am-button--small am-button--secondary" href="{% url 'activity-master-edit' row.pk %}">{% if permissions.edit %}編集{% else %}参照{% endif %}</a>{% endif %}
+            {% if row.status_token %}<form method="post" action="{% url 'activity-master-status' row.pk %}" class="am-status-form" data-activity-name="{{ row.activity_name }}" data-next-status="{% if row.is_active == '有効' %}無効{% else %}有効{% endif %}">{% csrf_token %}<input type="hidden" name="operation_token" value="{{ row.status_token }}"><input type="hidden" name="is_active" value="{% if row.is_active == '有効' %}無効{% else %}有効{% endif %}"><button class="am-button am-button--small {% if row.is_active == '有効' %}am-button--danger{% else %}am-button--enable{% endif %}" type="submit">{% if row.is_active == '有効' %}無効化{% else %}再有効化{% endif %}</button></form>{% endif %}
+          </div></td></tr>{% endfor %}
+        </tbody></table></div>{% else %}<div class="am-empty"><span class="am-empty__icon" aria-hidden="true">⌕</span><strong>条件に一致する活動はありません</strong><p>検索条件を変更して、もう一度お試しください。</p></div>{% endif %}
+      </section>
+    {% elif permissions.create %}<section class="am-card am-empty"><h2>活動一覧は表示できません</h2><p>登録済み活動の参照には閲覧権限が必要です。新規登録は下の操作から行えます。</p>{% if permissions.manage %}<a class="am-button am-button--secondary" href="{% url 'activity-master-order' %}">表示順管理</a>{% endif %}</section>{% endif %}
+
+    {% if permissions.create %}<dialog class="am-dialog" id="activity-create-dialog" open aria-labelledby="create-dialog-title" data-auto-open="{% if form.errors %}true{% else %}false{% endif %}">
+      <form method="post" id="activity-create-form" class="am-dialog__form" data-dirty="{% if form.errors %}true{% else %}false{% endif %}" novalidate>{% csrf_token %}<input type="hidden" name="operation_token" value="{{ create_token }}">
+        <header class="am-dialog__header"><div><p class="am-eyebrow">新しい活動を追加</p><h2 id="create-dialog-title">活動を新規登録</h2></div><button class="am-icon-button" type="button" aria-label="閉じる" data-cancel-dialog>×</button></header>
+        <div class="am-dialog__body"><p class="am-helper">活動区分は承認済みの8種類から選択します。表示順は登録後に管理でき、新しい有効活動は一覧の先頭に配置されます。</p>
+          {% if form.non_field_errors %}<div class="am-message am-message--error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+          <div class="am-form-grid">{% for field in form %}<div class="am-field am-field--form{% if field.name == 'activity_description' %} am-field--wide{% endif %}"><label for="{{ field.id_for_label }}">{{ field.label }}{% if field.field.required %}<span class="am-required">必須</span>{% else %}<span class="am-optional">任意</span>{% endif %}</label>{{ field }}{% if field.errors %}<div class="am-field-errors" role="alert">{{ field.errors }}</div>{% endif %}</div>{% endfor %}</div>
+        </div><footer class="am-dialog__footer"><button class="am-button am-button--secondary" type="button" data-cancel-dialog>キャンセル</button><button class="am-button am-button--primary" type="submit">登録する</button></footer>
+      </form>
+    </dialog>{% endif %}
+
+    <dialog class="am-dialog am-dialog--compact" id="activity-status-dialog" aria-labelledby="status-dialog-title"><form method="dialog" class="am-dialog__form"><header class="am-dialog__header"><div><p class="am-eyebrow">状態変更の確認</p><h2 id="status-dialog-title">活動を無効化しますか？</h2></div><button class="am-icon-button" value="cancel" aria-label="閉じる">×</button></header><div class="am-dialog__body"><p id="status-dialog-copy"></p><p class="am-helper">無効化後も、既存の活動予定・活動記録との参照関係は維持されます。新規活動予定の選択候補からは除外されます。</p></div><footer class="am-dialog__footer"><button class="am-button am-button--secondary" value="cancel">キャンセル</button><button class="am-button am-button--danger" id="status-confirm-button" value="confirm">無効化する</button></footer></form></dialog>
+    <dialog class="am-dialog am-dialog--compact am-discard-dialog" id="activity-discard-dialog" aria-labelledby="discard-dialog-title"><form method="dialog" class="am-dialog__form"><header class="am-dialog__header"><div><p class="am-eyebrow">未保存の入力</p><h2 id="discard-dialog-title">入力内容を破棄しますか？</h2></div></header><div class="am-dialog__body"><p>入力した内容は保存されていません。</p></div><footer class="am-dialog__footer"><button class="am-button am-button--secondary" value="stay">入力へ戻る</button><button class="am-button am-button--danger" value="discard">破棄する</button></footer></form></dialog>
+  </main>
 </body>
 </html>

@@ -1,21 +1,36 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>活動の表示順管理 | Project A</title>
-<style>li{padding:.7rem;border:1px solid #aaa;margin:.35rem 0;touch-action:pan-y}button{min-height:2.5rem}</style></head>
-<body><main>
-  <p><a href="{% url 'activity-master-list' %}">活動マスタ一覧へ戻る</a></p><h1>活動の表示順管理</h1>
-  <p>有効活動だけを並べ替えます。PCでは行をドラッグし、スマートフォンでは上下ボタンで移動します。保存するまで変更されません。</p>
-  {% if message %}<p role="alert">{{ message }}</p>{% endif %}
-  <form method="post" id="order-form">{% csrf_token %}<input type="hidden" name="operation_token" value="{{ operation_token }}">
-    <ol id="activity-order">{% for record in records %}<li draggable="true" data-id="{{ record.pk }}"><span>{{ record.activity_name }}（{{ record.get_activity_category_display }}）</span><button type="button" class="up" aria-label="{{ record.activity_name }}を上へ">↑</button><button type="button" class="down" aria-label="{{ record.activity_name }}を下へ">↓</button><input type="hidden" name="ordered_ids" value="{{ record.pk }}"></li>{% empty %}<li>有効な活動はありません。</li>{% endfor %}</ol>
-    {% if records %}<button type="submit">変更を保存</button><a href="{% url 'activity-master-list' %}">キャンセル</a>{% endif %}
-  </form>
-  <script>
-    const list=document.getElementById('activity-order'); let dragged=null;
-    function sync(){const rows=[...list.querySelectorAll('li[data-id]')];rows.forEach((row,i)=>{row.querySelector('input').value=row.dataset.id;row.querySelector('.up').disabled=i===0;row.querySelector('.down').disabled=i===rows.length-1;});}
-    list.addEventListener('click',e=>{const row=e.target.closest('li[data-id]');if(!row)return;if(e.target.matches('.up')&&row.previousElementSibling)list.insertBefore(row,row.previousElementSibling);if(e.target.matches('.down')&&row.nextElementSibling)list.insertBefore(row.nextElementSibling,row);sync();});
-    list.addEventListener('dragstart',e=>{dragged=e.target.closest('li[data-id]');if(dragged)e.dataTransfer.effectAllowed='move';});
-    list.addEventListener('dragover',e=>{e.preventDefault();const target=e.target.closest('li[data-id]');if(target&&dragged&&target!==dragged){const box=target.getBoundingClientRect();list.insertBefore(dragged,e.clientY<box.top+box.height/2?target:target.nextElementSibling);}});
-    list.addEventListener('dragend',()=>{dragged=null;sync();});sync();
-  </script>
-</main></body></html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>活動の表示順管理 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-activity-master/activity-master-theme.css' %}?v=1.4">
+  <script src="{% static 'core/staff-activity-master/activity-master.js' %}?v=1.0" defer></script>
+</head>
+<body class="activity-master-page activity-master-page--order">
+  <header class="am-header">
+    <a class="am-header__back" href="{% url 'activity-master-list' %}">活動マスタ一覧へ戻る</a>
+    <div class="am-header__title"><h1>活動の表示順管理</h1><span>よく使用する活動を上位に並べ替えられます。</span></div>
+  </header>
+  <main class="am-shell am-shell--order">
+    {% if message %}<p class="am-message am-message--error" role="alert">{{ message }}</p>{% endif %}
+    <section class="am-card am-order-card" aria-labelledby="order-title">
+      <div class="am-list-heading"><div><p class="am-eyebrow">有効な活動</p><h2 id="order-title">表示順</h2></div><span class="am-count">{{ records|length }}件</span></div>
+      <p class="am-helper">PCでは左のハンドルをドラッグして移動します。狭い画面では活動名をタップすると上下ボタンが表示されます。</p>
+      <form method="post" id="activity-order-form" data-dirty="false">{% csrf_token %}<input type="hidden" name="operation_token" value="{{ operation_token }}">
+        <ol class="am-order-list" id="activity-order" aria-label="活動の表示順">{% for record in records %}<li class="am-order-row" draggable="true" data-id="{{ record.pk }}">
+          <button type="button" class="am-drag-handle" aria-label="{{ record.activity_name }}をドラッグして並べ替え"><span aria-hidden="true">⠿</span></button>
+          <button type="button" class="am-order-name" aria-expanded="false">{{ record.activity_name }}</button>
+          <span class="am-order-category">{{ record.get_activity_category_display }}</span>
+          <span class="am-order-position" aria-label="表示順位"></span>
+          <div class="am-order-moves"><button type="button" class="am-move-up" aria-label="{{ record.activity_name }}を上へ">↑</button><button type="button" class="am-move-down" aria-label="{{ record.activity_name }}を下へ">↓</button></div>
+          <input type="hidden" name="ordered_ids" value="{{ record.pk }}">
+        </li>{% empty %}<li class="am-order-empty">有効な活動はありません。</li>{% endfor %}</ol>
+        {% if records %}<p class="am-unsaved" id="order-dirty-message" role="status" hidden>並び替えは未保存です。</p><div class="am-order-footer"><a class="am-button am-button--secondary" href="{% url 'activity-master-list' %}" data-order-cancel>キャンセル</a><button class="am-button am-button--primary" type="submit" id="order-save" disabled>変更を保存</button></div>{% endif %}
+      </form>
+    </section>
+    <dialog class="am-dialog am-dialog--compact am-discard-dialog" id="activity-discard-dialog" aria-labelledby="discard-dialog-title"><form method="dialog" class="am-dialog__form"><header class="am-dialog__header"><div><p class="am-eyebrow">未保存の変更</p><h2 id="discard-dialog-title">並び替えを破棄しますか？</h2></div></header><div class="am-dialog__body"><p>保存するまでは正式な表示順に反映されません。</p></div><footer class="am-dialog__footer"><button class="am-button am-button--secondary" value="stay">並び替えを続ける</button><button class="am-button am-button--danger" value="discard">破棄して戻る</button></footer></form></dialog>
+  </main>
+</body>
+</html>

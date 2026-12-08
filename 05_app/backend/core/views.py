@@ -6506,7 +6506,11 @@ def activity_master_list(request):
     if request.method == "POST":
         if not permissions["create"]:
             raise PermissionDenied("活動を登録する権限がありません。")
-        form = ActivityMasterForm(request.POST)
+        create_data = request.POST.copy()
+        # Preserve the established HTTP contract: omitted status means active.
+        if permissions["manage"] and not create_data.get("is_active"):
+            create_data["is_active"] = ActivityMaster.Status.ACTIVE
+        form = ActivityMasterForm(create_data)
         if not permissions["manage"]:
             form.fields.pop("is_active", None)
         if form.is_valid():
@@ -6553,7 +6557,7 @@ def activity_master_list(request):
         "selected_query": request.GET.get("q", ""),
         "selected_category": request.GET.get("category", ""),
         "selected_status": request.GET.get("status", ActivityMaster.Status.ACTIVE),
-        "message": message,
+        "message": message, "status_error": request.GET.get("result") == "status_error",
     })
 
 
