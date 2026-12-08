@@ -4057,26 +4057,44 @@ def _facility_user_detail_context(
         ).select_related("bath_plan__bath_slot").order_by("-bath_plan__target_date", "-pk"))
 
     next_action = None
+    next_action_target = None
+    planned_changes = []
+    for field_name, label in (
+        ("start_date", "利用開始予定"), ("suspension_start_date", "休止開始予定"),
+        ("resumption_date", "利用再開予定"), ("end_date", "最終利用予定日"),
+    ):
+        value = getattr(facility_user, field_name)
+        if value and value > today:
+            planned_changes.append({"date": value, "label": label})
+    planned_changes.sort(key=lambda item: item["date"])
+    status_key = {"利用開始前": "before", "利用中": "active", "休止": "paused", "利用終了": "ended"}.get(status, "before")
     same_day_plan = bool(facility_user.start_date and WeeklyPlanVersion.objects.filter(
         facility_user=facility_user, effective_date=facility_user.start_date,
         version_status=WeeklyPlanVersion.VersionStatus.REGISTERED,
     ).exists())
     if status != "利用終了":
         if facility_user.start_date is None and not versions:
-            next_action = "基本通所・入浴曜日（No.37）を登録してください。"
+            next_action = "基本通所・入浴曜日を登録してください。"
+            next_action_target = "weekly-plan"
         elif facility_user.start_date is None and versions:
             dates = "、".join(version.effective_date.isoformat() for version in versions if version.version_status == WeeklyPlanVersion.VersionStatus.REGISTERED)
-            next_action = f"利用開始日を登録してください。同日付のNo.37が必要です。登録済みNo.37の適用開始日：{dates or 'なし'}。日付は自動入力されません。"
+            next_action = f"利用開始日を登録してください。同じ適用開始日の曜日設定が必要です。登録済みの適用開始日：{dates or 'なし'}。日付は自動入力されません。"
+            next_action_target = "start-date"
         elif facility_user.start_date is not None and not same_day_plan:
             next_action = "利用開始日と同日付のNo.37がありません。既存版の例外訂正は今回の対象外のため要確認です。"
+            next_action_target = "weekly-plan"
 
     return {
         "facility_user": facility_user,
         "status": status,
+        "status_key": status_key,
+        "scheduled_changes": planned_changes,
         "versions": versions,
         "active_weekly": active_weekly,
         "attendance_days": weekday_labels(active_weekly, "attendance"),
         "bathing_days": weekday_labels(active_weekly, "bathing"),
+        "attendance_week_values": [getattr(active_weekly, f"attendance_{day}") if active_weekly else "－" for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat")],
+        "bathing_week_values": [getattr(active_weekly, f"bathing_{day}") if active_weekly else "－" for day in ("sun", "mon", "tue", "wed", "thu", "fri", "sat")],
         "weekly_form": weekly_form or (WeeklyPlanInitialForm() if can_create_weekly and not versions and facility_user.start_date is None else None),
         "start_form": start_form or (FacilityUserStartDateForm() if can_edit_client and facility_user.start_date is None and versions else None),
         "weekly_stage": weekly_stage,
@@ -4108,18 +4126,22 @@ def _facility_user_detail_context(
         ),
         "bath_history": bath_history,
         "next_action": next_action,
+        "next_action_target": next_action_target,
         "message": message,
     }
 
 
 def facility_user_list(request):
     _require_screen_permission(request, "CLIENT_MANAGE", "view")
-    if request.GET:
+    search_keys = set(FacilityUserListForm.base_fields) | {"columns_submitted"}
+    has_search = bool(search_keys.intersection(request.GET))
+    if has_search:
         form = FacilityUserListForm(request.GET)
     else:
         form = FacilityUserListForm()
     users = list(FacilityUser.objects.all())
-    if request.GET and form.is_valid():
+    target_date = timezone.localdate()
+    if has_search and form.is_valid():
         cleaned = form.cleaned_data
         if cleaned["full_name"]:
             users = [user for user in users if cleaned["full_name"].casefold() in user.full_name.casefold()]
@@ -4128,27 +4150,78 @@ def facility_user_list(request):
         states = ["利用開始前"] if cleaned["before_start"] else cleaned["statuses"]
         if states:
             users = [user for user in users if derive_facility_user_status(user) in states]
+        if cleaned["care_levels"]:
+            users = [user for user in users if user.care_level in cleaned["care_levels"]]
         order = cleaned["kana_order"] or "asc"
-    elif request.GET:
+    elif has_search:
         users = []
         order = "asc"
     else:
         users = [user for user in users if derive_facility_user_status(user) == "利用中"]
         order = "asc"
     users.sort(key=lambda user: (user.name_kana.casefold(), user.full_name.casefold(), user.pk), reverse=(order == "desc"))
+    day_labels = {"sun": "日", "mon": "月", "tue": "火", "wed": "水", "thu": "木", "fri": "金", "sat": "土"}
     rows = []
     for user in users:
-        plan = applicable_weekly_plan(user)
-        rows.append({
+        plan = applicable_weekly_plan(user, target_date)
+        row = {
             "user": user,
             "status": derive_facility_user_status(user),
+            "status_key": {"利用開始前": "before", "利用中": "active", "休止": "paused", "利用終了": "ended"}.get(derive_facility_user_status(user), "before"),
             "attendance_days": weekday_labels(plan, "attendance"),
             "bathing_days": weekday_labels(plan, "bathing"),
-        })
+            "attendance_filter_values": ({"__unset__"} if plan is None else ({"__none__"} if weekday_labels(plan, "attendance") == "設定なし" else {day for day in day_labels if getattr(plan, f"attendance_{day}") == WeeklyPlanVersion.DayValue.YES})),
+            "bathing_filter_values": ({"__unset__"} if plan is None else ({"__none__"} if weekday_labels(plan, "bathing") == "設定なし" else {day for day in day_labels if getattr(plan, f"bathing_{day}") == WeeklyPlanVersion.DayValue.YES})),
+        }
+        if has_search and form.is_valid():
+            cleaned = form.cleaned_data
+            attendance_filter = set(cleaned["attendance_days"])
+            bathing_filter = set(cleaned["bathing_days"])
+            if attendance_filter and not attendance_filter.issubset(row["attendance_filter_values"]):
+                continue
+            if bathing_filter and not bathing_filter.issubset(row["bathing_filter_values"]):
+                continue
+        rows.append(row)
+    base_columns = ["full_name", "name_kana", "care_level", "status", "attendance_days", "bathing_days"]
+    column_filters = {
+        "care_level": bool(form.is_valid() and form.cleaned_data.get("care_levels")),
+        "attendance_days": bool(form.is_valid() and form.cleaned_data.get("attendance_days")),
+        "bathing_days": bool(form.is_valid() and form.cleaned_data.get("bathing_days")),
+        "status": bool(form.is_valid() and (form.cleaned_data.get("statuses") or form.cleaned_data.get("before_start"))),
+        "full_name": bool(form.is_valid() and form.cleaned_data.get("full_name")),
+        "name_kana": bool(form.is_valid() and form.cleaned_data.get("name_kana")),
+    }
+    if "columns_submitted" in request.GET and form.is_valid():
+        visible_columns = list(form.cleaned_data["columns"])
+    else:
+        visible_columns = list(base_columns)
+    forced_columns = {"full_name", "name_kana"} | {name for name, active in column_filters.items() if active}
+    visible_columns = list(dict.fromkeys([*visible_columns, *forced_columns]))
+    filter_summary = []
+    if form.is_valid():
+        if form.cleaned_data["before_start"]:
+            filter_summary.append("利用開始前")
+        elif form.cleaned_data["statuses"]:
+            status_labels = dict(FacilityUserListForm.STATUS_CHOICES)
+            filter_summary.append("利用状態：" + "・".join(status_labels[value] for value in form.cleaned_data["statuses"]))
+        for field_name, label in (("full_name", "氏名"), ("name_kana", "氏名カナ")):
+            if form.cleaned_data[field_name]:
+                filter_summary.append(label + "：" + form.cleaned_data[field_name])
+        if form.cleaned_data["care_levels"]:
+            care_labels = dict(FacilityUser.CareLevel.choices)
+            filter_summary.append("要介護度：" + "・".join(care_labels[value] for value in form.cleaned_data["care_levels"]))
+        day_choice_labels = dict(FacilityUserListForm.DAY_FILTER_CHOICES)
+        for field_name, label in (("attendance_days", "基本通所"), ("bathing_days", "基本入浴")):
+            if form.cleaned_data[field_name]:
+                filter_summary.append(label + "：" + "・".join(day_choice_labels[value] for value in form.cleaned_data[field_name]))
     return render(request, "core/facility_user_list.html", {
         "form": form,
         "rows": rows,
         "can_create": _can(request, "CLIENT_MANAGE", "create"),
+        "visible_columns": visible_columns,
+        "forced_columns": forced_columns,
+        "filter_summary": filter_summary,
+        "result_count": len(rows),
     })
 
 

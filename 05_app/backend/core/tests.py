@@ -4061,6 +4061,50 @@ class FacilityUserManagementFlowTests(TestCase):
         before = self.client.get("/staff/facility-users/", {"before_start": "on"})
         self.assertContains(before, "開始前の人")
 
+    def test_list_initial_query_and_explicit_conditions_are_distinguished(self):
+        today = django_timezone.localdate()
+        before = self._create_user("開始前", "ア")
+        active = self._create_user("利用中", "イ")
+        paused = self._create_user("休止", "ウ")
+        ended = self._create_user("終了", "エ")
+        for user in (active, paused, ended):
+            user.start_date = today - timedelta(days=10)
+        paused.suspension_start_date = today - timedelta(days=1)
+        ended.end_date = today - timedelta(days=1)
+        for user in (active, paused, ended):
+            user.save()
+
+        def ids(params):
+            response = self.client.get('/staff/facility-users/', params)
+            self.assertEqual(response.status_code, 200)
+            return response, [row['user'].pk for row in response.context['rows']]
+
+        for params in ({}, {'utm_source': 'review'}, {'unrelated': '1', 'utm_source': 'test'}):
+            response, actual = ids(params)
+            self.assertEqual(actual, [active.pk])
+            self.assertEqual(response.context['form']['statuses'].value(), ['利用中'])
+            self.assertEqual(response.context['form']['kana_order'].value(), 'asc')
+        _, actual = ids({'statuses': ['休止']})
+        self.assertEqual(actual, [paused.pk])
+        _, actual = ids({'columns_submitted': '1', 'kana_order': 'asc'})
+        self.assertEqual(set(actual), {before.pk, active.pk, paused.pk, ended.pk})
+        conditions = {'statuses': ['休止'], 'name_kana': 'ウ'}
+        _, plain = ids(conditions)
+        _, tracked = ids({**conditions, 'utm_source': 'review'})
+        self.assertEqual(plain, tracked)
+        self.assertEqual(plain, [paused.pk])
+        for params in (
+            {'statuses': ['休止'], 'kana_order': 'desc'},
+            {'statuses': ['休止'], 'columns_submitted': '1', 'columns': ['full_name']},
+            {'statuses': ['休止'], 'attendance_days': ['__unset__']},
+        ):
+            response, actual = ids(params)
+            self.assertEqual(actual, [paused.pk])
+            self.assertEqual(response.context['form']['statuses'].value(), ['休止'])
+        response, actual = ids({})
+        self.assertEqual(actual, [active.pk])
+        self.assertContains(response, 'すべて解除')
+
     def test_list_search_and_state_filters_use_derived_status(self):
         self._create_user("利用中対象", "リヨウチュウタイショウ")
         ended = self._create_user("終了対象", "シュウリョウタイショウ")
@@ -4071,6 +4115,54 @@ class FacilityUserManagementFlowTests(TestCase):
         response = self.client.get("/staff/facility-users/", {"name_kana": "シュウ", "statuses": ["利用終了"]})
         self.assertContains(response, "終了対象")
         self.assertNotContains(response, "利用中対象")
+
+    def test_list_care_level_filters_use_or_and_force_filtered_column_visible(self):
+        first = self._create_user("要介護一", "ヨウカイゴイチ", care_level=FacilityUser.CareLevel.CARE_1)
+        second = self._create_user("要介護二", "ヨウカイゴニ", care_level=FacilityUser.CareLevel.CARE_2)
+        self._create_user("要介護三", "ヨウカイゴサン", care_level=FacilityUser.CareLevel.CARE_3)
+        for user in (first, second):
+            user.start_date = django_timezone.localdate()
+            user.save(update_fields=("start_date",))
+        response = self.client.get("/staff/facility-users/", {
+            "care_levels": [FacilityUser.CareLevel.CARE_1, FacilityUser.CareLevel.CARE_2],
+            "columns_submitted": "1", "columns": ["facility_user_id"],
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual({row["user"].pk for row in response.context["rows"]}, {first.pk, second.pk})
+        self.assertEqual(set(response.context["visible_columns"]), {"full_name", "name_kana", "care_level", "facility_user_id"})
+
+    def test_list_weekday_filters_use_and_and_distinguish_unset_from_no_setting(self):
+        from core.services.facility_operations import WEEKLY_FIELDS
+        from datetime import timedelta
+
+        selected = self._create_user("曜日対象", "ヨウビタイショウ")
+        no_setting = self._create_user("設定なし", "セッテイナシ")
+        unset = self._create_user("未設定", "ミセッテイ")
+        future_only = self._create_user("将来版のみ", "ショウライバン")
+        for user in (selected, no_setting, unset, future_only):
+            user.start_date = django_timezone.localdate()
+            user.save(update_fields=("start_date",))
+        selected_values = {field: "－" for field in WEEKLY_FIELDS}
+        selected_values.update({"attendance_mon": "○", "attendance_wed": "○", "bathing_thu": "○"})
+        WeeklyPlanVersion.objects.create(facility_user=selected, effective_date=django_timezone.localdate() - timedelta(days=1), **selected_values)
+        WeeklyPlanVersion.objects.create(
+            facility_user=no_setting, effective_date=django_timezone.localdate() - timedelta(days=1),
+            **{field: "－" for field in WEEKLY_FIELDS},
+        )
+        WeeklyPlanVersion.objects.create(
+            facility_user=future_only, effective_date=django_timezone.localdate() + timedelta(days=1),
+            **{field: "○" for field in WEEKLY_FIELDS},
+        )
+        both_days = self.client.get("/staff/facility-users/", {"attendance_days": ["mon", "wed"]})
+        self.assertEqual([row["user"].pk for row in both_days.context["rows"]], [selected.pk])
+        unset_rows = self.client.get("/staff/facility-users/", {"attendance_days": ["__unset__"]})
+        self.assertEqual({row["user"].pk for row in unset_rows.context["rows"]}, {unset.pk, future_only.pk})
+        no_setting_rows = self.client.get("/staff/facility-users/", {"attendance_days": ["__none__"]})
+        self.assertEqual({row["user"].pk for row in no_setting_rows.context["rows"]}, {no_setting.pk})
+        cross_column = self.client.get("/staff/facility-users/", {
+            "attendance_days": ["mon", "wed"], "bathing_days": ["thu"],
+        })
+        self.assertEqual({row["user"].pk for row in cross_column.context["rows"]}, {selected.pk})
 
     def test_detail_shows_four_sections_and_unregistered_family_account(self):
         user = self._create_user()
@@ -4107,8 +4199,8 @@ class FacilityUserManagementFlowTests(TestCase):
         response = self.client.post(f"/staff/facility-users/{user.pk}/weekly-plan/", self._weekly_post(effective_date))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["weekly_stage"], "review")
-        self.assertContains(response, "保存前確認")
-        self.assertContains(response, "No.9予定の変更対象はありません")
+        self.assertContains(response, "保存前に内容を確認")
+        self.assertContains(response, "既存の利用予定への影響はありません")
         self.assertEqual(WeeklyPlanVersion.objects.filter(facility_user=user).count(), 0)
         self.assertEqual(OperationHistory.objects.filter(target_entity="No.37").count(), 0)
         response = self._confirm_weekly(user, response)

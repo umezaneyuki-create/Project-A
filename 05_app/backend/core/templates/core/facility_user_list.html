@@ -1,33 +1,58 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>施設利用者一覧 | Project A</title></head>
-<body>
-<main>
-  <h1>施設利用者一覧</h1>
-  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-  {% if can_create %}<p><a href="{% url 'facility-user-new' %}">利用者を新規登録</a></p>{% endif %}
-  <form method="get">
-    {{ form.full_name.label_tag }} {{ form.full_name }}
-    {{ form.name_kana.label_tag }} {{ form.name_kana }}
-    {{ form.statuses.label_tag }} {{ form.statuses }}
-    {{ form.before_start }} {{ form.before_start.label_tag }}
-    {{ form.kana_order.label_tag }} {{ form.kana_order }}
-    <button type="submit">検索・絞り込み</button>
-    <a href="{% url 'facility-user-list' %}">条件を解除</a>
-  </form>
-  {% if form.errors %}<div role="alert">入力条件を確認してください。{{ form.errors }}</div>{% endif %}
-  <table>
-    <thead><tr><th>氏名</th><th>氏名カナ</th><th>要介護度</th><th>利用状態</th><th>基本通所曜日</th><th>基本入浴曜日</th></tr></thead>
-    <tbody>
-    {% for row in rows %}
-      <tr>
-        <td><a href="{% url 'facility-user-detail' row.user.pk %}">{{ row.user.full_name }}</a></td>
-        <td>{{ row.user.name_kana }}</td><td>{{ row.user.get_care_level_display }}</td><td>{{ row.status }}</td>
-        <td>{{ row.attendance_days }}</td><td>{{ row.bathing_days }}</td>
-      </tr>
-    {% empty %}<tr><td colspan="6">該当する施設利用者はいません。</td></tr>{% endfor %}
-    </tbody>
-  </table>
-</main>
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>施設利用者管理 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-facility-user/facility-user-theme.css' %}?v=1.3">
+  <script src="{% static 'core/staff-facility-user/facility-user.js' %}?v=1.1" defer></script>
+</head>
+<body class="facility-user-page">
+  <header class="fu-header">
+    <a class="fu-header__back" href="{% url 'staff-home' %}">職員ホームへ戻る</a>
+    <div class="fu-header__title"><h1>施設利用者管理</h1><span>利用者情報を検索・確認・登録できます。</span></div>
+  </header>
+  <main class="fu-shell">
+    <div class="fu-page-heading"><div><p class="fu-eyebrow">A-4 管理・設定</p><h2>施設利用者一覧</h2></div>{% if can_create %}<a class="fu-button fu-button--primary" href="{% url 'facility-user-new' %}">利用者を新規登録</a>{% endif %}</div>
+    <form method="get" class="fu-list-form">
+      <input type="hidden" name="columns_submitted" value="1">
+      <section class="fu-card fu-filter-card" aria-labelledby="search-heading">
+        <div class="fu-section-heading"><div><p class="fu-eyebrow">名前・状態・条件を指定</p><h2 id="search-heading">検索・絞り込み</h2></div></div>
+        <div class="fu-search-grid">
+          <label class="fu-field"><span>氏名</span>{{ form.full_name }}</label>
+          <label class="fu-field"><span>氏名カナ</span>{{ form.name_kana }}</label>
+          <fieldset class="fu-choice-field"><legend>利用状態（複数選択）</legend>{{ form.statuses }}</fieldset>
+          <label class="fu-check-field">{{ form.before_start }}<span>利用開始前を表示</span></label>
+          <label class="fu-field fu-order-field"><span>氏名カナ順</span>{{ form.kana_order }}</label>
+          <div class="fu-filter-actions"><button class="fu-button fu-button--primary" type="submit">検索・絞り込み</button><a class="fu-button fu-button--secondary" href="{% url 'facility-user-list' %}">すべて解除</a></div>
+          </div>
+        {% if form.errors %}<div class="fu-message fu-message--error" role="alert">検索条件を確認してください。{{ form.errors }}</div>{% endif %}
+      </section>
+      <section class="fu-card fu-results-card" aria-labelledby="results-heading">
+        <div class="fu-results-heading"><div><p class="fu-eyebrow">検索結果</p><h2 id="results-heading">施設利用者 <span class="fu-count">{{ result_count }}名</span></h2><p class="fu-active-filters">{% if filter_summary %}適用中：{{ filter_summary|join:" ・ " }}{% else %}現在の条件に一致する利用者を表示しています。{% endif %}</p></div>
+          <details class="fu-column-picker"><summary>表示する列</summary><div class="fu-column-picker__panel"><p>氏名・氏名カナと絞り込み中の列は常に表示します。</p><div class="fu-column-options">{% for value,label in form.columns.field.choices %}<label><input type="checkbox" name="columns" value="{{ value }}" {% if value in visible_columns %}checked{% endif %} {% if value in forced_columns %}disabled{% endif %}>{{ label }}{% if value in forced_columns %}<input type="hidden" name="columns" value="{{ value }}">{% endif %}</label>{% endfor %}</div><button type="submit" class="fu-button fu-button--secondary">表示を更新</button></div></details>
+        </div>
+        <div class="fu-table-scroll"><table class="fu-table"><thead><tr>
+          <th data-column="full_name" class="{% if 'full_name' not in visible_columns %}is-hidden{% endif %}">氏名</th>
+          <th data-column="name_kana" class="{% if 'name_kana' not in visible_columns %}is-hidden{% endif %}"><span class="fu-sort-heading">氏名カナ<button class="fu-sort-toggle" type="button" data-sort-toggle aria-label="氏名カナの並び順を切替">{% if form.is_bound and form.data.kana_order == 'desc' %}降順 ↓{% else %}昇順 ↑{% endif %}</button></span></th>
+          <th data-column="care_level" class="{% if 'care_level' not in visible_columns %}is-hidden{% endif %}"><details class="fu-column-filter"><summary>要介護度 <span aria-hidden="true">⌄</span></summary><div class="fu-column-filter__panel"><strong>要介護度（いずれか）</strong>{{ form.care_levels }}<button type="submit" class="fu-button fu-button--secondary">この条件で表示</button></div></details></th>
+          <th data-column="status" class="{% if 'status' not in visible_columns %}is-hidden{% endif %}">利用状態</th>
+          <th data-column="attendance_days" class="{% if 'attendance_days' not in visible_columns %}is-hidden{% endif %}"><details class="fu-column-filter"><summary>基本通所曜日 <span aria-hidden="true">⌄</span></summary><div class="fu-column-filter__panel"><strong>該当する曜日をすべて含む</strong>{{ form.attendance_days }}<button type="submit" class="fu-button fu-button--secondary">この条件で表示</button></div></details></th>
+          <th data-column="bathing_days" class="{% if 'bathing_days' not in visible_columns %}is-hidden{% endif %}"><details class="fu-column-filter"><summary>基本入浴曜日 <span aria-hidden="true">⌄</span></summary><div class="fu-column-filter__panel"><strong>該当する曜日をすべて含む</strong>{{ form.bathing_days }}<button type="submit" class="fu-button fu-button--secondary">この条件で表示</button></div></details></th>
+          <th data-column="facility_user_id" class="{% if 'facility_user_id' not in visible_columns %}is-hidden{% endif %}">施設利用者ID</th>
+        </tr></thead><tbody>
+        {% for row in rows %}<tr>
+          <td data-column="full_name" class="{% if 'full_name' not in visible_columns %}is-hidden{% endif %}"><a class="fu-name-link" href="{% url 'facility-user-detail' row.user.pk %}">{{ row.user.full_name }}</a></td>
+          <td data-column="name_kana" class="{% if 'name_kana' not in visible_columns %}is-hidden{% endif %}">{{ row.user.name_kana }}</td>
+          <td data-column="care_level" class="{% if 'care_level' not in visible_columns %}is-hidden{% endif %}">{{ row.user.get_care_level_display }}</td>
+          <td data-column="status" class="{% if 'status' not in visible_columns %}is-hidden{% endif %}"><span class="fu-status fu-status--{{ row.status_key }}">{{ row.status }}</span></td>
+          <td data-column="attendance_days" class="{% if 'attendance_days' not in visible_columns %}is-hidden{% endif %}">{{ row.attendance_days }}</td>
+          <td data-column="bathing_days" class="{% if 'bathing_days' not in visible_columns %}is-hidden{% endif %}">{{ row.bathing_days }}</td>
+          <td data-column="facility_user_id" class="{% if 'facility_user_id' not in visible_columns %}is-hidden{% endif %}">{{ row.user.pk }}</td>
+        </tr>{% empty %}<tr><td class="fu-empty" colspan="7">条件に一致する利用者はいません。検索条件を変更するか、すべて解除してください。</td></tr>{% endfor %}
+        </tbody></table></div>
+      </section>
+    </form>
+  </main>
 </body>
 </html>

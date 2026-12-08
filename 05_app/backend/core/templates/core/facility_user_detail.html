@@ -1,115 +1,94 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{% if is_new %}施設利用者登録{% else %}利用者詳細{% endif %} | Project A</title></head>
-<body>
-<main>
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% if is_new %}利用者の新規登録{% else %}施設利用者詳細{% endif %} | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-facility-user/facility-user-theme.css' %}?v=1.3">
+  <script src="{% static 'core/staff-facility-user/facility-user.js' %}?v=1.1" defer></script>
+</head>
+<body class="facility-user-page">
+  <header class="fu-header">
+    <a class="fu-header__back" href="{% url 'facility-user-list' %}">一覧へ戻る</a>
+    <div class="fu-header__title"><h1>{% if is_new %}施設利用者管理{% else %}施設利用者の詳細{% endif %}</h1><span>{% if is_new %}基本情報とケア情報を登録します。{% else %}利用者情報と登録済みの設定を確認できます。{% endif %}</span></div>
+  </header>
+  <main class="fu-shell fu-shell--detail">
   {% if is_new %}
-    <h1>施設利用者登録</h1>
-    <p><a href="{% url 'facility-user-list' %}">施設利用者一覧へ戻る</a></p>
-    <p>基本情報・ケア情報を保存するとNo.4が作成され、利用開始日は「利用開始前（未定）」となります。</p>
-    <form method="post">
+    <div class="fu-page-heading"><div><p class="fu-eyebrow">登録ステップ 1 / 3</p><h2>利用者を新規登録</h2></div><a class="fu-button fu-button--secondary" href="{% url 'facility-user-list' %}">登録せず一覧へ戻る</a></div>
+    <div class="fu-next-guide"><strong>登録の流れ</strong><ol><li aria-current="step">基本情報・ケア情報</li><li>基本通所・入浴曜日</li><li>利用開始日</li></ol><p>最初に基本情報を登録します。曜日設定と利用開始日は、保存後に利用者詳細から登録できます。利用開始日は同日付の曜日設定が登録済みの場合に登録できます。</p></div>
+    {% if create_form.non_field_errors %}<div class="fu-message fu-message--error" role="alert">{{ create_form.non_field_errors }}</div>{% endif %}
+    <form method="post" class="fu-create-form">
       {% csrf_token %}
-      <section><h2>① 基本情報・利用状態</h2>
-        {{ create_form.full_name.label_tag }} {{ create_form.full_name }} {{ create_form.full_name.errors }}
-        {{ create_form.name_kana.label_tag }} {{ create_form.name_kana }} {{ create_form.name_kana.errors }}
-        {{ create_form.care_level.label_tag }} {{ create_form.care_level }} {{ create_form.care_level.errors }}
-        {{ create_form.date_of_birth.label_tag }} {{ create_form.date_of_birth }} {{ create_form.date_of_birth.errors }}
-        {{ create_form.gender.label_tag }} {{ create_form.gender }} {{ create_form.gender.errors }}
-        {{ create_form.resident_address.label_tag }} {{ create_form.resident_address }} {{ create_form.resident_address.errors }}
-        <p>利用開始日：未定／利用状態：利用開始前（保存後、③-Aで登録できます）</p>
+      <div class="fu-detail-grid fu-detail-grid--new">
+        <details class="fu-card fu-section" data-accordion data-mobile-open="true" open>
+          <summary><span><small>登録する情報</small><strong>① 基本情報・利用状態</strong></span><span class="fu-accordion-icon" aria-hidden="true"></span></summary>
+          <div class="fu-section__body">
+            {% for field in create_form %}{% if field.name in 'full_name name_kana care_level date_of_birth gender resident_address' %}<label class="fu-field fu-field--stacked" for="{{ field.id_for_label }}"><span>{{ field.label }}{% if field.field.required %}<em>必須</em>{% else %}<small>任意</small>{% endif %}</span>{{ field }}{% if field.help_text %}<small class="fu-help">{{ field.help_text }}</small>{% endif %}{% for error in field.errors %}<span class="fu-error">{{ error }}</span>{% endfor %}</label>{% endif %}{% endfor %}
+            <div class="fu-status-note"><span class="fu-status fu-status--before">利用開始前</span><p>利用開始日は未定です。保存後に曜日設定を登録し、同日付の曜日設定がある場合に開始日を登録できます。</p></div>
+          </div>
+        </details>
+        <details class="fu-card fu-section" data-accordion data-mobile-open="true" open>
+          <summary><span><small>必要な配慮を記録</small><strong>② ケア情報</strong></span><span class="fu-accordion-icon" aria-hidden="true"></span></summary>
+          <div class="fu-section__body">
+            {% for field in create_form %}{% if field.name in 'body_condition cognitive_condition health_notes care_notes remarks' %}<label class="fu-field fu-field--stacked fu-field--textarea" for="{{ field.id_for_label }}"><span>{{ field.label }}<small>任意</small></span>{{ field }}{% for error in field.errors %}<span class="fu-error">{{ error }}</span>{% endfor %}</label>{% endif %}{% endfor %}
+          </div>
+        </details>
+      </div>
+      <section class="fu-card fu-submit-card">
+        <p>入力内容を確認してから登録してください。登録後も曜日設定と利用開始日は別々に登録できます。</p>
+        <label class="fu-confirm-check">{{ create_form.confirm_registration }}<span>{{ create_form.confirm_registration.label }}{% for error in create_form.confirm_registration.errors %}<small class="fu-error">{{ error }}</small>{% endfor %}</span></label>
+        <div class="fu-actions"><a class="fu-button fu-button--secondary" href="{% url 'facility-user-list' %}">キャンセル</a><button class="fu-button fu-button--primary" type="submit">基本情報を登録する</button></div>
       </section>
-      <section><h2>② ケア情報</h2>
-        {{ create_form.body_condition.label_tag }} {{ create_form.body_condition }}
-        {{ create_form.cognitive_condition.label_tag }} {{ create_form.cognitive_condition }}
-        {{ create_form.health_notes.label_tag }} {{ create_form.health_notes }}
-        {{ create_form.care_notes.label_tag }} {{ create_form.care_notes }}
-        {{ create_form.remarks.label_tag }} {{ create_form.remarks }}
-      </section>
-      {% if create_form.non_field_errors %}<div role="alert">{{ create_form.non_field_errors }}</div>{% endif %}
-      {{ create_form.confirm_registration }} {{ create_form.confirm_registration.label_tag }} {{ create_form.confirm_registration.errors }}
-      <button type="submit">No.4を登録</button>
     </form>
   {% else %}
-    <h1>利用者詳細</h1>
-    <p><a href="{% url 'facility-user-list' %}">施設利用者一覧へ戻る</a></p>
-    {% if message %}<p role="alert">{{ message }}</p>{% endif %}
-    {% if next_action %}<aside><h2>次の登録案内</h2><p>{{ next_action }}</p></aside>{% endif %}
-    <section id="basic-info"><h2>① 基本情報・利用状態</h2>
-      <dl>
-        <dt>氏名</dt><dd>{{ facility_user.full_name }}</dd><dt>氏名カナ</dt><dd>{{ facility_user.name_kana|default:"－" }}</dd>
-        <dt>要介護度</dt><dd>{{ facility_user.get_care_level_display }}</dd><dt>生年月日</dt><dd>{{ facility_user.date_of_birth|default:"－" }}</dd>
-        <dt>性別</dt><dd>{{ facility_user.gender|default:"－" }}</dd><dt>利用者住所</dt><dd>{{ facility_user.resident_address|default:"－" }}</dd>
-        <dt>利用状態</dt><dd>{{ status }}</dd>
-      </dl>
-    </section>
-    <section id="care-info"><h2>② ケア情報</h2>
-      {% if facility_user.body_condition or facility_user.cognitive_condition or facility_user.health_notes or facility_user.care_notes or facility_user.remarks %}
-      <dl><dt>身体機能・状態</dt><dd>{{ facility_user.body_condition|default:"－" }}</dd><dt>認知機能・状態</dt><dd>{{ facility_user.cognitive_condition|default:"－" }}</dd>
-      <dt>健康状態・留意事項</dt><dd>{{ facility_user.health_notes|default:"－" }}</dd><dt>介助上の注意事項</dt><dd>{{ facility_user.care_notes|default:"－" }}</dd><dt>備考</dt><dd>{{ facility_user.remarks|default:"－" }}</dd></dl>
-      {% else %}<p>未登録</p>{% endif %}
-    </section>
-    <section id="utilization"><h2>③ 利用期間・基本利用曜日</h2>
-      <section id="start-date"><h3>③-A 利用期間</h3>
-        <dl><dt>利用開始日</dt><dd>{{ facility_user.start_date|default:"未定" }}</dd>
-        <dt>休止開始日</dt><dd>{{ facility_user.suspension_start_date|default:"－" }}</dd>
-        <dt>利用再開日</dt><dd>{{ facility_user.resumption_date|default:"－" }}</dd>
-        <dt>利用終了日</dt><dd>{{ facility_user.end_date|default:"－" }}</dd></dl>
-        {% if start_form %}
-          <form method="post" action="{% url 'facility-user-start-date' facility_user.pk %}">{% csrf_token %}
-            <h4>利用開始日を登録</h4><p>入力日と同日付の登録済みNo.37が必要です。No.37の日付は自動入力しません。</p>
-            {{ start_form.as_p }}<button type="submit">利用開始日を保存</button>
-          </form>
-        {% elif facility_user.start_date is None and not versions %}<p>先に③-BでNo.37を登録してください。</p>{% endif %}
-      </section>
-      <section id="weekly-plan"><h3>③-B 基本利用曜日</h3>
-        <p>基本通所曜日：{{ attendance_days }}</p><p>基本入浴曜日：{{ bathing_days }}</p>
-        {% if versions %}<h4>登録済み設定版</h4><ul>{% for version in versions %}<li>{{ version.effective_date }}／{{ version.version_status }}</li>{% endfor %}</ul>{% endif %}
-        {% if weekly_form %}
-          {% if weekly_stage == "review" %}
-            <h4>保存前確認</h4>
-            <dl><dt>対象施設利用者</dt><dd>{{ facility_user.full_name }}（No.4 ID: {{ facility_user.pk }}）</dd>
-              <dt>適用開始日</dt><dd>{{ review_values.effective_date }}</dd>
-              <dt>変更前のNo.37</dt><dd>初回未登録</dd>
-              <dt>影響期間</dt><dd>適用開始日以降。今後、後続設定版が登録されるまでこの曜日設定が適用されます。</dd>
-              <dt>既存No.9への影響</dt><dd>新規利用者の初回設定です。既存No.9予定の変更対象はありません。No.9の日別予定機能は後続工程です。</dd>
-            </dl>
-            <h5>通所・入浴曜日</h5><ul>{% for label, value in review_weekdays %}<li>{{ label }}：{{ value }}</li>{% endfor %}</ul>
-            {% if weekly_form.warnings %}<ul role="status">{% for warning in weekly_form.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}
-            {% if review_mismatch_days %}<p>該当曜日：{{ review_mismatch_days|join:"、" }}</p>{% endif %}
-            {% if review_empty_days %}<p>全14曜日：{{ review_empty_days|join:"・" }}（設定なし）</p>{% endif %}
-            <form method="post" action="{% url 'facility-user-weekly-plan-new' facility_user.pk %}">{% csrf_token %}
-              <input type="hidden" name="stage" value="confirm"><input type="hidden" name="review_token" value="{{ review_token }}">
-              {{ review_form.as_p }}<button type="submit">確認してNo.37を確定</button>
-            </form>
-            <form method="post" action="{% url 'facility-user-weekly-plan-new' facility_user.pk %}">{% csrf_token %}
-              <input type="hidden" name="stage" value="edit"><input type="hidden" name="review_token" value="{{ review_token }}">
-              <button type="submit">入力に戻って修正</button>
-            </form>
-          {% else %}
-            <form method="post" action="{% url 'facility-user-weekly-plan-new' facility_user.pk %}">{% csrf_token %}
-              <input type="hidden" name="stage" value="input">
-              <h4>初回設定版を入力</h4><p>14曜日は未選択から始まります。全項目を選択し、次の画面で内容を確認してください。</p>
-              {% for field in weekly_form %}{{ field.label_tag }} {{ field }} {{ field.errors }}{% endfor %}
-              {% if weekly_form.non_field_errors %}<div role="alert">{{ weekly_form.non_field_errors }}</div>{% endif %}
-              <button type="submit">保存前確認へ</button>
-            </form>
-          {% endif %}
-        {% endif %}
-      </section>
-    </section>
-    <section id="family-contact"><h2>④ 家族窓口情報</h2>
-      {% if family_contact_status == "未登録" %}<p>家族窓口情報：未登録</p>{% else %}
-      <dl><dt>窓口者氏名</dt><dd>{{ facility_user.contact_name|default:"－" }}</dd><dt>本人との続柄</dt><dd>{{ facility_user.contact_relationship|default:"－" }}</dd>
-      <dt>窓口電話番号</dt><dd>{{ facility_user.contact_phone|default:"－" }}</dd><dt>窓口メールアドレス</dt><dd>{{ facility_user.contact_email|default:"－" }}</dd><dt>窓口者住所</dt><dd>{{ facility_user.contact_address|default:"－" }}</dd></dl>{% endif %}
-      <h3>④-B システムアカウント情報</h3><p>{{ account_status }}</p>
-      {% if family_deadline_stopped %}<p>アクセス状態：期限により停止</p>{% endif %}
-      {% if family_account_detail_url %}<p><a href="{{ family_account_detail_url }}">家族・本人アカウントを管理</a></p>{% endif %}
-      {% if family_account_new_url %}<p><a href="{{ family_account_new_url }}">家族・本人アカウントを登録</a></p>{% endif %}
-    </section>
-    {% if bath_history %}<section id="bath-history"><h2>入浴記録（過去）</h2><ul>{% for record in bath_history %}
-      <li>{{ record.bath_plan.target_date|date:"Y-m-d" }} · {{ record.bath_plan.bath_slot.start_time|time:"H:i" }} · {{ record.implementation_status }} · 確認 {{ record.confirmation_status }} · <a href="{% url 'bath-record-detail' record.pk %}">詳細・訂正・削除</a></li>
-    {% endfor %}</ul></section>{% endif %}
+    <div class="fu-detail-intro"><div><p class="fu-eyebrow">施設利用者</p><h2>{{ facility_user.full_name }}</h2><p class="fu-kana">{{ facility_user.name_kana|default:"氏名カナ未登録" }}</p></div><span class="fu-status fu-status--{{ status_key }}">{{ status }}</span></div>
+    {% if message %}<div class="fu-message fu-message--{% if start_form.errors or weekly_form.errors %}error{% else %}info{% endif %}" role="alert">{{ message }}{% if start_form.errors %}{{ start_form.errors }}{% endif %}{% if weekly_form.errors %}{{ weekly_form.errors }}{% endif %}</div>{% endif %}
+    {% if next_action %}<aside class="fu-next-guide"><div><p class="fu-eyebrow">次にできる登録</p><h2>次の手順をご案内します</h2><p>{{ next_action }}</p></div><a class="fu-button fu-button--primary" href="#{{ next_action_target }}">該当する設定を確認</a></aside>{% endif %}
+    <div class="fu-detail-grid">
+      <details class="fu-card fu-section" data-accordion data-mobile-open="true" open>
+        <summary><span><small>本人を識別する情報</small><strong>① 基本情報・利用状態</strong></span><span class="fu-accordion-icon" aria-hidden="true"></span></summary>
+        <div class="fu-section__body"><dl class="fu-data-grid">
+          <div><dt>氏名</dt><dd>{{ facility_user.full_name }}</dd></div><div><dt>氏名カナ</dt><dd>{{ facility_user.name_kana|default:"－" }}</dd></div>
+          <div><dt>要介護度</dt><dd>{{ facility_user.get_care_level_display }}</dd></div><div><dt>生年月日</dt><dd>{{ facility_user.date_of_birth|default:"－" }}</dd></div>
+          <div><dt>性別</dt><dd>{{ facility_user.gender|default:"－" }}</dd></div><div class="fu-data-grid__wide"><dt>利用者住所</dt><dd>{{ facility_user.resident_address|default:"－"|linebreaksbr }}</dd></div>
+          <div><dt>現在の利用状態</dt><dd><span class="fu-status fu-status--{{ status_key }}">{{ status }}</span></dd></div>
+        </dl><p class="fu-readonly-note">現在は登録内容の参照のみ可能です。</p></div>
+      </details>
+      <details class="fu-card fu-section" data-accordion open>
+        <summary><span><small>日々の支援に関する情報</small><strong>② ケア情報</strong></span><span class="fu-accordion-icon" aria-hidden="true"></span></summary>
+        <div class="fu-section__body">{% if facility_user.body_condition or facility_user.cognitive_condition or facility_user.health_notes or facility_user.care_notes or facility_user.remarks %}<dl class="fu-data-grid fu-data-grid--compact">
+          <div><dt>身体機能・状態</dt><dd>{{ facility_user.body_condition|default:"－"|linebreaksbr }}</dd></div><div><dt>認知機能・状態</dt><dd>{{ facility_user.cognitive_condition|default:"－"|linebreaksbr }}</dd></div>
+          <div class="fu-data-grid__wide"><dt>健康状態・留意事項</dt><dd>{{ facility_user.health_notes|default:"－"|linebreaksbr }}</dd></div><div class="fu-data-grid__wide"><dt>介助上の注意事項</dt><dd>{{ facility_user.care_notes|default:"－"|linebreaksbr }}</dd></div><div class="fu-data-grid__wide"><dt>備考</dt><dd>{{ facility_user.remarks|default:"－"|linebreaksbr }}</dd></div>
+        </dl>{% else %}<p class="fu-empty-state">ケア情報は未登録です。</p>{% endif %}<p class="fu-readonly-note">現在は登録内容の参照のみ可能です。</p></div>
+      </details>
+      <details class="fu-card fu-section" data-accordion data-section="utilization" {% if weekly_form or start_form %}open{% else %}open{% endif %}>
+        <summary><span><small>利用期間と曜日設定</small><strong>③ 利用期間・基本利用曜日</strong></span><span class="fu-accordion-icon" aria-hidden="true"></span></summary>
+        <div class="fu-section__body">
+          <section id="start-date" class="fu-subsection"><div class="fu-subsection__heading"><h3>③-A 利用期間</h3></div><dl class="fu-data-grid">
+            <div><dt>利用開始日</dt><dd>{{ facility_user.start_date|default:"未定" }}</dd></div><div><dt>休止開始日</dt><dd>{{ facility_user.suspension_start_date|default:"－" }}</dd></div>
+            <div><dt>利用再開日</dt><dd>{{ facility_user.resumption_date|default:"－" }}</dd></div><div><dt>利用終了日</dt><dd>{{ facility_user.end_date|default:"－" }}</dd></div>
+          </dl>{% if scheduled_changes %}<h4 class="fu-mini-heading">今後の予定</h4><ul class="fu-schedule-list">{% for item in scheduled_changes %}<li><time>{{ item.date|date:"Y年n月j日" }}</time><span>{{ item.label }}</span></li>{% endfor %}</ul>{% endif %}
+          {% if start_form %}<form method="post" action="{% url 'facility-user-start-date' facility_user.pk %}" class="fu-inline-form">{% csrf_token %}<h4>利用開始日を登録</h4><p>入力日と同じ適用開始日の登録済み曜日設定が必要です。日付は自動入力されません。</p>{{ start_form.as_p }}<button class="fu-button fu-button--primary" type="submit">利用開始日を登録する</button></form>{% elif facility_user.start_date is None and not versions %}<p class="fu-inline-note">先に基本通所・入浴曜日を登録してください。</p>{% endif %}
+          <p class="fu-readonly-note">現在は登録内容の参照のみ可能です。</p></section>
+          <section id="weekly-plan" class="fu-subsection"><div class="fu-subsection__heading"><h3>③-B 基本利用曜日</h3></div>
+            {% if active_weekly %}<div class="fu-weekly-table-wrap"><table class="fu-weekly-table"><thead><tr><th>設定</th><th>日</th><th>月</th><th>火</th><th>水</th><th>木</th><th>金</th><th>土</th></tr></thead><tbody><tr><th>基本通所</th>{% for value in attendance_week_values %}<td class="{% if value == '○' %}is-active{% endif %}">{{ value }}</td>{% endfor %}</tr><tr><th>基本入浴</th>{% for value in bathing_week_values %}<td class="{% if value == '○' %}is-active{% endif %}">{{ value }}</td>{% endfor %}</tr></tbody></table></div><p class="fu-plan-version">適用開始日：{{ active_weekly.effective_date|date:"Y年n月j日" }}{% if attendance_days == "設定なし" and bathing_days == "設定なし" %}<span class="fu-status fu-status--muted">設定なし</span>{% endif %}</p>{% else %}<p class="fu-empty-state">適用中の基本利用曜日は未設定です。</p>{% endif %}
+            {% if versions %}<details class="fu-version-list"><summary>登録済みの設定版（{{ versions|length }}）</summary><ul>{% for version in versions %}<li>{{ version.effective_date|date:"Y年n月j日" }}／{{ version.version_status }}</li>{% endfor %}</ul></details>{% endif %}
+            {% if weekly_form %}{% if weekly_stage == "review" %}<div class="fu-review-panel"><h4>保存前に内容を確認</h4><dl><div><dt>対象利用者</dt><dd>{{ facility_user.full_name }}</dd></div><div><dt>適用開始日</dt><dd>{{ review_values.effective_date }}</dd></div><div><dt>変更前</dt><dd>初回の曜日設定</dd></div><div><dt>影響期間</dt><dd>適用開始日以降。後続設定版が登録されるまで適用されます。</dd></div><div><dt>既存の利用予定への影響</dt><dd>初回設定のため、既存の利用予定への影響はありません。</dd></div></dl><h5>通所・入浴曜日</h5><ul class="fu-review-days">{% for label,value in review_weekdays %}<li>{{ label }}：{{ value }}</li>{% endfor %}</ul>{% if weekly_form.warnings %}<ul class="fu-warning-list" role="status">{% for warning in weekly_form.warnings %}<li>{{ warning }}</li>{% endfor %}</ul>{% endif %}{% if review_mismatch_days %}<p>該当曜日：{{ review_mismatch_days|join:"、" }}</p>{% endif %}{% if review_empty_days %}<p>全14曜日：設定なしで登録します。</p>{% endif %}<form method="post" action="{% url 'facility-user-weekly-plan-new' facility_user.pk %}" class="fu-inline-form">{% csrf_token %}<input type="hidden" name="stage" value="confirm"><input type="hidden" name="review_token" value="{{ review_token }}">{{ review_form.as_p }}<button class="fu-button fu-button--primary" type="submit">確認して曜日設定を登録</button></form><form method="post" action="{% url 'facility-user-weekly-plan-new' facility_user.pk %}">{% csrf_token %}<input type="hidden" name="stage" value="edit"><input type="hidden" name="review_token" value="{{ review_token }}"><button class="fu-button fu-button--secondary" type="submit">入力に戻って修正</button></form></div>
+            {% else %}<form method="post" action="{% url 'facility-user-weekly-plan-new' facility_user.pk %}" class="fu-inline-form fu-weekly-input">{% csrf_token %}<input type="hidden" name="stage" value="input"><h4>基本通所・入浴曜日を登録</h4><p>曜日はすべて未選択から始まります。14項目を選び、確認画面で内容を確定してください。</p><div class="fu-weekly-fields">{% for field in weekly_form %}<label class="fu-field"><span>{{ field.label }}</span>{{ field }}{% for error in field.errors %}<small class="fu-error">{{ error }}</small>{% endfor %}</label>{% endfor %}</div>{% if weekly_form.non_field_errors %}<div class="fu-message fu-message--error" role="alert">{{ weekly_form.non_field_errors }}</div>{% endif %}<button class="fu-button fu-button--primary" type="submit">内容を確認する</button></form>{% endif %}{% endif %}
+            <p class="fu-readonly-note">現在は登録内容の参照のみ可能です。</p>
+          </section>
+        </div>
+      </details>
+      <details class="fu-card fu-section" data-accordion open>
+        <summary><span><small>連絡窓口と利用アカウント</small><strong>④ 家族窓口情報</strong></span><span class="fu-accordion-icon" aria-hidden="true"></span></summary>
+        <div class="fu-section__body"><section class="fu-subsection"><div class="fu-subsection__heading"><h3>④-A 家族窓口情報</h3></div>
+          {% if family_contact_status == "未登録" %}<p class="fu-empty-state">家族窓口情報は未登録です。</p>{% else %}<dl class="fu-data-grid fu-data-grid--compact"><div><dt>窓口者氏名</dt><dd>{{ facility_user.contact_name|default:"－" }}</dd></div><div><dt>本人との続柄</dt><dd>{{ facility_user.contact_relationship|default:"－" }}</dd></div><div class="fu-data-grid__wide"><dt>窓口電話番号</dt><dd>{{ facility_user.contact_phone|default:"－" }}</dd></div><div class="fu-data-grid__wide"><dt>窓口メールアドレス</dt><dd>{{ facility_user.contact_email|default:"－" }}</dd></div><div class="fu-data-grid__wide"><dt>窓口者住所</dt><dd>{{ facility_user.contact_address|default:"－"|linebreaksbr }}</dd></div></dl>{% endif %}<p class="fu-readonly-note">現在は登録内容の参照のみ可能です。</p></section>
+          <section class="fu-subsection"><div class="fu-subsection__heading"><h3>④-B システムアカウント情報</h3></div><p>{{ account_status }}</p>{% if family_deadline_stopped %}<p class="fu-message fu-message--info">期限によりアクセスが停止しています。</p>{% endif %}{% if family_account_detail_url %}<a class="fu-button fu-button--secondary" href="{{ family_account_detail_url }}">家族・本人アカウントを管理</a>{% endif %}{% if family_account_new_url %}<a class="fu-button fu-button--secondary" href="{{ family_account_new_url }}">家族・本人アカウントを登録</a>{% endif %}</section>
+        </div>
+      </details>
+    </div>
+    {% if bath_history %}<section class="fu-card fu-history"><h2>過去の入浴記録</h2><ul>{% for record in bath_history %}<li>{{ record.bath_plan.target_date|date:"Y年n月j日" }} · {{ record.bath_plan.bath_slot.start_time|time:"H:i" }} · {{ record.implementation_status }} · 確認 {{ record.confirmation_status }} · <a href="{% url 'bath-record-detail' record.pk %}">記録詳細</a></li>{% endfor %}</ul></section>{% endif %}
   {% endif %}
-</main>
+  </main>
 </body>
 </html>

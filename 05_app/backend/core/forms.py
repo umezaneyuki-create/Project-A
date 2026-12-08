@@ -883,17 +883,46 @@ class FacilityUserListForm(forms.Form):
         ("休止", "休止"),
         ("利用終了", "利用終了"),
     )
+    DAY_FILTER_CHOICES = (
+        ("sun", "日"), ("mon", "月"), ("tue", "火"), ("wed", "水"),
+        ("thu", "木"), ("fri", "金"), ("sat", "土"),
+        ("__unset__", "未設定"), ("__none__", "設定なし"),
+    )
+    COLUMN_CHOICES = (
+        ("full_name", "氏名"), ("name_kana", "氏名カナ"), ("care_level", "要介護度"),
+        ("status", "利用状態"), ("attendance_days", "基本通所曜日"),
+        ("bathing_days", "基本入浴曜日"), ("facility_user_id", "施設利用者ID"),
+    )
     full_name = forms.CharField(label="氏名", required=False, strip=True)
     name_kana = forms.CharField(label="氏名カナ", required=False, strip=True)
-    statuses = forms.MultipleChoiceField(label="利用状態", required=False, choices=STATUS_CHOICES)
+    statuses = forms.MultipleChoiceField(label="利用状態", required=False, choices=STATUS_CHOICES, widget=forms.CheckboxSelectMultiple)
     before_start = forms.BooleanField(label="利用開始前の利用者を表示", required=False)
     kana_order = forms.ChoiceField(label="氏名カナ順", choices=(("asc", "昇順"), ("desc", "降順")), required=False)
+    care_levels = forms.MultipleChoiceField(
+        label="要介護度", required=False, choices=FacilityUser.CareLevel.choices,
+        widget=forms.CheckboxSelectMultiple,
+    )
+    attendance_days = forms.MultipleChoiceField(
+        label="基本通所曜日", required=False, choices=DAY_FILTER_CHOICES,
+        widget=forms.CheckboxSelectMultiple,
+    )
+    bathing_days = forms.MultipleChoiceField(
+        label="基本入浴曜日", required=False, choices=DAY_FILTER_CHOICES,
+        widget=forms.CheckboxSelectMultiple,
+    )
+    columns = forms.MultipleChoiceField(
+        label="表示する列", required=False, choices=COLUMN_CHOICES,
+        widget=forms.CheckboxSelectMultiple,
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if not self.is_bound:
             self.initial.setdefault("statuses", ["利用中"])
             self.initial.setdefault("kana_order", "asc")
+            self.initial.setdefault("columns", [
+                "full_name", "name_kana", "care_level", "status", "attendance_days", "bathing_days",
+            ])
 
 
 class FacilityUserCreateForm(forms.Form):
