@@ -518,6 +518,62 @@ A33-F01、入浴希望の事後訂正、FR-48・FR-49実AI読取未達、A34関�
 
 BR18／FR113／NFR50／DR57／Entity34／Attribute352／設計ルール189、Traceability Requirements238／Links429／Coverage238／Checks10/10 OKを維持する。DEC-220以前の決定を上書きせず、A-4実装には着手しない。
 
+## 2026-12-08 追記｜A-4 入浴・記録設定のUI・ビジュアルデザイン工程正式完了（DEC-224）
+
+2026-12-08 12:30、ユーザーはD71〜D73を承認し、A43「入浴・記録設定」（入浴枠設定を含む）のUI・ビジュアルデザイン工程を正式完了とした。A43の最終受入、A-4全体、第30作業単位全体、Project A全体、本番稼働準備の完了とは区別する。
+
+### 実装・設計経過と現行仕様
+
+- A43-01の既存仕様・実装調査、A43-02の基本ビジュアル・安全性改善を経て、確認情報管理を既存セッション内の一時キーではなく専用技術モデルで管理する方式へ整理した。D65〜D68の承認済み範囲を実装・検証し、A43の業務要件・権限・既存データ構造・No.32設定構造・No.29監査条件は維持した。
+- 入浴・記録設定は「安心を支える」テーマ、PC左右約40：60、狭幅の縦配置とする。水分換算量と健康基準値を別セクション・独立保存とし、それぞれ編集モーダルと確定前確認モーダルを用いる。入浴枠設定は既存の独立画面を維持する。現行の詳細UI条件は`03_ui/screen-list.md`に同期した。
+- 水分換算量、健康基準値9項目、入浴枠の入力条件・保存前確認・変更なし処理はDEC-224の承認仕様を現行とする。変更なしの入浴枠確定ではNo.32・No.35・No.29に書き込まず、実質変更の版生成・旧版保持・一体保存および既存No.10・No.18保護を維持する。
+- `A43SettingConfirmation`／`core_a43_setting_confirmation`／マイグレーション0024は確認情報用の技術実装として記録する。業務Entity・Attribute採番や件数へ加算しない。確認情報はwater・health・bath_slots別、一回限り、操作者・セッション結合、期限・競合・ABA対策、保存失敗後の非復活を維持する。
+- F01〜F05の承認済み修正を維持。D69により既存760px以下の条件内でA43の2画面だけ葉装飾を非表示とし、PC・他画面・波形・背景を維持した。D70により数値入力は現行方式を維持し、専用増減ボタンを追加しない。ユーザー報告ではChromeの390×844px相当を含む画面チェック51項目すべて合格、追加ビジュアル調整不要。F06修正後のPCはソース上の維持確認であり実画面再確認未報告、実スマートフォンは未確認。
+
+### 技術検証と証跡
+
+| 検証段階 | 結果 |
+|---|---|
+| D65〜D68関連テスト（2026-12-08 10:07:55〜10:10:00） | 126件成功。既存採用結果であり、今回再実行していない |
+| 初回全件回帰 | 1,275件中1,272件成功、失敗3件、エラー0、skip0 |
+| 整合修正 | `tests.py`の既存2テストのみ。追加確認情報テーブル・初期行数期待の反映、および並行入浴枠テストのNo.32初期値を既存枠に一致させた。業務コード変更なし |
+| 個別再検証 | 2件中2件成功。実行ID `A43-individual-bd45539cf7a1491cb2a937986c88054f`、終了コード0 |
+| 最終全件回帰 | 1,275件中1,274件成功、既知TEST-R01のみ失敗、エラー0、skip0。2026-12-08 12:04:38〜12:19:13 JST、実行ID `643bd57105bb4f9dac21fcbe486e2e28`、終了コード1 |
+
+個別テストは`DatabaseConstraintTests.test_migrations_create_approved_business_tables_and_no_seed_rows`および`BathPlanConcurrencyTests.test_t19_2_21_slot_version_change_and_initial_plan_use_one_version_or_reject_stale_view`。全件回帰の唯一の失敗は`core.tests.FacilityDayIntegrationTests.test_no31_baseline_uses_confirmed_holiday_state`であり、`_baseline_open(target)`がTrueとなり期待値Falseに不一致。TEST-R01は未修正・未解決で引継ぐ。各段階のテスト件数は合算しない。
+
+テスト実行Pythonは`C:\Project A\05_app\backend\.venv\Scripts\python.exe`、作業ディレクトリは`C:\Project A\05_app\backend`。全件回帰コマンドは`& 'C:\Project A\05_app\backend\.venv\Scripts\python.exe' manage.py test --verbosity 1`。DB設定上の接続先は127.0.0.1:15432、PostgreSQL実接続先は172.19.0.2:5432。全件回帰の隔離元DBは`project_a_verify_643bd57105bb4f9dac21fcbe486e2e28`、テストDBは`test_project_a_verify_643bd57105bb4f9dac21fcbe486e2e28`。両DBは実行後残存なし。個別テストの隔離元DB・テストDBはそれぞれ`project_a_verify_a59b5e5742814410813dd1aaaea9762b`、`test_project_a_verify_a59b5e5742814410813dd1aaaea9762b`で、実行後残存なし。Djangoシステムチェック正常。両実行で対象14実装ファイルの直前・直後SHA-256は一致。D56・D68の証跡は次に保存されている：
+
+- `C:\Users\Lenovo\AppData\Local\Temp\A43-individual-bd45539cf7a1491cb2a937986c88054f\`
+- `C:\Users\Lenovo\AppData\Local\Temp\A43-full-643bd57105bb4f9dac21fcbe486e2e28\`
+
+D67で採用済みの126件については、当時の記録に実接続先ホスト・ポートがないため、後日の値による遡及補完をしていない。
+
+### 実画面・レビュー環境
+
+ユーザー報告では、レビュー環境準備後に0024をレビューDBへ適用し、既存のレビューDBデータ・写真を保全した。ユーザーによるChromeの390×844px相当幅を含む51項目の画面チェックはすべて合格と報告された。PCでのF06修正後画面は実ブラウザー再確認の報告がなく、実スマートフォンも未確認。画面表示の承認とすべての機能・安全条件の最終受入は区別する。
+
+### R02-V01〜V07の証跡区分
+
+既存`R02-V01-V07-evidence-map.txt`は、下記のサーバー側・Djangoテストクライアント・PostgreSQL証跡を示す。いずれも実ブラウザー固有の検証とは扱わない。
+
+| 項目 | 技術証跡 | 実ブラウザー固有の状態 |
+|---|---|---|
+| R02-V01 遅延応答とCookie・セッションキー | `A43ConfirmationStateTests.test_a43_delayed_old_cookie_after_key_rotation_logout_and_relogin_is_rejected`、`A43DedicatedConfirmationTests.test_a43_set_cookie_jar_uses_cookie_from_real_response_after_key_changes`。旧Cookie拒否・保存拒否を検証 | 実ネットワークで遅延した応答は未確認 |
+| R02-V02 ログアウト・再ログイン後の旧セッション | V01の同メソッドで旧セッション行消失、旧Cookie拒否、新セッション維持を検証 | ブラウザーの再認証操作は未確認 |
+| R02-V03 応答順序逆転と有効期限 | `A43ConfirmationStateTests.test_a43_multiple_expiry_responses_keep_same_key_and_monotonic_db_expiry`、`test_a43_concurrent_expiry_http_updates_are_monotonic_and_keep_same_key`。同一キー・期限単調性・逆順Cookie jar・2接続を検証 | 実ブラウザーCookie有効期限の逆順適用は未確認 |
+| R02-V04 保存直後のログアウト・遷移 | `A43ConfirmationStateTests.test_a43_save_then_concurrent_logout_does_not_restore_session_or_return_400`。保存・履歴・確認情報削除、非400応答、ログアウト後拒否・再送拒否を検証 | ブラウザーで直後に遷移する操作は未確認 |
+| R02-V05 再認証後の保存結果・二重保存防止 | V04で保存値と履歴1件、再送による追加書込なしを確認。`A43DedicatedConfirmationTests.test_same_confirmation_parallel_consume_has_one_winner_and_no_session_change`で並行消費1勝者を確認 | 再認証後に画面で保存結果を確認する流れは未確認。一部確認 |
+| R02-V06 A42下書き・プレビュー | `A43ConfirmationStateTests.test_a43_a41_and_staff_contact_parallel_http_requests_preserve_session_state`、`test_a42_http_session_preview_races_a43_confirmation_without_losing_either_result`、`test_a42_cancelled_publication_preview_is_not_restored_by_parallel_a43_expiry` | A42全下書き操作をブラウザーで確認したものではない |
+| R02-V07 残存リスク | 既存証跡にブラウザー複数タブ、実ネットワーク遅延、Cookie jar競合、ログアウト後遷移、手動二重送信の証跡なし | リスク受容は設計チーム・ユーザー判断。D72で最終統合検証へ引継ぎ |
+
+### A-4の進捗・引継ぎ
+
+- A41〜A43の3/10改善単位が完了し、A-4は30％で継続中。画面グループ単位の基本ビジュアル改善は5/6。A40の14論理画面・24 URLパターン・18テンプレートは独立集計として維持。
+- 次工程はA44「活動マスタ管理」。具体的UI設計・実装は未着手とし、本記録で承認しない。
+- TEST-R01、R02-V01〜V07のブラウザー固有確認、保存・競合・エラー・権限別操作、フォーカス・寸法・実機等の既存最終受入残件、A41・A42以前の残件を引き継ぐ。その他のA3・AI・総合受入等の既存課題も解決済みとしない。
+- 保存済み設計基準値BR18／FR113／NFR50／DR57／Entity34／Attribute352／設計ルール189、Traceability Requirements238／Links429／Coverage238／Checks10/10 OKを維持する。今回再計算していない。要件、業務ER、Excel、トレーサビリティは変更しない。
+
 ## 2026-12-07 追記｜A-4 連絡帳・公開設定v1.3基本ビジュアル改善完了（DEC-223）
 
 ユーザーはA42「連絡帳・公開設定」v1.1〜v1.3の基本ビジュアル改善を正式完了とし、設計正本同期を承認した。A42の基本ビジュアル改善完了は全業務条件・全操作の最終受入、A-4全体、第30作業単位、Project A、本番稼働準備の完了を意味しない。

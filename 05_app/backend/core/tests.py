@@ -284,7 +284,7 @@ class FacilitySettingsTests(TestCase):
         self.assertContains(water, "水分1杯の標準換算量")
         self.assertNotContains(water, "連絡帳自動公開時刻")
 
-    def test_water_setting_requires_preview_then_confirm_and_does_not_change_old_records(self):
+    def test_water_setting_preview_does_not_change_settings_or_old_records(self):
         self.client.force_login(self.user)
         from core.models import WaterRecord
         old_record = WaterRecord.objects.create(
@@ -304,33 +304,12 @@ class FacilitySettingsTests(TestCase):
         self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity="No.32").exists())
 
-        canceled = self.client.get("/staff/settings/water-cup/")
-        self.assertEqual(canceled.status_code, 200)
+        returned = self.client.get("/staff/settings/water-cup/")
+        self.assertEqual(returned.status_code, 200)
         self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
-
-        confirmation = preview.context["confirmation"]
-        payload = {
-            "setting_action": "water", "confirmation_step": "confirm",
-            "confirmation_token": confirmation["token"],
-            **{item["name"]: item["value"] for item in confirmation["fields"]},
-        }
-        saved = self.client.post("/staff/settings/water-cup/", payload)
-        self.assertEqual(saved.status_code, 302)
-        self.assertEqual(SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value, "250")
-        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
         old_record.refresh_from_db()
         self.assertEqual((old_record.cup_count, old_record.cup_ml), (2, 200))
-
-        same_preview = self.client.post("/staff/settings/water-cup/", {
-            "setting_action": "water", "milliliters": "250",
-        })
-        same_confirmation = same_preview.context["confirmation"]
-        self.client.post("/staff/settings/water-cup/", {
-            "setting_action": "water", "confirmation_step": "confirm",
-            "confirmation_token": same_confirmation["token"],
-            **{item["name"]: item["value"] for item in same_confirmation["fields"]},
-        })
-        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+        self.assertFalse(OperationHistory.objects.filter(target_entity="No.32").exists())
 
     def test_water_setting_invalid_or_unconfirmed_values_are_not_saved(self):
         self.client.force_login(self.user)
@@ -347,7 +326,7 @@ class FacilitySettingsTests(TestCase):
         self.assertEqual(direct.status_code, 200)
         self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
 
-    def test_health_threshold_preview_confirms_all_nine_values_before_atomic_save(self):
+    def test_health_threshold_preview_shows_all_nine_values_without_saving(self):
         from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS
         self.client.force_login(self.user)
         values = {field: "" for field in HEALTH_THRESHOLD_FIELDS}
@@ -365,23 +344,11 @@ class FacilitySettingsTests(TestCase):
         self.assertFalse(SystemSetting.objects.filter(setting_category="健康測定").exists())
         self.assertFalse(OperationHistory.objects.filter(target_entity="No.32").exists())
 
-        canceled = self.client.get("/staff/settings/water-cup/")
-        self.assertEqual(canceled.status_code, 200)
+        returned = self.client.get("/staff/settings/water-cup/")
+        self.assertEqual(returned.status_code, 200)
         self.assertFalse(SystemSetting.objects.filter(setting_category="健康測定").exists())
 
-        confirmation = preview.context["confirmation"]
-        payload = {
-            "setting_action": "health", "confirmation_step": "confirm",
-            "confirmation_token": confirmation["token"],
-            **{item["name"]: item["value"] for item in confirmation["fields"]},
-        }
-        saved = self.client.post("/staff/settings/water-cup/", payload)
-        self.assertEqual(saved.status_code, 302)
-        self.assertEqual(SystemSetting.objects.filter(setting_category="健康測定", is_active=True).count(), 4)
-        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 4)
-
-    def test_health_threshold_confirmation_rejects_missing_tampered_and_expired_tokens(self):
-        from django.core import signing
+    def test_health_threshold_confirmation_rejects_missing_and_tampered_tokens(self):
         from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS
         self.client.force_login(self.user)
         values = {field: "" for field in HEALTH_THRESHOLD_FIELDS}
@@ -401,14 +368,6 @@ class FacilitySettingsTests(TestCase):
             {**base_payload, "confirmation_token": confirmation["token"][:-1] +
              ("A" if confirmation["token"][-1] != "A" else "B")},
         ]
-        signed_data = signing.loads(
-            confirmation["token"], salt="core.water-cup-setting-confirmation",
-        )
-        with patch("django.core.signing.time.time", return_value=1):
-            expired_token = signing.dumps(
-                signed_data, salt="core.water-cup-setting-confirmation",
-            )
-        attempts.append({**base_payload, "confirmation_token": expired_token})
 
         for payload in attempts:
             with self.subTest(token=payload.get("confirmation_token", "missing")):
@@ -498,6 +457,628 @@ class FacilitySettingsTests(TestCase):
         bad_spo2 = HealthThresholdForm({"oxygen_saturation_lower": "101"})
         self.assertFalse(bad_spo2.is_valid())
         self.assertIsNone(HealthThresholdForm().initial.get("temperature_lower"))
+
+    def test_a43_record_settings_pages_render_scoped_experience_assets_and_accessible_edit_dialogs(self):
+        self.client.force_login(self.user)
+        SystemSetting.objects.create(
+            setting_code="健康_SpO2_下限", setting_name="SpO₂下限", setting_category="健康測定",
+            setting_value="0", value_type="整数", unit="%",
+        )
+        water = self.client.get("/staff/settings/water-cup/")
+        self.assertEqual(water.status_code, 200)
+        self.assertContains(water, "core/bath-record-setting-experience.css?v=1.0")
+        self.assertContains(water, "core/bath-record-setting-experience.js?v=1.0")
+        self.assertContains(water, 'data-a43-page="records"')
+        self.assertContains(water, 'id="water-editor"')
+        self.assertContains(water, 'id="health-editor"')
+        self.assertContains(water, "収縮期血圧")
+        self.assertContains(water, "SpO₂")
+        self.assertEqual(water.content.count(b"data-a43-change-submit disabled"), 2)
+        self.assertContains(water, 'data-a43-baseline-field="milliliters"')
+        self.assertRegex(water.content.decode(), r"SpO₂.*?<td>0</td><td>—</td>")
+        self.assertNotContains(water, 'data-open-on-load="true"')
+
+        preview = self.client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": "250",
+        })
+        self.assertEqual(preview.status_code, 200)
+        self.assertContains(preview, 'id="setting-confirmation"')
+        self.assertContains(preview, 'name="confirm_change"')
+        self.assertContains(preview, 'name="confirmation_feature" value="water"')
+        self.assertContains(preview, 'name="setting_action" value="edit"')
+        self.assertContains(preview, 'name="confirmation_token"')
+        self.assertContains(preview, 'data-a43-confirm-submit disabled')
+        self.assertNotContains(preview, 'name="expected_state"')
+
+    def test_a43_health_confirmation_only_exposes_public_token_and_changed_rows(self):
+        from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS
+        self.client.force_login(self.user)
+        values = {field: "" for field in HEALTH_THRESHOLD_FIELDS}
+        values.update({"temperature_lower": "35.5", "pulse_upper": "100"})
+        preview = self.client.post("/staff/settings/water-cup/", {
+            "setting_action": "health", **values,
+        })
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(len(preview.context["confirmation"]["rows"]), 9)
+        self.assertEqual(preview.content.count(b"data-change-row"), 2)
+        self.assertContains(preview, "健康基準値の変更確認")
+        self.assertContains(preview, 'name="confirmation_feature" value="health"')
+        self.assertContains(preview, 'name="confirm_change"')
+        self.assertContains(preview, 'data-a43-confirm-submit disabled')
+        self.assertNotContains(preview, 'name="session_key"')
+        self.assertNotContains(preview, 'name="expected_state"')
+
+
+class FacilitySettingStateConcurrencyTests(TransactionTestCase):
+    """Service-level compare-and-save coverage using the real PostgreSQL locks."""
+
+    reset_sequences = True
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if connection.vendor != "postgresql":
+            raise unittest.SkipTest("PostgreSQL advisory-lock behavior is required")
+
+    def setUp(self):
+        from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS
+
+        self.role = PermissionRole.objects.create(
+            role_name="設定状態競合テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-STATE0000001", password="Facility-State-Test-Password-1",
+            permission_role=self.role, full_name="設定状態テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        FunctionPermission.objects.create(
+            permission_role=self.role, business_function="BATH_RECORD_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            edit_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.ALLOW,
+        )
+        self.health_fields = HEALTH_THRESHOLD_FIELDS
+
+    def _request(self, user=None):
+        return SimpleNamespace(user=user or self.staff)
+
+    def _health_values(self, temperature="35.5"):
+        return {field: (Decimal(temperature) if field == "temperature_lower" else None)
+                for field in self.health_fields}
+
+    def test_water_snapshot_is_read_only_and_distinguishes_absent_inactive_and_empty(self):
+        from core.services.facility_operations import water_cup_setting_state
+
+        absent = water_cup_setting_state()
+        self.assertFalse(absent["settings"]["WATER_CUP_STANDARD_ML"]["exists"])
+        self.assertIsNone(absent["settings"]["WATER_CUP_STANDARD_ML"]["latest_history_id"])
+        self.assertEqual(SystemSetting.objects.count(), 0)
+        row = SystemSetting.objects.create(
+            setting_code="WATER_CUP_STANDARD_ML", setting_name="水分1杯の標準換算量",
+            setting_category="水分", setting_value="", value_type="整数", unit="mL", is_active=False,
+        )
+        inactive_empty = water_cup_setting_state()["settings"]["WATER_CUP_STANDARD_ML"]
+        self.assertTrue(inactive_empty["exists"])
+        self.assertEqual(inactive_empty["id"], row.pk)
+        self.assertFalse(inactive_empty["is_active"])
+        self.assertEqual(inactive_empty["setting_value"], "")
+        self.assertIsNone(inactive_empty["latest_history_id"])
+        row.setting_value = "0"
+        row.is_active = True
+        row.save(update_fields=("setting_value", "is_active"))
+        self.assertEqual(water_cup_setting_state()["settings"]["WATER_CUP_STANDARD_ML"]["setting_value"], "0")
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_water_expected_state_saves_on_match_and_rejects_stale_state_without_writes(self):
+        from core.services.facility_operations import (
+            SettingStateConflict, save_water_cup_ml, water_cup_setting_state,
+        )
+
+        initial = water_cup_setting_state()
+        saved, changed = save_water_cup_ml(self._request(), "250", expected_state=initial)
+        self.assertTrue(changed)
+        self.assertEqual(saved.setting_value, "250")
+        history_count = OperationHistory.objects.filter(target_entity="No.32").count()
+        current = water_cup_setting_state()
+        saved.setting_value = "300"
+        saved.save(update_fields=("setting_value",))
+        with self.assertRaises(SettingStateConflict):
+            save_water_cup_ml(self._request(), "350", expected_state=current)
+        saved.refresh_from_db()
+        self.assertEqual(saved.setting_value, "300")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), history_count)
+
+    def test_d30_absent_state_is_distinct_and_first_registration_rejects_stale_confirmation(self):
+        from core.services.facility_operations import (
+            SettingStateConflict, save_water_cup_ml, water_cup_setting_state,
+        )
+
+        absent = water_cup_setting_state()
+        self.assertFalse(absent["settings"]["WATER_CUP_STANDARD_ML"]["exists"])
+        save_water_cup_ml(self._request(), "200", expected_state=absent)
+        existing = water_cup_setting_state()["settings"]["WATER_CUP_STANDARD_ML"]
+        self.assertTrue(existing["exists"])
+        self.assertIsInstance(existing["latest_history_id"], int)
+        with self.assertRaises(SettingStateConflict):
+            save_water_cup_ml(self._request(), "250", expected_state=absent)
+        self.assertEqual(SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value, "200")
+
+    def test_water_expected_state_rejects_missing_malformed_or_wrong_code(self):
+        from core.services.facility_operations import (
+            FacilityOperationError, save_water_cup_ml, water_cup_setting_state,
+        )
+
+        state = water_cup_setting_state()
+        malformed = {**state, "settings": {
+            "WATER_CUP_STANDARD_ML": {**state["settings"]["WATER_CUP_STANDARD_ML"], "setting_name": 7},
+        }}
+        missing_history_id = {**state, "settings": {
+            "WATER_CUP_STANDARD_ML": {
+                key: value for key, value in state["settings"]["WATER_CUP_STANDARD_ML"].items()
+                if key != "latest_history_id"
+            },
+        }}
+        for state in (None, {}, {"version": 2, "settings": {"wrong": {}}}, malformed, missing_history_id):
+            with self.subTest(state=state), self.assertRaises(FacilityOperationError):
+                save_water_cup_ml(self._request(), "250", expected_state=state)
+        self.assertEqual(SystemSetting.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_health_snapshot_contains_all_nine_and_distinguishes_state_values(self):
+        from core.services.facility_operations import health_threshold_setting_state
+
+        state = health_threshold_setting_state()
+        self.assertEqual(len(state["settings"]), 9)
+        self.assertTrue(all(not item["exists"] for item in state["settings"].values()))
+        self.assertEqual(SystemSetting.objects.count(), 0)
+        row = SystemSetting.objects.create(
+            setting_code="健康_SpO2_下限", setting_name="SpO₂下限", setting_category="健康測定",
+            setting_value="0", value_type="整数", unit="%", is_active=False,
+        )
+        state = health_threshold_setting_state()["settings"]["健康_SpO2_下限"]
+        self.assertEqual(state["id"], row.pk)
+        self.assertFalse(state["is_active"])
+        self.assertEqual(state["setting_value"], "0")
+        row.setting_value = ""
+        row.is_active = True
+        row.save(update_fields=("setting_value", "is_active"))
+        state = health_threshold_setting_state()["settings"]["健康_SpO2_下限"]
+        self.assertTrue(state["is_active"])
+        self.assertEqual(state["setting_value"], "")
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_health_expected_state_saves_on_match_and_checks_unmodified_fields(self):
+        from core.services.facility_operations import (
+            SettingStateConflict, health_threshold_setting_state, health_threshold_settings,
+            save_health_thresholds,
+        )
+
+        state = health_threshold_setting_state()
+        result = save_health_thresholds(self._request(), self._health_values(), expected_state=state)
+        self.assertEqual(result["temperature_lower"], "35.5")
+        histories = OperationHistory.objects.filter(target_entity="No.32").count()
+        row = SystemSetting.objects.create(
+            setting_code="健康_SpO2_下限", setting_name="SpO₂下限", setting_category="健康測定",
+            setting_value="0", value_type="整数", unit="%", is_active=True,
+        )
+        with self.assertRaises(SettingStateConflict):
+            save_health_thresholds(self._request(), self._health_values("36.0"), expected_state=state)
+        self.assertEqual(SystemSetting.objects.get(setting_code="健康_体温_下限").setting_value, "35.5")
+        self.assertEqual(SystemSetting.objects.get(pk=row.pk).setting_value, "0")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), histories)
+
+    def test_health_expected_state_rejects_missing_malformed_or_incomplete_state(self):
+        from core.services.facility_operations import (
+            FacilityOperationError, health_threshold_setting_state, save_health_thresholds,
+        )
+
+        state = health_threshold_setting_state()
+        malformed_settings = dict(state["settings"])
+        malformed_settings["健康_体温_下限"] = {
+            **malformed_settings["健康_体温_下限"], "setting_value": 0,
+        }
+        malformed = {**state, "settings": malformed_settings}
+        for state in (None, {}, {"version": 1, "settings": {"健康_体温_下限": {}}}, malformed):
+            with self.subTest(state=state), self.assertRaises(FacilityOperationError):
+                save_health_thresholds(self._request(), self._health_values(), expected_state=state)
+        self.assertEqual(SystemSetting.objects.count(), 0)
+        self.assertEqual(OperationHistory.objects.count(), 0)
+
+    def test_d30_health_history_watermark_detects_round_trip_for_all_nine_fields(self):
+        from core.services.facility_operations import (
+            SettingStateConflict, health_threshold_setting_state, health_threshold_settings,
+            save_health_thresholds,
+        )
+
+        candidates = {
+            "temperature_lower": Decimal("35.5"), "temperature_upper": Decimal("39.0"),
+            "systolic_lower": 90, "systolic_upper": 160,
+            "diastolic_lower": 60, "diastolic_upper": 100,
+            "pulse_lower": 50, "pulse_upper": 120,
+            "oxygen_saturation_lower": 88,
+        }
+        empty = {field: None for field in self.health_fields}
+        for field, candidate in candidates.items():
+            with self.subTest(field=field):
+                expected = health_threshold_setting_state()
+                changed = dict(empty)
+                changed[field] = candidate
+                save_health_thresholds(self._request(), changed, expected_state=expected)
+                save_health_thresholds(self._request(), empty, expected_state=health_threshold_setting_state())
+                before_values = health_threshold_settings()
+                before_history = OperationHistory.objects.filter(target_entity="No.32").count()
+                with self.assertRaises(SettingStateConflict):
+                    save_health_thresholds(self._request(), changed, expected_state=expected)
+                self.assertEqual(health_threshold_settings(), before_values)
+                self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), before_history)
+
+    def test_d30_history_watermark_detects_same_timestamp_round_trip(self):
+        from django.utils import timezone as django_timezone
+        from core.services.facility_operations import (
+            SettingStateConflict, save_water_cup_ml, water_cup_setting_state,
+        )
+
+        save_water_cup_ml(self._request(), "200", expected_state=water_cup_setting_state())
+        expected = water_cup_setting_state()
+        stamp = django_timezone.now()
+        with patch("core.services.facility_operations.timezone.now", return_value=stamp):
+            save_water_cup_ml(self._request(), "180", expected_state=water_cup_setting_state())
+            save_water_cup_ml(self._request(), "200", expected_state=water_cup_setting_state())
+        self.assertEqual(
+            OperationHistory.objects.filter(target_entity="No.32", target_record_id=str(
+                SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").pk,
+            ), operated_at=stamp).count(),
+            2,
+        )
+        with self.assertRaises(SettingStateConflict):
+            save_water_cup_ml(self._request(), "250", expected_state=expected)
+        self.assertEqual(SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value, "200")
+
+    def test_d30_unrelated_no32_history_does_not_create_false_conflict(self):
+        from core.services.facility_operations import save_water_cup_ml, water_cup_setting_state
+
+        expected = water_cup_setting_state()
+        unrelated = SystemSetting.objects.create(
+            setting_code="UNRELATED_A43_TEST", setting_name="別設定", setting_category="テスト",
+            setting_value="A", value_type="区分", is_active=True,
+        )
+        OperationHistory.objects.create(
+            target_entity="No.32", target_record_id=str(unrelated.pk),
+            operation_type=OperationHistory.OperationType.CREATE,
+            actor_type=OperationHistory.ActorType.SYSTEM_USER, actor=self.staff,
+            operated_at=django_timezone.now(), change_details={"after": {"setting_code": unrelated.setting_code}},
+        )
+        saved, changed = save_water_cup_ml(self._request(), "250", expected_state=expected)
+        self.assertTrue(changed)
+        self.assertEqual(saved.setting_value, "250")
+
+    def test_d30_water_and_health_history_watermarks_are_independent(self):
+        from core.services.facility_operations import (
+            health_threshold_setting_state, save_health_thresholds, save_water_cup_ml,
+            water_cup_setting_state,
+        )
+
+        water_expected = water_cup_setting_state()
+        health_expected = health_threshold_setting_state()
+        health = self._health_values("35.5")
+        save_health_thresholds(self._request(), health, expected_state=health_expected)
+        save_water_cup_ml(self._request(), "250", expected_state=water_expected)
+        water_expected = water_cup_setting_state()
+        health_expected = health_threshold_setting_state()
+        save_water_cup_ml(self._request(), "300", expected_state=water_expected)
+        health["temperature_lower"] = Decimal("36.0")
+        result = save_health_thresholds(self._request(), health, expected_state=health_expected)
+        self.assertEqual(result["temperature_lower"], "36.0")
+
+    def test_d30_health_unset_and_reactivation_changes_history_watermark(self):
+        from core.services.facility_operations import (
+            SettingStateConflict, health_threshold_setting_state, save_health_thresholds,
+        )
+
+        original = self._health_values("35.5")
+        save_health_thresholds(self._request(), original, expected_state=health_threshold_setting_state())
+        expected = health_threshold_setting_state()
+        empty = {field: None for field in self.health_fields}
+        save_health_thresholds(self._request(), empty, expected_state=health_threshold_setting_state())
+        save_health_thresholds(self._request(), original, expected_state=health_threshold_setting_state())
+        count = OperationHistory.objects.filter(target_entity="No.32").count()
+        with self.assertRaises(SettingStateConflict):
+            save_health_thresholds(self._request(), empty, expected_state=expected)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), count)
+
+    def test_d30_history_lookup_failure_fails_closed_before_setting_write(self):
+        from django.db import DatabaseError
+        from core.services.facility_operations import (
+            FacilityOperationError, save_water_cup_ml, water_cup_setting_state,
+        )
+
+        save_water_cup_ml(self._request(), "200", expected_state=water_cup_setting_state())
+        expected = water_cup_setting_state()
+        history_count = OperationHistory.objects.count()
+        with patch.object(OperationHistory.objects, "filter", side_effect=DatabaseError):
+            with self.assertRaises(FacilityOperationError):
+                save_water_cup_ml(self._request(), "250", expected_state=expected)
+        self.assertEqual(SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value, "200")
+        self.assertEqual(OperationHistory.objects.count(), history_count)
+
+    def test_d30_water_history_failure_rolls_back_setting_write(self):
+        from core.services.facility_operations import save_water_cup_ml, water_cup_setting_state
+
+        history_count = OperationHistory.objects.count()
+        with patch("core.services.facility_operations._write_history", side_effect=RuntimeError("audit failure")):
+            with self.assertRaises(RuntimeError):
+                save_water_cup_ml(self._request(), "250", expected_state=water_cup_setting_state())
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+        self.assertEqual(OperationHistory.objects.count(), history_count)
+
+    def _add_no32_history(self, record_id, operation_type):
+        return OperationHistory.objects.create(
+            target_entity="No.32", target_record_id=str(record_id), operation_type=operation_type,
+            actor_type=OperationHistory.ActorType.SYSTEM_USER, actor=self.staff,
+            operated_at=django_timezone.now(), change_details={"test_only": True},
+        )
+
+    def test_r01_t16_same_row_confirmation_history_does_not_conflict_for_water_or_health(self):
+        from core.services.facility_operations import (
+            HEALTH_THRESHOLD_FIELDS, health_threshold_setting_state, save_health_thresholds,
+            save_water_cup_ml, water_cup_setting_state,
+        )
+
+        water, _ = save_water_cup_ml(self._request(), "200", expected_state=water_cup_setting_state())
+        water_expected = water_cup_setting_state()
+        water_watermark = water_expected["settings"]["WATER_CUP_STANDARD_ML"]["latest_history_id"]
+        self._add_no32_history(water.pk, OperationHistory.OperationType.CONFIRM)
+        self.assertEqual(water_cup_setting_state(), water_expected)
+        _, changed = save_water_cup_ml(self._request(), "250", expected_state=water_expected)
+        self.assertTrue(changed)
+        self.assertEqual(water_expected["settings"]["WATER_CUP_STANDARD_ML"]["latest_history_id"], water_watermark)
+
+        empty = {field: None for field in HEALTH_THRESHOLD_FIELDS}
+        initial = dict(empty, temperature_lower=Decimal("35.5"))
+        save_health_thresholds(self._request(), initial, expected_state=health_threshold_setting_state())
+        health_expected = health_threshold_setting_state()
+        health_code = HEALTH_THRESHOLD_FIELDS["temperature_lower"][0]
+        health_row = SystemSetting.objects.get(setting_code=health_code)
+        health_watermark = health_expected["settings"][health_code]["latest_history_id"]
+        self._add_no32_history(health_row.pk, OperationHistory.OperationType.CONFIRM)
+        self.assertEqual(health_threshold_setting_state(), health_expected)
+        updated = dict(initial, temperature_lower=Decimal("36.0"))
+        save_health_thresholds(self._request(), updated, expected_state=health_expected)
+        self.assertEqual(health_expected["settings"][health_code]["latest_history_id"], health_watermark)
+
+    def test_r01_t17_relation_histories_do_not_conflict_for_water_or_health(self):
+        from core.services.facility_operations import (
+            HEALTH_THRESHOLD_FIELDS, health_threshold_setting_state, save_health_thresholds,
+            save_water_cup_ml, water_cup_setting_state,
+        )
+
+        relation_operations = (
+            OperationHistory.OperationType.RELATION_ADD,
+            OperationHistory.OperationType.RELATION_DELETE,
+        )
+        water, _ = save_water_cup_ml(self._request(), "200", expected_state=water_cup_setting_state())
+        water_expected = water_cup_setting_state()
+        water_watermark = water_expected["settings"]["WATER_CUP_STANDARD_ML"]["latest_history_id"]
+        for operation in relation_operations:
+            self._add_no32_history(water.pk, operation)
+        self.assertEqual(water_cup_setting_state(), water_expected)
+        self.assertEqual(water_cup_setting_state()["settings"]["WATER_CUP_STANDARD_ML"]["latest_history_id"],
+                         water_watermark)
+        self.assertTrue(save_water_cup_ml(self._request(), "250", expected_state=water_expected)[1])
+
+        empty = {field: None for field in HEALTH_THRESHOLD_FIELDS}
+        initial = dict(empty, temperature_lower=Decimal("35.5"))
+        save_health_thresholds(self._request(), initial, expected_state=health_threshold_setting_state())
+        health_expected = health_threshold_setting_state()
+        health_code = HEALTH_THRESHOLD_FIELDS["temperature_lower"][0]
+        health_row = SystemSetting.objects.get(setting_code=health_code)
+        health_watermark = health_expected["settings"][health_code]["latest_history_id"]
+        for operation in relation_operations:
+            self._add_no32_history(health_row.pk, operation)
+        self.assertEqual(health_threshold_setting_state(), health_expected)
+        self.assertEqual(health_threshold_setting_state()["settings"][health_code]["latest_history_id"],
+                         health_watermark)
+        save_health_thresholds(self._request(), dict(initial, temperature_lower=Decimal("36.0")),
+                               expected_state=health_expected)
+
+    def test_r01_t18_create_update_delete_and_status_change_histories_are_compared(self):
+        from core.services.facility_operations import (
+            HEALTH_THRESHOLD_FIELDS, SettingStateConflict, health_threshold_setting_state, save_health_thresholds,
+            save_water_cup_ml, water_cup_setting_state,
+        )
+
+        change_operations = (
+            OperationHistory.OperationType.CREATE,
+            OperationHistory.OperationType.UPDATE,
+            OperationHistory.OperationType.DELETE,
+            OperationHistory.OperationType.STATUS_CHANGE,
+        )
+        for operation in change_operations:
+            with self.subTest(feature="water", operation=operation):
+                row, _ = save_water_cup_ml(self._request(), "200", expected_state=water_cup_setting_state())
+                expected = water_cup_setting_state()
+                history = self._add_no32_history(row.pk, operation)
+                current = water_cup_setting_state()["settings"]["WATER_CUP_STANDARD_ML"]
+                self.assertEqual(current["latest_history_id"], history.pk)
+                with self.assertRaises(SettingStateConflict):
+                    save_water_cup_ml(self._request(), "250", expected_state=expected)
+                SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").delete()
+                OperationHistory.objects.filter(target_entity="No.32").delete()
+
+            with self.subTest(feature="health", operation=operation):
+                fields = HEALTH_THRESHOLD_FIELDS
+                initial = {field: None for field in fields}
+                initial["temperature_lower"] = Decimal("35.5")
+                save_health_thresholds(self._request(), initial, expected_state=health_threshold_setting_state())
+                expected = health_threshold_setting_state()
+                code = fields["temperature_lower"][0]
+                row = SystemSetting.objects.get(setting_code=code)
+                history = self._add_no32_history(row.pk, operation)
+                self.assertEqual(health_threshold_setting_state()["settings"][code]["latest_history_id"], history.pk)
+                changed = dict(initial, temperature_lower=Decimal("36.0"))
+                with self.assertRaises(SettingStateConflict):
+                    save_health_thresholds(self._request(), changed, expected_state=expected)
+                SystemSetting.objects.filter(setting_category="健康測定").delete()
+                OperationHistory.objects.filter(target_entity="No.32").delete()
+
+    def test_r01_t19_only_non_change_history_does_not_create_a_watermark(self):
+        from core.services.facility_operations import (
+            HEALTH_THRESHOLD_FIELDS, health_threshold_setting_state, water_cup_setting_state,
+        )
+
+        row = SystemSetting.objects.create(
+            setting_code="WATER_CUP_STANDARD_ML", setting_name="水分1杯の標準換算量",
+            setting_category="水分", setting_value="200", value_type="整数", unit="mL", is_active=True,
+        )
+        for operation in (OperationHistory.OperationType.CONFIRM,
+                          OperationHistory.OperationType.RELATION_ADD,
+                          OperationHistory.OperationType.RELATION_DELETE):
+            self._add_no32_history(row.pk, operation)
+        state = water_cup_setting_state()
+        self.assertTrue(state["settings"]["WATER_CUP_STANDARD_ML"]["exists"])
+        self.assertIsNone(state["settings"]["WATER_CUP_STANDARD_ML"]["latest_history_id"])
+
+        health_code = HEALTH_THRESHOLD_FIELDS["temperature_lower"][0]
+        health_row = SystemSetting.objects.create(
+            setting_code=health_code, setting_name="体温下限", setting_category="健康測定",
+            setting_value="35.5", value_type="数値", unit="℃", is_active=True,
+        )
+        for operation in (OperationHistory.OperationType.CONFIRM,
+                          OperationHistory.OperationType.RELATION_ADD,
+                          OperationHistory.OperationType.RELATION_DELETE):
+            self._add_no32_history(health_row.pk, operation)
+        health_state = health_threshold_setting_state()
+        self.assertTrue(health_state["settings"][health_code]["exists"])
+        self.assertIsNone(health_state["settings"][health_code]["latest_history_id"])
+
+    def test_r01_t10_same_value_preserves_water_and_health_watermarks(self):
+        from core.services.facility_operations import (
+            HEALTH_THRESHOLD_FIELDS, health_threshold_setting_state, save_health_thresholds,
+            save_water_cup_ml, water_cup_setting_state,
+        )
+
+        water, _ = save_water_cup_ml(self._request(), "200", expected_state=water_cup_setting_state())
+        water_expected = water_cup_setting_state()
+        before_water_count = OperationHistory.objects.filter(
+            target_entity="No.32", target_record_id=str(water.pk),
+        ).count()
+        same_water, changed = save_water_cup_ml(self._request(), "200", expected_state=water_expected)
+        self.assertFalse(changed)
+        self.assertEqual(same_water.pk, water.pk)
+        self.assertEqual(water_cup_setting_state(), water_expected)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32", target_record_id=str(water.pk)).count(),
+                         before_water_count)
+        self.assertTrue(save_water_cup_ml(self._request(), "250", expected_state=water_expected)[1])
+
+        empty = {field: None for field in HEALTH_THRESHOLD_FIELDS}
+        initial = dict(empty, temperature_lower=Decimal("35.5"))
+        save_health_thresholds(self._request(), initial, expected_state=health_threshold_setting_state())
+        health_expected = health_threshold_setting_state()
+        before_health_count = OperationHistory.objects.filter(target_entity="No.32").count()
+        save_health_thresholds(self._request(), initial, expected_state=health_expected)
+        self.assertEqual(health_threshold_setting_state(), health_expected)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), before_health_count)
+        save_health_thresholds(self._request(), dict(initial, temperature_lower=Decimal("36.0")),
+                               expected_state=health_expected)
+
+    def test_r01_t14_health_history_failure_after_first_write_rolls_back_all_nine(self):
+        from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS, health_threshold_setting_state, save_health_thresholds
+
+        values = {field: None for field in HEALTH_THRESHOLD_FIELDS}
+        values["temperature_lower"] = Decimal("35.5")
+        values["temperature_upper"] = Decimal("39.0")
+        initial = health_threshold_setting_state()
+        original_write = __import__("core.services.facility_operations", fromlist=["_write_history"])._write_history
+        calls = {"count": 0}
+
+        def fail_after_first_history(**kwargs):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise RuntimeError("second audit failure")
+            return original_write(**kwargs)
+
+        with patch("core.services.facility_operations._write_history", side_effect=fail_after_first_history):
+            with self.assertRaises(RuntimeError):
+                save_health_thresholds(self._request(), values, expected_state=initial)
+        self.assertEqual(calls["count"], 2)
+        self.assertEqual(SystemSetting.objects.filter(setting_category="健康測定").count(), 0)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 0)
+        self.assertTrue(all(not item["exists"] for item in health_threshold_setting_state()["settings"].values()))
+
+    def _assert_two_connection_compare_and_save(self, kind, initial_partial=False):
+        from threading import Barrier, Thread
+        from core.services.facility_operations import (
+            HEALTH_THRESHOLD_FIELDS, SettingStateConflict, health_threshold_setting_state,
+            save_health_thresholds, save_water_cup_ml, water_cup_setting_state,
+        )
+
+        if kind == "health" and initial_partial:
+            SystemSetting.objects.create(
+                setting_code="健康_SpO2_下限", setting_name="SpO₂下限", setting_category="健康測定",
+                setting_value="0", value_type="整数", unit="%", is_active=True,
+            )
+        state = health_threshold_setting_state() if kind == "health" else water_cup_setting_state()
+        gate = Barrier(2)
+        outcomes = []
+        backend_ids = []
+        result_lock = threading.Lock()
+
+        def writer(candidate):
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_id = cursor.fetchone()[0]
+                gate.wait(timeout=15)
+                request = SimpleNamespace(user=SystemUser.objects.get(pk=self.staff.pk))
+                if kind == "health":
+                    save_health_thresholds(request, self._health_values(candidate), expected_state=state)
+                else:
+                    save_water_cup_ml(request, candidate, expected_state=state)
+                outcome = "saved"
+            except SettingStateConflict:
+                outcome = "conflict"
+            except Exception as exc:
+                outcome = exc
+            finally:
+                with result_lock:
+                    outcomes.append(outcome)
+                    if "backend_id" in locals():
+                        backend_ids.append(backend_id)
+                close_old_connections()
+
+        candidates = ("35.5", "36.0") if kind == "health" else ("250", "300")
+        workers = [Thread(target=writer, args=(candidate,)) for candidate in candidates]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        self.assertTrue(all(not worker.is_alive() for worker in workers), "competing service request did not finish")
+        self.assertEqual(len(backend_ids), 2)
+        self.assertEqual(len(set(backend_ids)), 2, "requests did not use distinct PostgreSQL connections")
+        self.assertCountEqual(outcomes, ["saved", "conflict"])
+        expected_histories = 2 if kind == "health" and initial_partial else 1
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), expected_histories)
+        if kind == "water":
+            self.assertEqual(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").count(), 1)
+        if kind == "health" and initial_partial:
+            self.assertEqual(SystemSetting.objects.get(setting_code="健康_SpO2_下限").setting_value, "0")
+
+    def test_water_first_registration_competes_on_two_postgresql_connections(self):
+        self._assert_two_connection_compare_and_save("water")
+
+    def test_health_first_registration_competes_on_two_postgresql_connections(self):
+        self._assert_two_connection_compare_and_save("health")
+
+    def test_health_partial_state_competes_on_two_postgresql_connections(self):
+        self._assert_two_connection_compare_and_save("health", initial_partial=True)
 
 
 class BathSlotSettingTests(TestCase):
@@ -680,13 +1261,8 @@ class BathSlotSettingTests(TestCase):
         self.assertContains(preview, "生成プレビュー")
         token_match = re.search(rb'name="preview_token" value="([^"]+)"', preview.content)
         self.assertIsNotNone(token_match)
-        saved = self.client.post("/staff/settings/bath-slots/", {
-            **values, "action": "save", "preview_token": token_match.group(1).decode("ascii"),
-        })
-        self.assertEqual(saved.status_code, 302)
-        self.assertEqual(saved["Location"], "/staff/settings/bath-slots/?saved=1")
-        self.assertContains(self.client.get(saved["Location"]), "入浴枠設定を保存しました。")
-        self.assertEqual(BathSlot.objects.filter(is_active=True).count(), 3)
+        self.assertFalse(BathSlot.objects.exists())
+        self.assertFalse(OperationHistory.objects.exists())
 
     def test_t19_1_10_direct_invalid_write_is_denied_server_side(self):
         self.client.force_login(self.viewer)
@@ -726,6 +1302,2585 @@ class BathSlotSettingTests(TestCase):
             self.save(old_values, stale_token)
         self.assertEqual(list(BathSlot.objects.filter(is_active=True).values_list("pk", flat=True)), active_before)
         self.assertEqual(OperationHistory.objects.count(), histories_before)
+
+    def test_a43_bath_slot_page_uses_scoped_assets_and_server_preview_confirmation(self):
+        self.client.force_login(self.manager)
+        page = self.client.get("/staff/settings/bath-slots/")
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, "core/bath-record-setting-experience.css?v=1.0")
+        self.assertContains(page, "core/bath-record-setting-experience.js?v=1.0")
+        self.assertContains(page, 'data-a43-page="bath-slots"')
+        self.assertContains(page, 'id="bath-editor"')
+        self.assertContains(page, 'data-a43-change-submit disabled')
+        self.assertContains(page, 'name="overall_start"')
+        self.assertContains(page, 'name="break_enabled"')
+        self.assertNotContains(page, 'data-open-on-load="true"')
+
+        preview = self.client.post("/staff/settings/bath-slots/", {
+            "action": "preview", "overall_start": "09:00", "overall_end": "12:00",
+            "break_enabled": "", "break_start": "", "break_end": "", "standard_minutes": "60",
+        })
+        self.assertEqual(preview.status_code, 200)
+        self.assertContains(preview, 'id="bath-confirmation"')
+        self.assertContains(preview, "サーバー生成プレビュー")
+        self.assertContains(preview, 'name="preview_token"')
+        self.assertContains(preview, 'name="confirm_change"')
+        self.assertContains(preview, 'name="action" value="save"')
+        self.assertContains(preview, 'data-a43-confirm-submit disabled')
+        self.assertNotContains(preview, "setting_version_id")
+        self.assertFalse(BathSlot.objects.exists())
+
+    def test_a43_unchanged_bath_slot_confirmation_is_rejected_without_writes(self):
+        from core.services.bath_slots import BathSlotOperationError, current_values
+        self.save(self.values())
+        saved_values = current_values()
+        self.assertEqual(saved_values["standard_minutes"], "60")
+        self.assertEqual(self.values()["standard_minutes"], 60)
+        before_settings = list(
+            SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_")
+            .order_by("setting_code")
+            .values("pk", "setting_code", "setting_value", "setting_name", "value_type", "unit", "is_active")
+        )
+        before_slots = list(
+            BathSlot.objects.order_by("pk")
+            .values("pk", "setting_version_id", "slot_number", "start_time", "end_time",
+                    "slot_type", "is_active", "created_at", "updated_at")
+        )
+        before_history = list(
+            OperationHistory.objects.filter(target_entity__in=("No.32", "No.35"))
+            .order_by("pk")
+            .values("pk", "target_entity", "target_record_id", "operation_type", "actor_id",
+                    "operated_at", "change_details")
+        )
+        unchanged_values = self.values(break_start="11:00", break_end="11:30")
+        with self.assertRaisesRegex(BathSlotOperationError, "現在の設定と同じ内容"):
+            self.save(unchanged_values)
+        self.assertEqual(
+            list(
+                SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_")
+                .order_by("setting_code")
+                .values("pk", "setting_code", "setting_value", "setting_name", "value_type", "unit", "is_active")
+            ),
+            before_settings,
+        )
+        self.assertEqual(
+            list(
+                BathSlot.objects.order_by("pk")
+                .values("pk", "setting_version_id", "slot_number", "start_time", "end_time",
+                        "slot_type", "is_active", "created_at", "updated_at")
+            ),
+            before_slots,
+        )
+        self.assertEqual(
+            list(
+                OperationHistory.objects.filter(target_entity__in=("No.32", "No.35"))
+                .order_by("pk")
+                .values("pk", "target_entity", "target_record_id", "operation_type", "actor_id",
+                        "operated_at", "change_details")
+            ),
+            before_history,
+        )
+
+    def test_a43_unreadable_saved_bath_slot_values_fail_closed_without_writes(self):
+        from core.services.bath_slots import BathSlotOperationError
+        self.save(self.values())
+        duration_setting = SystemSetting.objects.get(setting_code="BATH_SLOT_STANDARD_MINUTES")
+        duration_setting.setting_value = "invalid"
+        duration_setting.save(update_fields=("setting_value",))
+        changed_values = self.values(standard_minutes=30)
+        _normalized, _slots, token = self.preview(changed_values)
+        before_settings = list(
+            SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_")
+            .order_by("setting_code")
+            .values("pk", "setting_code", "setting_value", "is_active")
+        )
+        before_slots = list(
+            BathSlot.objects.order_by("pk")
+            .values("pk", "setting_version_id", "slot_number", "start_time", "end_time", "slot_type", "is_active")
+        )
+        before_history = list(
+            OperationHistory.objects.filter(target_entity__in=("No.32", "No.35"))
+            .order_by("pk")
+            .values("pk", "target_entity", "target_record_id", "operation_type", "change_details")
+        )
+        with self.assertRaisesRegex(BathSlotOperationError, "比較できない"):
+            self.save(changed_values, token)
+        self.assertEqual(
+            list(
+                SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_")
+                .order_by("setting_code")
+                .values("pk", "setting_code", "setting_value", "is_active")
+            ),
+            before_settings,
+        )
+        self.assertEqual(
+            list(
+                BathSlot.objects.order_by("pk")
+                .values("pk", "setting_version_id", "slot_number", "start_time", "end_time", "slot_type", "is_active")
+            ),
+            before_slots,
+        )
+        self.assertEqual(
+            list(
+                OperationHistory.objects.filter(target_entity__in=("No.32", "No.35"))
+                .order_by("pk")
+                .values("pk", "target_entity", "target_record_id", "operation_type", "change_details")
+            ),
+            before_history,
+        )
+
+
+class A43ConfirmationStateTests(TransactionTestCase):
+    """DB-session confirmation lifecycle and setting-view integration tests."""
+
+    reset_sequences = True
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if connection.vendor != "postgresql":
+            raise unittest.SkipTest("A43 confirmation session-lock tests require PostgreSQL")
+
+    def setUp(self):
+        self.role = PermissionRole.objects.create(
+            role_name="A43確認情報テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier="PA-A43CONFIRM01", password="A43-Confirmation-Test-Password-1",
+            permission_role=self.role, full_name="A43確認情報テスト職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        for code in (
+            "BATH_RECORD_SETTING", "BATH_SLOT_SETTING", "NOTEBOOK_SYSTEM_SETTING",
+            "FACILITY_OPERATION_SETTING", "MESSAGE_MANAGE",
+        ):
+            FunctionPermission.objects.create(
+                permission_role=self.role, business_function=code,
+                view_permission=FunctionPermission.PermissionValue.ALLOW,
+                create_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                edit_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                manage_permission=FunctionPermission.PermissionValue.ALLOW,
+            )
+
+    def _client(self):
+        from django.conf import settings as django_settings
+        from django.test import Client
+        client = Client()
+        client.force_login(self.staff)
+        session = client.session
+        session["unrelated_feature_state"] = {"preserve": "yes"}
+        session.save()
+        client.cookies[django_settings.SESSION_COOKIE_NAME] = session.session_key
+        return client
+
+    def _water_preview(self, client, milliliters="250"):
+        response = client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": milliliters,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNotNone(response.context["confirmation"])
+        return response, response.context["confirmation"]
+
+    def _health_values(self, temperature="35.5"):
+        from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS
+        values = {field: "" for field in HEALTH_THRESHOLD_FIELDS}
+        values["temperature_lower"] = temperature
+        return values
+
+    def _confirmation_post(self, confirmation, *, action="water", checked=True):
+        payload = {
+            "setting_action": action, "confirmation_step": "confirm",
+            "confirmation_token": confirmation["token"],
+            **{item["name"]: item["value"] for item in confirmation["fields"]},
+        }
+        if checked:
+            payload["confirm_change"] = "on"
+        return payload
+
+    def _assert_isolated_test_database(self):
+        import os
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT current_database()")
+            actual = cursor.fetchone()[0]
+        self.assertEqual(actual, f"test_{os.environ['PROJECT_A_DB_NAME']}")
+
+    def test_water_issue_check_retain_consume_once_and_preserve_other_session_data(self):
+        from django.contrib.sessions.models import Session
+        from django.contrib.sessions.backends.db import SessionStore
+        from core.models import A43SettingConfirmation
+
+        client = self._client()
+        _, confirmation = self._water_preview(client)
+        previous_key = client.session.session_key
+        stale_store = SessionStore(session_key=previous_key)
+        stale_data = stale_store.load()
+        self.assertNotIn("a43_setting_confirmations_v1", stale_data)
+        self.assertNotIn("a43_setting_drafts_v1", stale_data)
+        original_session = Session.objects.get(session_key=previous_key)
+        original_session_state = (original_session.session_data, original_session.expire_date)
+        stale_store["late_stale_write"] = "must-not-resurrect"
+
+        unchecked = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(confirmation, checked=False),
+        )
+        self.assertEqual(unchecked.status_code, 200)
+        self.assertIsNotNone(unchecked.context["confirmation"])
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+
+        saved = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(confirmation),
+        )
+        self.assertEqual(saved.status_code, 302)
+        self.assertEqual(client.session.session_key, previous_key)
+        after_a43 = Session.objects.get(session_key=previous_key)
+        self.assertEqual(after_a43.session_data, original_session_state[0])
+        self.assertGreater(after_a43.expire_date, original_session_state[1])
+        stale_store.save()
+        self.assertTrue(Session.objects.filter(session_key=previous_key).exists())
+        current_session = Session.objects.get(session_key=previous_key)
+        self.assertNotEqual(current_session.session_data, original_session_state[0])
+        current_data = stale_store.load()
+        self.assertEqual(current_data.get("late_stale_write"), "must-not-resurrect")
+        self.assertNotIn("a43_setting_confirmations_v1", current_data)
+        self.assertNotIn("a43_setting_drafts_v1", current_data)
+        self.assertFalse(A43SettingConfirmation.objects.exists())
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").count() > 1)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+
+        replay = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(confirmation),
+        )
+        self.assertEqual(replay.status_code, 200)
+        SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").delete()
+        replay_after_value_revert = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(confirmation),
+        )
+        self.assertEqual(replay_after_value_revert.status_code, 200)
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+
+    def test_stale_session_middleware_write_after_consume_does_not_restore_confirmation(self):
+        from threading import Thread
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.contrib.sessions.middleware import SessionMiddleware
+        from django.contrib.sessions.models import Session
+        from django.http import HttpResponse
+        from django.test import RequestFactory
+        from django.db import close_old_connections, connection
+        from django.utils import timezone
+        from core.models import A43SettingConfirmation
+
+        self._assert_isolated_test_database()
+        client = self._client()
+        session_key = client.session.session_key
+        middleware = SessionMiddleware(lambda request: HttpResponse("ok"))
+        stale_request = RequestFactory().get("/staff/settings/water-cup/")
+        stale_request.COOKIES[django_settings.SESSION_COOKIE_NAME] = session_key
+        middleware.process_request(stale_request)
+        self.assertTrue(Session.objects.filter(session_key=session_key).exists())
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_backend_pid()")
+            consume_backend_pid = cursor.fetchone()[0]
+
+        _, confirmation = self._water_preview(client)
+        response = client.post("/staff/settings/water-cup/", self._confirmation_post(confirmation))
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(client.session.session_key, session_key)
+        self.assertTrue(Session.objects.filter(session_key=session_key).exists())
+        self.assertFalse(A43SettingConfirmation.objects.exists())
+
+        stale_request.session["ordinary_stale_write"] = "written-through-middleware"
+        middleware_results, middleware_errors, middleware_pids = [], [], []
+
+        def stale_middleware_write():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    middleware_pids.append(cursor.fetchone()[0])
+                middleware_results.append(
+                    middleware.process_response(stale_request, HttpResponse("stale response")))
+            except Exception as exc:
+                middleware_errors.append(exc)
+            finally:
+                close_old_connections()
+
+        worker = Thread(target=stale_middleware_write)
+        worker.start()
+        worker.join(timeout=30)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(middleware_errors, [])
+        self.assertEqual(len(middleware_results), 1)
+        self.assertNotEqual(middleware_pids[0], consume_backend_pid)
+        middleware_response = middleware_results[0]
+        self.assertEqual(middleware_response.status_code, 200)
+        self.assertEqual(stale_request.session.session_key, session_key)
+        self.assertEqual(Session.objects.filter(session_key=session_key).count(), 1)
+        stored_session = Session.objects.get(session_key=session_key)
+        self.assertGreater(stored_session.expire_date, timezone.now())
+        restored = SessionStore(session_key=session_key).load()
+        self.assertEqual(restored.get("ordinary_stale_write"), "written-through-middleware")
+        self.assertNotIn("a43_setting_confirmations_v1", restored)
+        self.assertNotIn("a43_setting_drafts_v1", restored)
+
+        history_count = OperationHistory.objects.filter(target_entity="No.32").count()
+        replay = client.post("/staff/settings/water-cup/", self._confirmation_post(confirmation))
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), history_count)
+        self.assertFalse(A43SettingConfirmation.objects.exists())
+
+    def test_d17_change_then_revert_is_rejected_for_water_and_health(self):
+        from types import SimpleNamespace
+        from core.services.facility_operations import (
+            HEALTH_THRESHOLD_FIELDS, health_threshold_setting_state, save_health_thresholds,
+            save_water_cup_ml, water_cup_setting_state,
+        )
+
+        client = self._client()
+        service_request = SimpleNamespace(user=self.staff)
+
+        save_water_cup_ml(service_request, "200", expected_state=water_cup_setting_state())
+        _, water_confirmation = self._water_preview(client, "250")
+        save_water_cup_ml(service_request, "180", expected_state=water_cup_setting_state())
+        save_water_cup_ml(service_request, "200", expected_state=water_cup_setting_state())
+        violations = []
+        water_history_before_confirm = OperationHistory.objects.filter(target_entity="No.32").count()
+        water_response = client.post("/staff/settings/water-cup/", self._confirmation_post(water_confirmation))
+        water_final = SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value
+        water_history_after_confirm = OperationHistory.objects.filter(target_entity="No.32").count()
+        if (water_response.status_code != 200 or water_final != "200"
+                or water_history_after_confirm != water_history_before_confirm):
+            violations.append({"feature": "water", "status": water_response.status_code,
+                               "final_value": water_final, "history_delta":
+                               water_history_after_confirm - water_history_before_confirm})
+
+        health_initial = {field: None for field in HEALTH_THRESHOLD_FIELDS}
+        health_initial["temperature_lower"] = Decimal("35.5")
+        save_health_thresholds(service_request, health_initial, expected_state=health_threshold_setting_state())
+        target_health = dict(health_initial)
+        target_health["temperature_lower"] = Decimal("36.0")
+        preview = client.post("/staff/settings/water-cup/", {
+            "setting_action": "health",
+            **{field: ("" if value is None else str(value)) for field, value in target_health.items()},
+        })
+        self.assertEqual(preview.status_code, 200)
+        health_confirmation = preview.context["confirmation"]
+        health_away = dict(health_initial)
+        health_away["temperature_lower"] = Decimal("35.0")
+        save_health_thresholds(service_request, health_away, expected_state=health_threshold_setting_state())
+        save_health_thresholds(service_request, health_initial, expected_state=health_threshold_setting_state())
+        health_history_before_confirm = OperationHistory.objects.filter(target_entity="No.32").count()
+        health_response = client.post(
+            "/staff/settings/water-cup/", self._confirmation_post(health_confirmation, action="health"),
+        )
+        health_final = SystemSetting.objects.get(setting_code="健康_体温_下限").setting_value
+        health_history_after_confirm = OperationHistory.objects.filter(target_entity="No.32").count()
+        if (health_response.status_code != 200 or health_final != "35.5"
+                or health_history_after_confirm != health_history_before_confirm):
+            violations.append({"feature": "health", "status": health_response.status_code,
+                               "final_value": health_final, "history_delta":
+                               health_history_after_confirm - health_history_before_confirm})
+        self.assertEqual(violations, [], "元の設定値へ戻した後も、古い確認情報が受理されています。")
+
+    def test_a42_http_session_preview_races_a43_confirmation_without_losing_either_result(self):
+        from threading import Event, Thread, local
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.backends.db import SessionStore as DatabaseSessionStore
+        from django.test import Client
+        from core.services.session_authentication import _refresh_expiry_in_database_only
+
+        source_client = self._client()
+        _, confirmation = self._water_preview(source_client, "250")
+        session_key = source_client.session.session_key
+        a42_client, a43_client = Client(), Client()
+        a42_client.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+        a43_client.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+        a43_save_started, a42_saved = Event(), Event()
+        role = local()
+        outcomes, backend_pids, errors = [], [], []
+        original_refresh = _refresh_expiry_in_database_only
+
+        def controlled_expiry_refresh(request, response):
+            if getattr(role, "name", None) == "a43":
+                a43_save_started.set()
+                if not a42_saved.wait(timeout=20):
+                    raise TimeoutError("A42セッション保存の完了を待てませんでした。")
+            return original_refresh(request, response)
+
+        def call_a42():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_pids.append(cursor.fetchone()[0])
+                role.name = "a42"
+                response = a42_client.post("/staff/settings/notebook-public/", {
+                    "notebook_automation_action": "preview",
+                    "generate_time": "11:00", "publish_time": "12:00",
+                })
+                outcomes.append(("a42", response.status_code))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                a42_saved.set()
+
+        def call_a43():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_pids.append(cursor.fetchone()[0])
+                role.name = "a43"
+                with patch(
+                    "core.services.session_authentication._refresh_expiry_in_database_only",
+                    side_effect=controlled_expiry_refresh,
+                ):
+                    response = a43_client.post(
+                        "/staff/settings/water-cup/", self._confirmation_post(confirmation),
+                    )
+                outcomes.append(("a43", response.status_code))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        a43_worker = Thread(target=call_a43)
+        a43_worker.start()
+        self.assertTrue(a43_save_started.wait(timeout=20), "A43期限更新位置に到達しませんでした。")
+        call_a42()
+        a43_worker.join(timeout=30)
+        self.assertFalse(a43_worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(backend_pids)), 2)
+        self.assertCountEqual(outcomes, [("a42", 200), ("a43", 302)])
+        self.assertEqual(a42_client.cookies[django_settings.SESSION_COOKIE_NAME].value, session_key)
+        self.assertEqual(a43_client.cookies[django_settings.SESSION_COOKIE_NAME].value, session_key)
+        saved_session = DatabaseSessionStore(session_key=session_key).load()
+        self.assertIn("notebook_automation_preview", saved_session)
+        self.assertIn("notebook_automation_values", saved_session)
+        self.assertNotIn("a43_setting_confirmations_v1", saved_session)
+        self.assertEqual(SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value, "250")
+
+    def test_a43_valid_view_extends_only_active_expiry_and_preserves_cookie_contract(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.utils import timezone
+
+        client = self._client()
+        session_key = client.session.session_key
+        Session.objects.filter(session_key=session_key).update(
+            expire_date=timezone.now() + timedelta(seconds=120),
+        )
+        before = Session.objects.get(session_key=session_key)
+        response = client.get("/staff/settings/water-cup/")
+        self.assertEqual(response.status_code, 200)
+        after = Session.objects.get(session_key=session_key)
+        self.assertEqual(after.session_data, before.session_data)
+        self.assertGreater(after.expire_date, before.expire_date)
+        self.assertEqual(client.cookies[django_settings.SESSION_COOKIE_NAME].value, session_key)
+        cookie = response.cookies[django_settings.SESSION_COOKIE_NAME]
+        self.assertEqual(int(cookie["max-age"]), django_settings.SESSION_COOKIE_AGE)
+        self.assertEqual(cookie["path"], django_settings.SESSION_COOKIE_PATH)
+        self.assertEqual(cookie["domain"], django_settings.SESSION_COOKIE_DOMAIN or "")
+        self.assertEqual(bool(cookie["secure"]), django_settings.SESSION_COOKIE_SECURE)
+        self.assertEqual(bool(cookie["httponly"]), django_settings.SESSION_COOKIE_HTTPONLY)
+        self.assertEqual(cookie["samesite"], django_settings.SESSION_COOKIE_SAMESITE)
+        self.assertFalse(response.wsgi_request.session.modified)
+
+    def test_a43_invalid_post_does_not_extend_expiry_or_issue_cookie(self):
+        from django.contrib.sessions.models import Session
+        from django.utils import timezone
+
+        client = self._client()
+        session_key = client.session.session_key
+        Session.objects.filter(session_key=session_key).update(
+            expire_date=timezone.now() + timedelta(seconds=120),
+        )
+        before = Session.objects.get(session_key=session_key)
+        response = client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": "invalid",
+        })
+        self.assertEqual(response.status_code, 200)
+        after = Session.objects.get(session_key=session_key)
+        self.assertEqual(after.expire_date, before.expire_date)
+        self.assertEqual(after.session_data, before.session_data)
+
+    def test_a43_valid_water_health_and_bath_slot_previews_refresh_without_session_data_write(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.utils import timezone
+
+        client = self._client()
+        session_key = client.session.session_key
+        Session.objects.filter(session_key=session_key).update(
+            expire_date=timezone.now() + timedelta(seconds=120),
+        )
+        original_data = Session.objects.get(session_key=session_key).session_data
+        requests = (
+            ("/staff/settings/water-cup/", {"setting_action": "water", "milliliters": "250"}),
+            ("/staff/settings/water-cup/", {
+                "setting_action": "health", **self._health_values("35.5"),
+            }),
+            ("/staff/settings/bath-slots/", {
+                "action": "preview", "overall_start": "09:00", "overall_end": "17:00",
+                "break_enabled": "", "break_start": "", "break_end": "",
+                "standard_minutes": "15",
+            }),
+        )
+        last_expiry = Session.objects.get(session_key=session_key).expire_date
+        for path, payload in requests:
+            response = client.post(path, payload)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                Session.objects.get(session_key=session_key).session_data, original_data,
+            )
+            current_expiry = Session.objects.get(session_key=session_key).expire_date
+            self.assertGreaterEqual(current_expiry, last_expiry)
+            last_expiry = current_expiry
+            cookie = response.cookies[django_settings.SESSION_COOKIE_NAME]
+            self.assertEqual(cookie.value, session_key)
+            self.assertEqual(int(cookie["max-age"]), django_settings.SESSION_COOKIE_AGE)
+            self.assertFalse(response.wsgi_request.session.modified)
+
+    def test_a43_save_then_concurrent_logout_does_not_restore_session_or_return_400(self):
+        from threading import Event, Thread
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.db import close_old_connections
+        from django.test import Client
+        from core.models import A43SettingConfirmation
+        from core.services.session_authentication import _refresh_expiry_in_database_only
+
+        source = self._client()
+        _, confirmation = self._water_preview(source, "275")
+        session_key = source.session.session_key
+        confirm_client, logout_client = Client(), Client()
+        confirm_client.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+        logout_client.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+        refresh_started, logout_completed = Event(), Event()
+        outcomes, errors, backend_pids = [], [], []
+        original_refresh = _refresh_expiry_in_database_only
+
+        def pause_before_expiry_update(request, response):
+            refresh_started.set()
+            if not logout_completed.wait(timeout=20):
+                raise TimeoutError("ログアウト完了を待てませんでした。")
+            return original_refresh(request, response)
+
+        def confirm_request():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_pids.append(cursor.fetchone()[0])
+                with patch(
+                    "core.services.session_authentication._refresh_expiry_in_database_only",
+                    side_effect=pause_before_expiry_update,
+                ):
+                    response = confirm_client.post(
+                        "/staff/settings/water-cup/", self._confirmation_post(confirmation),
+                    )
+                outcomes.append(response)
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        worker = Thread(target=confirm_request)
+        worker.start()
+        try:
+            self.assertTrue(refresh_started.wait(timeout=20), "A43の業務保存後の期限更新点に到達しませんでした。")
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                backend_pids.append(cursor.fetchone()[0])
+            logout_response = logout_client.post("/staff/logout/", {})
+            self.assertEqual(logout_response.status_code, 302)
+        finally:
+            logout_completed.set()
+            worker.join(timeout=30)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(backend_pids)), 2)
+        self.assertEqual(len(outcomes), 1)
+        response = outcomes[0]
+        self.assertEqual(response.status_code, 302)
+        self.assertNotEqual(response.status_code, 400)
+        self.assertEqual(response["Location"], "/staff/settings/water-cup/")
+        self.assertNotIn(django_settings.SESSION_COOKIE_NAME, response.cookies)
+        self.assertFalse(Session.objects.filter(session_key=session_key).exists())
+        self.assertEqual(SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value, "275")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+        self.assertFalse(A43SettingConfirmation.objects.exists())
+        followed = confirm_client.get(response["Location"])
+        self.assertEqual(followed.status_code, 403)
+        self.assertFalse(Session.objects.filter(session_key=session_key).exists())
+        replay = confirm_client.post(
+            "/staff/settings/water-cup/", self._confirmation_post(confirmation),
+        )
+        self.assertEqual(replay.status_code, 403)
+        self.assertEqual(SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value, "275")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+
+    def test_a43_a41_and_staff_contact_parallel_http_requests_preserve_session_state(self):
+        from threading import Barrier, Thread
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.db import close_old_connections
+        from django.test import Client
+        from django.utils import timezone
+
+        source = self._client()
+        session_key = source.session.session_key
+        FunctionPermission.objects.filter(
+            permission_role=self.role, business_function="MESSAGE_MANAGE",
+        ).update(create_permission=FunctionPermission.PermissionValue.ALLOW)
+        marker = {"retained": "parallel-http"}
+        session = source.session
+        session["a43_parallel_http_marker"] = marker
+        session.save()
+        session_key = session.session_key
+        facility_user = FacilityUser.objects.create(
+            full_name="並行連絡対象", name_kana="ヘイコウレンラク",
+            care_level=FacilityUser.CareLevel.CARE_1, start_date=date(2020, 1, 1),
+        )
+        FacilityOperationVersion.objects.create(
+            effective_date=timezone.localdate() - timedelta(days=1),
+            holiday_policy=FacilityOperationVersion.HolidayPolicy.GENERALLY_CLOSED,
+            version_status=FacilityOperationVersion.VersionStatus.REGISTERED,
+            **{field: FacilityOperationVersion.DayValue.OPEN for field in (
+                "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+            )},
+        )
+        a41_payload = {
+            "operation_action": "preview", "action": "create",
+            "effective_date": (timezone.localdate() + timedelta(days=1)).isoformat(),
+            "version_id": "", "reason": "", "holiday_policy": "原則営業",
+            **{field: "営業" for field in (
+                "sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+            )},
+        }
+        staff_contact_payload = {
+            "content": "並行保存する職員連絡の下書き",
+            "facility_user_ids": [str(facility_user.pk)],
+        }
+        requests = (
+            ("/staff/settings/water-cup/", "GET", {}),
+            ("/staff/settings/facility-operation/", "POST", a41_payload),
+            ("/staff/messages/drafts/autosave/", "POST", staff_contact_payload),
+        )
+        gate = Barrier(len(requests))
+        outcomes, errors, backend_pids = [], [], []
+
+        def issue(path, method, payload):
+            close_old_connections()
+            try:
+                client = Client()
+                client.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_pids.append(cursor.fetchone()[0])
+                gate.wait(timeout=15)
+                response = client.get(path) if method == "GET" else client.post(path, payload)
+                outcomes.append((path, response.status_code))
+            except Exception as exc:
+                errors.append((path, repr(exc)))
+            finally:
+                close_old_connections()
+
+        workers = [Thread(target=issue, args=request) for request in requests]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(backend_pids)), len(requests))
+        self.assertCountEqual(outcomes, [(path, 200) for path, _method, _payload in requests])
+        session_data = SessionStore(session_key=session_key).load()
+        self.assertEqual(session_data.get("a43_parallel_http_marker"), marker)
+        self.assertIn("operation_change_token", session_data)
+        self.assertIn("operation_change_values", session_data)
+        self.assertEqual(
+            ContactMessageDraft.objects.filter(content="並行保存する職員連絡の下書き").count(), 1,
+        )
+
+    def test_a43_delayed_old_cookie_after_key_rotation_logout_and_relogin_is_rejected(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.test import Client
+
+        current = self._client()
+        old_key = current.session.session_key
+        rotated_session = current.session
+        rotated_session.cycle_key()
+        rotated_session.save()
+        new_key = rotated_session.session_key
+        current.cookies[django_settings.SESSION_COOKIE_NAME] = new_key
+        self.assertNotEqual(new_key, old_key)
+        self.assertFalse(Session.objects.filter(session_key=old_key).exists())
+        self.assertTrue(Session.objects.filter(session_key=new_key).exists())
+
+        old_cookie_client = Client()
+        old_cookie_client.cookies[django_settings.SESSION_COOKIE_NAME] = old_key
+        self.assertEqual(old_cookie_client.get("/staff/settings/water-cup/").status_code, 403)
+        self.assertEqual(current.get("/staff/settings/water-cup/").status_code, 200)
+
+        logout_client = Client()
+        logout_client.cookies[django_settings.SESSION_COOKIE_NAME] = new_key
+        self.assertEqual(logout_client.post("/staff/logout/", {}).status_code, 302)
+        self.assertFalse(Session.objects.filter(session_key=new_key).exists())
+        self.assertEqual(old_cookie_client.get("/staff/settings/water-cup/").status_code, 403)
+
+        relogged = self._client()
+        relogged_key = relogged.session.session_key
+        self.assertNotEqual(relogged_key, new_key)
+        self.assertEqual(relogged.get("/staff/settings/water-cup/").status_code, 200)
+        self.assertEqual(old_cookie_client.get("/staff/settings/water-cup/").status_code, 403)
+
+    def test_a43_multiple_expiry_responses_keep_same_key_and_monotonic_db_expiry(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.test import Client
+        from django.utils import timezone
+
+        first = self._client()
+        session_key = first.session.session_key
+        Session.objects.filter(session_key=session_key).update(
+            expire_date=timezone.now() + timedelta(seconds=90),
+        )
+        first_response = first.get("/staff/settings/water-cup/")
+        first_expiry = Session.objects.get(session_key=session_key).expire_date
+        second = Client()
+        second.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+        second_response = second.get("/staff/settings/bath-slots/")
+        second_expiry = Session.objects.get(session_key=session_key).expire_date
+        self.assertEqual(first_response.status_code, 200)
+        self.assertEqual(second_response.status_code, 200)
+        self.assertGreaterEqual(second_expiry, first_expiry)
+        first_cookie = first_response.cookies[django_settings.SESSION_COOKIE_NAME]
+        second_cookie = second_response.cookies[django_settings.SESSION_COOKIE_NAME]
+        self.assertEqual(first_cookie.value, session_key)
+        self.assertEqual(second_cookie.value, session_key)
+        self.assertEqual(first_cookie["max-age"], second_cookie["max-age"])
+        self.assertTrue(first_cookie["expires"])
+        self.assertTrue(second_cookie["expires"])
+        # Apply the real response cookie objects in reverse order, not just raw values.
+        first.cookies.update(second_response.cookies)
+        first.cookies.update(first_response.cookies)
+        self.assertEqual(first.cookies[django_settings.SESSION_COOKIE_NAME].value, session_key)
+        self.assertEqual(first.cookies[django_settings.SESSION_COOKIE_NAME]["max-age"], first_cookie["max-age"])
+        self.assertEqual(first.cookies[django_settings.SESSION_COOKIE_NAME]["path"], django_settings.SESSION_COOKIE_PATH)
+        self.assertEqual(first.cookies[django_settings.SESSION_COOKIE_NAME]["samesite"], django_settings.SESSION_COOKIE_SAMESITE)
+        self.assertGreaterEqual(second_expiry, first_expiry)
+
+    def test_a43_concurrent_expiry_http_updates_are_monotonic_and_keep_same_key(self):
+        from threading import Barrier, Thread
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.db import close_old_connections
+        from django.test import Client
+        from django.utils import timezone
+        from core.services.session_authentication import _refresh_expiry_in_database_only
+
+        source = self._client()
+        session_key = source.session.session_key
+        Session.objects.filter(session_key=session_key).update(
+            expire_date=timezone.now() + timedelta(seconds=90),
+        )
+        initial_data = Session.objects.get(session_key=session_key).session_data
+        gate = Barrier(2)
+        outcomes, errors, backend_pids = [], [], []
+        original_refresh = _refresh_expiry_in_database_only
+
+        def synchronized_refresh(request, response):
+            gate.wait(timeout=15)
+            return original_refresh(request, response)
+
+        def get_settings_page():
+            close_old_connections()
+            try:
+                client = Client()
+                client.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_pids.append(cursor.fetchone()[0])
+                response = client.get("/staff/settings/water-cup/")
+                outcomes.append((response.status_code, client.cookies[django_settings.SESSION_COOKIE_NAME].value))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        workers = [Thread(target=get_settings_page) for _ in range(2)]
+        with patch(
+            "core.services.session_authentication._refresh_expiry_in_database_only",
+            side_effect=synchronized_refresh,
+        ):
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=30)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(backend_pids)), 2)
+        self.assertCountEqual(outcomes, [(200, session_key), (200, session_key)])
+        final_row = Session.objects.get(session_key=session_key)
+        self.assertGreater(final_row.expire_date, timezone.now() + timedelta(seconds=1700))
+        self.assertEqual(final_row.session_data, initial_data)
+
+    def test_a42_cancelled_publication_preview_is_not_restored_by_parallel_a43_expiry(self):
+        from threading import Event, Thread
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.contrib.sessions.models import Session
+        from django.db import close_old_connections
+        from django.test import Client
+        from django.utils import timezone
+        from core.services.record_publication_defaults import PUBLICATION_DEFAULTS_FORM_FIELDS
+        from core.services.session_authentication import _refresh_expiry_in_database_only
+
+        source = self._client()
+        for field, code in PUBLICATION_DEFAULTS_FORM_FIELDS.items():
+            SystemSetting.objects.create(
+                setting_code=code, setting_name=field, setting_category="公開初期値",
+                setting_value="非公開", value_type="区分", is_active=True,
+            )
+        values = {field: "非公開" for field in PUBLICATION_DEFAULTS_FORM_FIELDS}
+        values["health_special_note"] = "公開"
+        preview = source.post("/staff/settings/notebook-public/", {
+            "public_defaults_action": "preview", **values,
+        })
+        self.assertEqual(preview.status_code, 200)
+        session_key = source.session.session_key
+        preview_id = source.session["notebook_public_defaults_preview"]["preview_id"]
+
+        a43_client, a42_client = Client(), Client()
+        a43_client.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+        a42_client.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+        a43_ready, allow_expiry = Event(), Event()
+        original_refresh = _refresh_expiry_in_database_only
+        outcomes, errors, backend_pids = [], [], []
+
+        def pause_a43_expiry(request, response):
+            a43_ready.set()
+            if not allow_expiry.wait(timeout=20):
+                raise TimeoutError("A42確認情報取消の完了を待てませんでした。")
+            return original_refresh(request, response)
+
+        def issue_a43_get():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_pids.append(cursor.fetchone()[0])
+                with patch(
+                    "core.services.session_authentication._refresh_expiry_in_database_only",
+                    side_effect=pause_a43_expiry,
+                ):
+                    result = a43_client.get("/staff/settings/water-cup/")
+                outcomes.append(result.status_code)
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        worker = Thread(target=issue_a43_get)
+        worker.start()
+        self.assertTrue(a43_ready.wait(timeout=20), "A43期限更新位置に到達しませんでした。")
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                backend_pids.append(cursor.fetchone()[0])
+            cancelled = a42_client.post("/staff/settings/notebook-public/", {
+                "public_defaults_action": "cancel", "public_defaults_preview_id": preview_id,
+            })
+            self.assertEqual(cancelled.status_code, 302)
+        finally:
+            allow_expiry.set()
+            worker.join(timeout=30)
+
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(backend_pids)), 2)
+        self.assertEqual(outcomes, [200])
+        self.assertEqual(a43_client.cookies[django_settings.SESSION_COOKIE_NAME].value, session_key)
+        final_data = SessionStore(session_key=session_key).load()
+        self.assertNotIn("notebook_public_defaults_preview", final_data)
+        self.assertEqual(final_data.get("unrelated_feature_state"), {"preserve": "yes"})
+        self.assertFalse(OperationHistory.objects.exists())
+        self.assertTrue(Session.objects.filter(session_key=session_key, expire_date__gt=timezone.now()).exists())
+
+    def test_a43_normal_confirmed_saves_extend_expiry_for_all_three_settings(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.utils import timezone
+        from core.models import A43SettingConfirmation
+
+        for feature in ("water", "health", "bath_slots"):
+            with self.subTest(feature=feature):
+                client = self._client()
+                session_key = client.session.session_key
+                if feature == "water":
+                    _, confirmation = self._water_preview(client, "250")
+                    payload = self._confirmation_post(confirmation)
+                    path, location, history_entity = (
+                        "/staff/settings/water-cup/", "/staff/settings/water-cup/", "No.32",
+                    )
+                elif feature == "health":
+                    preview = client.post("/staff/settings/water-cup/", {
+                        "setting_action": "health", **self._health_values("35.5"),
+                    })
+                    self.assertEqual(preview.status_code, 200)
+                    confirmation = preview.context["confirmation"]
+                    payload = self._confirmation_post(confirmation, action="health")
+                    path, location, history_entity = (
+                        "/staff/settings/water-cup/", "/staff/settings/water-cup/", "No.32",
+                    )
+                else:
+                    values = {
+                        "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+                        "break_start": "", "break_end": "", "standard_minutes": "60",
+                    }
+                    preview = client.post("/staff/settings/bath-slots/", {
+                        **values, "action": "preview",
+                    })
+                    self.assertEqual(preview.status_code, 200)
+                    payload = {
+                        **values, "action": "save", "preview_token": preview.context["preview_token"],
+                        "confirm_change": "on",
+                    }
+                    path, location, history_entity = (
+                        "/staff/settings/bath-slots/", "/staff/settings/bath-slots/?saved=1", "No.35",
+                    )
+
+                before = Session.objects.get(session_key=session_key)
+                session_data = before.session_data
+                Session.objects.filter(session_key=session_key).update(
+                    expire_date=timezone.now() + timedelta(seconds=120),
+                )
+                before_expiry = Session.objects.get(session_key=session_key).expire_date
+                before_history = OperationHistory.objects.filter(target_entity=history_entity).count()
+                response = client.post(path, payload)
+
+                self.assertEqual(response.status_code, 302)
+                self.assertEqual(response["Location"], location)
+                self.assertEqual(client.session.session_key, session_key)
+                after = Session.objects.get(session_key=session_key)
+                self.assertGreater(after.expire_date, before_expiry)
+                self.assertEqual(after.session_data, session_data)
+                self.assertGreater(
+                    OperationHistory.objects.filter(target_entity=history_entity).count(), before_history,
+                )
+                cookie = response.cookies[django_settings.SESSION_COOKIE_NAME]
+                self.assertEqual(cookie.value, session_key)
+                self.assertEqual(int(cookie["max-age"]), django_settings.SESSION_COOKIE_AGE)
+                self.assertTrue(cookie["expires"])
+                self.assertFalse(response.wsgi_request.session.modified)
+                self.assertFalse(A43SettingConfirmation.objects.filter(
+                    actor=self.staff, feature=feature,
+                ).exists())
+
+    def test_a43_failed_confirmations_for_all_features_do_not_extend_expiry(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.utils import timezone
+        from core.models import A43SettingConfirmation
+        from core.services.facility_operations import FacilityOperationError
+        from core.services.bath_slots import BathSlotOperationError
+
+        for feature in ("water", "health", "bath_slots"):
+            with self.subTest(feature=feature):
+                client = self._client()
+                session_key = client.session.session_key
+                if feature == "water":
+                    _, confirmation = self._water_preview(client, "250")
+                    path, payload, service = (
+                        "/staff/settings/water-cup/", self._confirmation_post(confirmation),
+                        "core.views.save_water_cup_ml",
+                    )
+                    failure = FacilityOperationError("simulated save failure")
+                elif feature == "health":
+                    preview = client.post("/staff/settings/water-cup/", {
+                        "setting_action": "health", **self._health_values("35.5"),
+                    })
+                    self.assertEqual(preview.status_code, 200)
+                    confirmation = preview.context["confirmation"]
+                    path = "/staff/settings/water-cup/"
+                    payload = self._confirmation_post(confirmation, action="health")
+                    service = "core.views.save_health_thresholds"
+                    failure = FacilityOperationError("simulated health save failure")
+                else:
+                    values = {
+                        "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+                        "break_start": "", "break_end": "", "standard_minutes": "60",
+                    }
+                    preview = client.post("/staff/settings/bath-slots/", {
+                        **values, "action": "preview",
+                    })
+                    self.assertEqual(preview.status_code, 200)
+                    path = "/staff/settings/bath-slots/"
+                    payload = {
+                        **values, "action": "save", "preview_token": preview.context["preview_token"],
+                        "confirm_change": "on",
+                    }
+                    service = "core.views.confirm_bath_slot_settings"
+                    failure = BathSlotOperationError("simulated bath-slot save failure")
+
+                Session.objects.filter(session_key=session_key).update(
+                    expire_date=timezone.now() + timedelta(seconds=120),
+                )
+                expiry_before = Session.objects.get(session_key=session_key).expire_date
+                with patch(service, side_effect=failure):
+                    response = client.post(path, payload)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(Session.objects.get(session_key=session_key).expire_date, expiry_before)
+                self.assertNotIn(django_settings.SESSION_COOKIE_NAME, response.cookies)
+                self.assertFalse(SystemSetting.objects.exists())
+                self.assertFalse(OperationHistory.objects.exists())
+                self.assertFalse(A43SettingConfirmation.objects.filter(actor=self.staff).exists())
+
+    def test_a43_expired_confirmations_for_all_features_do_not_extend_expiry(self):
+        import time as time_module
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.utils import timezone
+
+        for feature, max_age in (("water", 900), ("health", 900), ("bath_slots", 1800)):
+            with self.subTest(feature=feature):
+                client = self._client()
+                session_key = client.session.session_key
+                if feature == "water":
+                    _, confirmation = self._water_preview(client, "250")
+                    path, payload = "/staff/settings/water-cup/", self._confirmation_post(confirmation)
+                elif feature == "health":
+                    preview = client.post("/staff/settings/water-cup/", {
+                        "setting_action": "health", **self._health_values("35.5"),
+                    })
+                    self.assertEqual(preview.status_code, 200)
+                    path = "/staff/settings/water-cup/"
+                    payload = self._confirmation_post(preview.context["confirmation"], action="health")
+                else:
+                    values = {
+                        "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+                        "break_start": "", "break_end": "", "standard_minutes": "60",
+                    }
+                    preview = client.post("/staff/settings/bath-slots/", {
+                        **values, "action": "preview",
+                    })
+                    self.assertEqual(preview.status_code, 200)
+                    path = "/staff/settings/bath-slots/"
+                    payload = {
+                        **values, "action": "save", "preview_token": preview.context["preview_token"],
+                        "confirm_change": "on",
+                    }
+                Session.objects.filter(session_key=session_key).update(
+                    expire_date=timezone.now() + timedelta(seconds=120),
+                )
+                before = Session.objects.get(session_key=session_key).expire_date
+                with patch("django.core.signing.time.time", return_value=time_module.time() + max_age + 1):
+                    response = client.post(path, payload)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(Session.objects.get(session_key=session_key).expire_date, before)
+                self.assertNotIn(django_settings.SESSION_COOKIE_NAME, response.cookies)
+                self.assertFalse(SystemSetting.objects.exists())
+                self.assertFalse(OperationHistory.objects.exists())
+
+    def test_a43_manage_permission_denial_does_not_extend_expiry_or_set_cookie(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.utils import timezone
+
+        client = self._client()
+        session_key = client.session.session_key
+        water_permission = FunctionPermission.objects.get(
+            permission_role=self.role, business_function="BATH_RECORD_SETTING",
+        )
+        slot_permission = FunctionPermission.objects.get(
+            permission_role=self.role, business_function="BATH_SLOT_SETTING",
+        )
+        water_permission.manage_permission = FunctionPermission.PermissionValue.NOT_APPLICABLE
+        water_permission.save(update_fields=("manage_permission",))
+        slot_permission.manage_permission = FunctionPermission.PermissionValue.NOT_APPLICABLE
+        slot_permission.save(update_fields=("manage_permission",))
+        Session.objects.filter(session_key=session_key).update(
+            expire_date=timezone.now() + timedelta(seconds=120),
+        )
+        before = Session.objects.get(session_key=session_key).expire_date
+
+        denied = client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": "250",
+        })
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(Session.objects.get(session_key=session_key).expire_date, before)
+        self.assertNotIn(django_settings.SESSION_COOKIE_NAME, denied.cookies)
+        denied = client.post("/staff/settings/bath-slots/", {
+            "action": "preview", "overall_start": "09:00", "overall_end": "12:00",
+            "break_enabled": "", "standard_minutes": "60",
+        })
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(Session.objects.get(session_key=session_key).expire_date, before)
+        self.assertNotIn(django_settings.SESSION_COOKIE_NAME, denied.cookies)
+
+    def test_a43_settings_post_requires_csrf_and_does_not_extend_on_rejection(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.test import Client
+
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.staff)
+        page = client.get("/staff/settings/water-cup/")
+        self.assertEqual(page.status_code, 200)
+        session_key = client.session.session_key
+        before = Session.objects.get(session_key=session_key).expire_date
+
+        rejected = client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": "250",
+        })
+
+        self.assertEqual(rejected.status_code, 403)
+        self.assertEqual(Session.objects.get(session_key=session_key).expire_date, before)
+        self.assertNotIn(django_settings.SESSION_COOKIE_NAME, rejected.cookies)
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(OperationHistory.objects.exists())
+
+    def test_water_same_confirmation_concurrent_consumption_uses_two_db_connections(self):
+        from threading import Barrier, Thread
+        from django.conf import settings as django_settings
+        from django.test import Client
+
+        client_a = self._client()
+        _, confirmation = self._water_preview(client_a)
+        session_key = client_a.session.session_key
+        client_b = Client()
+        client_b.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+        payload = self._confirmation_post(confirmation)
+        gate = Barrier(2)
+        results, backend_pids, errors = [], [], []
+        result_lock = threading.Lock()
+
+        def submit(client):
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_pid = cursor.fetchone()[0]
+                gate.wait(timeout=15)
+                response = client.post("/staff/settings/water-cup/", payload)
+                result = response.status_code
+            except Exception as exc:
+                result = exc
+            finally:
+                with result_lock:
+                    results.append(result)
+                    if "backend_pid" in locals():
+                        backend_pids.append(backend_pid)
+                close_old_connections()
+
+        workers = [Thread(target=submit, args=(client,)) for client in (client_a, client_b)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(len(set(backend_pids)), 2)
+        self.assertEqual(len(errors), 0)
+        self.assertEqual(results.count(302), 1)
+        self.assertTrue(all(status in (200, 302) for status in results))
+        self.assertEqual(SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value, "250")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+
+    def _assert_parallel_view_confirmation_once(self, feature):
+        from threading import Barrier, Thread
+        from django.conf import settings as django_settings
+        from django.db import close_old_connections
+        from django.test import Client
+        from core.models import A43SettingConfirmation
+
+        client_a = self._client()
+        if feature == "health":
+            values = self._health_values("35.5")
+            preview = client_a.post("/staff/settings/water-cup/", {
+                "setting_action": "health", **values,
+            })
+            self.assertEqual(preview.status_code, 200)
+            payload = self._confirmation_post(preview.context["confirmation"], action="health")
+            path = "/staff/settings/water-cup/"
+            from core.services.facility_operations import save_health_thresholds
+            service_path, service = "core.views.save_health_thresholds", save_health_thresholds
+        else:
+            values = {
+                "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+                "break_start": "", "break_end": "", "standard_minutes": "60",
+            }
+            preview = client_a.post("/staff/settings/bath-slots/", {**values, "action": "preview"})
+            self.assertEqual(preview.status_code, 200)
+            payload = {
+                **values, "action": "save", "preview_token": preview.context["preview_token"],
+                "confirm_change": "on",
+            }
+            path = "/staff/settings/bath-slots/"
+            from core.services.bath_slots import confirm_settings
+            service_path, service = "core.views.confirm_bath_slot_settings", confirm_settings
+
+        session_key = client_a.session.session_key
+        client_b = Client()
+        client_b.cookies[django_settings.SESSION_COOKIE_NAME] = session_key
+        barrier, results, errors, backend_pids = Barrier(2), [], [], []
+        result_lock = threading.Lock()
+
+        def submit(client):
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend_pid = cursor.fetchone()[0]
+                barrier.wait(timeout=15)
+                results.append(client.post(path, payload).status_code)
+                backend_pids.append(backend_pid)
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        with patch(service_path, wraps=service) as save_mock:
+            workers = [Thread(target=submit, args=(client,)) for client in (client_a, client_b)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=30)
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+            self.assertEqual(errors, [])
+            self.assertEqual(len(set(backend_pids)), 2)
+            self.assertEqual(results.count(302), 1)
+            self.assertTrue(all(status in (200, 302) for status in results))
+            self.assertEqual(save_mock.call_count, 1)
+
+        history_filter = {"target_entity__in": ["No.32", "No.35"]}
+        history_count = OperationHistory.objects.filter(**history_filter).count()
+        if feature == "health":
+            setting_count = SystemSetting.objects.filter(setting_category="健康測定", is_active=True).count()
+            self.assertEqual(setting_count, 1)
+            self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+        else:
+            slot_count = BathSlot.objects.filter(is_active=True).count()
+            setting_count = SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_", is_active=True).count()
+            self.assertEqual((slot_count, setting_count), (3, 6))
+            self.assertEqual(OperationHistory.objects.filter(target_entity="No.35").count(), 3)
+        self.assertFalse(A43SettingConfirmation.objects.filter(actor=self.staff, feature=feature).exists())
+        replay = client_a.post(path, payload)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(OperationHistory.objects.filter(**history_filter).count(), history_count)
+        if feature == "health":
+            self.assertEqual(SystemSetting.objects.filter(setting_category="健康測定", is_active=True).count(), setting_count)
+        else:
+            self.assertEqual(BathSlot.objects.filter(is_active=True).count(), slot_count)
+            self.assertEqual(SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_", is_active=True).count(), setting_count)
+
+    def test_health_same_confirmation_parallel_view_consumption_saves_once(self):
+        self._assert_parallel_view_confirmation_once("health")
+
+    def test_bath_slot_same_confirmation_parallel_view_consumption_saves_once(self):
+        self._assert_parallel_view_confirmation_once("bath_slots")
+
+    def test_health_and_bath_slot_failed_save_consumes_confirmation_and_rejects_replay(self):
+        from core.models import A43SettingConfirmation
+        from core.services.facility_operations import FacilityOperationError
+        from core.services.bath_slots import BathSlotOperationError
+
+        for feature in ("health", "bath_slots"):
+            with self.subTest(feature=feature):
+                client = self._client()
+                if feature == "health":
+                    preview = client.post("/staff/settings/water-cup/", {
+                        "setting_action": "health", **self._health_values("35.5"),
+                    })
+                    self.assertEqual(preview.status_code, 200)
+                    payload = self._confirmation_post(preview.context["confirmation"], action="health")
+                    path, service_path, failure = (
+                        "/staff/settings/water-cup/", "core.views.save_health_thresholds",
+                        FacilityOperationError("simulated health save failure"),
+                    )
+                    retained_field, retained_value = "temperature_lower", "35.5"
+                    context_form = "health_form"
+                else:
+                    values = {
+                        "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+                        "break_start": "", "break_end": "", "standard_minutes": "60",
+                    }
+                    preview = client.post("/staff/settings/bath-slots/", {**values, "action": "preview"})
+                    self.assertEqual(preview.status_code, 200)
+                    token = preview.context["preview_token"]
+                    payload = {**values, "action": "save", "preview_token": token, "confirm_change": "on"}
+                    path, service_path, failure = (
+                        "/staff/settings/bath-slots/", "core.views.confirm_bath_slot_settings",
+                        BathSlotOperationError("simulated bath-slot save failure"),
+                    )
+                    retained_field, retained_value = "overall_start", "09:00"
+                    context_form = "form"
+
+                with patch(service_path, side_effect=failure):
+                    failed = client.post(path, payload)
+                self.assertEqual(failed.status_code, 200)
+                self.assertEqual(failed.context[context_form].data[retained_field], retained_value)
+                self.assertFalse(A43SettingConfirmation.objects.filter(actor=self.staff, feature=feature).exists())
+                self.assertFalse(SystemSetting.objects.exists())
+                self.assertFalse(BathSlot.objects.exists())
+                self.assertFalse(OperationHistory.objects.exists())
+
+                replay = client.post(path, payload)
+                self.assertEqual(replay.status_code, 200)
+                self.assertFalse(A43SettingConfirmation.objects.filter(actor=self.staff, feature=feature).exists())
+                self.assertFalse(SystemSetting.objects.exists())
+                self.assertFalse(BathSlot.objects.exists())
+                self.assertFalse(OperationHistory.objects.exists())
+
+    def test_health_and_bath_slot_confirmations_reject_other_login_session_without_consuming(self):
+        from django.test import Client
+        from core.models import A43SettingConfirmation
+
+        for feature in ("health", "bath_slots"):
+            with self.subTest(feature=feature):
+                client = self._client()
+                if feature == "health":
+                    preview = client.post("/staff/settings/water-cup/", {
+                        "setting_action": "health", **self._health_values("35.5"),
+                    })
+                    self.assertEqual(preview.status_code, 200)
+                    confirmation = preview.context["confirmation"]
+                    path = "/staff/settings/water-cup/"
+                    payload = self._confirmation_post(confirmation, action="health")
+                else:
+                    values = {
+                        "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+                        "break_start": "", "break_end": "", "standard_minutes": "60",
+                    }
+                    preview = client.post("/staff/settings/bath-slots/", {**values, "action": "preview"})
+                    self.assertEqual(preview.status_code, 200)
+                    path = "/staff/settings/bath-slots/"
+                    payload = {**values, "action": "save", "preview_token": preview.context["preview_token"],
+                               "confirm_change": "on"}
+
+                outsider = Client()
+                outsider.force_login(self.staff)
+                self.assertNotEqual(outsider.session.session_key, client.session.session_key)
+                settings_before = list(SystemSetting.objects.order_by("pk").values_list(
+                    "setting_code", "setting_value", "is_active",
+                ))
+                slots_before = list(BathSlot.objects.order_by("pk").values_list(
+                    "setting_version_id", "is_active",
+                ))
+                histories_before = list(OperationHistory.objects.order_by("pk").values_list(
+                    "target_entity", "operation_type", "change_details",
+                ))
+                denied = outsider.post(path, payload)
+                self.assertEqual(denied.status_code, 200)
+                self.assertTrue(A43SettingConfirmation.objects.filter(actor=self.staff, feature=feature).exists())
+                self.assertEqual(list(SystemSetting.objects.order_by("pk").values_list(
+                    "setting_code", "setting_value", "is_active",
+                )), settings_before)
+                self.assertEqual(list(BathSlot.objects.order_by("pk").values_list(
+                    "setting_version_id", "is_active",
+                )), slots_before)
+                self.assertEqual(list(OperationHistory.objects.order_by("pk").values_list(
+                    "target_entity", "operation_type", "change_details",
+                )), histories_before)
+
+                saved = client.post(path, payload)
+                self.assertEqual(saved.status_code, 302)
+                self.assertFalse(A43SettingConfirmation.objects.filter(actor=self.staff, feature=feature).exists())
+
+    def test_water_health_and_bath_slot_all_nine_permission_operations_fail_closed(self):
+        from core.models import A43SettingConfirmation
+
+        client = self._client()
+        water_preview = self._water_preview(client, "250")[1]
+        health_preview = client.post("/staff/settings/water-cup/", {
+            "setting_action": "health", **self._health_values("35.5"),
+        })
+        self.assertEqual(health_preview.status_code, 200)
+        health_confirmation = health_preview.context["confirmation"]
+        bath_values = {
+            "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+            "break_start": "", "break_end": "", "standard_minutes": "60",
+        }
+        bath_preview = client.post("/staff/settings/bath-slots/", {**bath_values, "action": "preview"})
+        self.assertEqual(bath_preview.status_code, 200)
+        bath_token = bath_preview.context["preview_token"]
+
+        water_permission = FunctionPermission.objects.get(
+            permission_role=self.role, business_function="BATH_RECORD_SETTING",
+        )
+        slot_permission = FunctionPermission.objects.get(
+            permission_role=self.role, business_function="BATH_SLOT_SETTING",
+        )
+        water_permission.manage_permission = FunctionPermission.PermissionValue.DENY
+        water_permission.save(update_fields=("manage_permission",))
+        slot_permission.manage_permission = FunctionPermission.PermissionValue.DENY
+        slot_permission.save(update_fields=("manage_permission",))
+
+        denied_requests = [
+            ("water", "/staff/settings/water-cup/", {"setting_action": "water", "milliliters": "300"}),
+            ("health", "/staff/settings/water-cup/", {"setting_action": "health", **self._health_values("36.0")}),
+            ("bath_slots", "/staff/settings/bath-slots/", {**bath_values, "action": "preview"}),
+            ("water", "/staff/settings/water-cup/", {
+                "setting_action": "cancel", "confirmation_feature": "water",
+                "confirmation_token": water_preview["token"], "milliliters": "250",
+            }),
+            ("health", "/staff/settings/water-cup/", {
+                "setting_action": "cancel", "confirmation_feature": "health",
+                "confirmation_token": health_confirmation["token"], **self._health_values("35.5"),
+            }),
+            ("bath_slots", "/staff/settings/bath-slots/", {
+                **bath_values, "action": "cancel", "preview_token": bath_token,
+            }),
+            ("water", "/staff/settings/water-cup/", self._confirmation_post(water_preview)),
+            ("health", "/staff/settings/water-cup/", self._confirmation_post(health_confirmation, action="health")),
+            ("bath_slots", "/staff/settings/bath-slots/", {
+                **bath_values, "action": "save", "preview_token": bath_token, "confirm_change": "on",
+            }),
+        ]
+        for feature, path, payload in denied_requests:
+            with self.subTest(feature=feature, action=payload.get("setting_action", payload.get("action"))):
+                self.assertEqual(client.post(path, payload).status_code, 403)
+
+        self.assertEqual(A43SettingConfirmation.objects.filter(actor=self.staff).count(), 3)
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(BathSlot.objects.exists())
+        self.assertFalse(OperationHistory.objects.exists())
+
+    def test_bath_slot_a43_confirmation_rejects_current_version_changed_after_preview(self):
+        from types import SimpleNamespace
+        from core.models import A43SettingConfirmation
+        from core.services.bath_slots import confirm_settings, create_preview_token
+
+        client = self._client()
+        old_values = {
+            "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+            "break_start": "", "break_end": "", "standard_minutes": "60",
+        }
+        preview = client.post("/staff/settings/bath-slots/", {**old_values, "action": "preview"})
+        self.assertEqual(preview.status_code, 200)
+        old_token = preview.context["preview_token"]
+
+        replacement_values = {
+            **old_values, "overall_end": "13:00",
+        }
+        normalized, _slots, replacement_token = create_preview_token(
+            actor_id=self.staff.pk, values=replacement_values,
+        )
+        service_request = SimpleNamespace(user=self.staff)
+        confirm_settings(service_request, normalized, replacement_token)
+        snapshot = {
+            "settings": list(SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_").order_by("setting_code")
+                             .values_list("setting_code", "setting_value", "is_active")),
+            "slots": list(BathSlot.objects.order_by("pk").values_list("setting_version_id", "is_active")),
+            "histories": list(OperationHistory.objects.filter(target_entity__in=("No.32", "No.35"))
+                               .order_by("pk").values_list("target_entity", "operation_type", "change_details")),
+        }
+        stale_post = {**old_values, "action": "save", "preview_token": old_token, "confirm_change": "on"}
+        rejected = client.post("/staff/settings/bath-slots/", stale_post)
+        self.assertEqual(rejected.status_code, 200)
+        self.assertEqual(rejected.context["form"].data["overall_end"], "12:00")
+        self.assertFalse(A43SettingConfirmation.objects.filter(actor=self.staff, feature="bath_slots").exists())
+        self.assertEqual(
+            list(SystemSetting.objects.filter(setting_code__startswith="BATH_SLOT_").order_by("setting_code")
+                 .values_list("setting_code", "setting_value", "is_active")), snapshot["settings"],
+        )
+        self.assertEqual(
+            list(BathSlot.objects.order_by("pk").values_list("setting_version_id", "is_active")), snapshot["slots"],
+        )
+        self.assertEqual(
+            list(OperationHistory.objects.filter(target_entity__in=("No.32", "No.35"))
+                 .order_by("pk").values_list("target_entity", "operation_type", "change_details")), snapshot["histories"],
+        )
+        replay = client.post("/staff/settings/bath-slots/", stale_post)
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(
+            list(OperationHistory.objects.filter(target_entity__in=("No.32", "No.35"))
+                 .order_by("pk").values_list("target_entity", "operation_type", "change_details")), snapshot["histories"],
+        )
+
+    def test_health_view_uses_nine_setting_snapshot_and_rejects_stale_state(self):
+        client = self._client()
+        values = self._health_values()
+        preview = client.post("/staff/settings/water-cup/", {"setting_action": "health", **values})
+        self.assertEqual(preview.status_code, 200)
+        confirmation = preview.context["confirmation"]
+        self.assertEqual(len(confirmation["fields"]), 9)
+        SystemSetting.objects.create(
+            setting_code="健康_SpO2_下限", setting_name="SpO₂下限", setting_category="健康測定",
+            setting_value="0", value_type="整数", unit="%", is_active=True,
+        )
+        response = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(confirmation, action="health"),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(SystemSetting.objects.filter(setting_code="健康_体温_下限").exists())
+        self.assertEqual(SystemSetting.objects.get(setting_code="健康_SpO2_下限").setting_value, "0")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 0)
+
+    def test_health_confirmation_consumes_ticket_and_saves_all_nine_values_with_expected_state(self):
+        from core.models import A43SettingConfirmation
+        from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS
+        client = self._client()
+        values = self._health_values("35.5")
+        preview = client.post("/staff/settings/water-cup/", {"setting_action": "health", **values})
+        self.assertEqual(preview.status_code, 200)
+        confirmation = preview.context["confirmation"]
+        self.assertEqual(len(confirmation["fields"]), 9)
+        self.assertEqual(A43SettingConfirmation.objects.filter(feature="health").count(), 1)
+        unchecked = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(confirmation, action="health", checked=False),
+        )
+        self.assertEqual(unchecked.status_code, 200)
+        self.assertIsNotNone(unchecked.context["confirmation"])
+        self.assertTrue(A43SettingConfirmation.objects.filter(feature="health").exists())
+        self.assertFalse(SystemSetting.objects.filter(setting_category="健康測定").exists())
+        saved = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(confirmation, action="health"),
+        )
+        self.assertEqual(saved.status_code, 302)
+        self.assertFalse(A43SettingConfirmation.objects.filter(feature="health").exists())
+        self.assertEqual(
+            SystemSetting.objects.filter(setting_code__in=[item[0] for item in HEALTH_THRESHOLD_FIELDS.values()],
+                                         is_active=True).count(), 1,
+        )
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 1)
+
+    def test_water_view_rejects_stale_confirmation_state_without_no29_write(self):
+        client = self._client()
+        _, confirmation = self._water_preview(client, "250")
+        SystemSetting.objects.create(
+            setting_code="WATER_CUP_STANDARD_ML", setting_name="水分1杯の標準換算量",
+            setting_category="水分", setting_value="200", value_type="整数", unit="mL", is_active=True,
+        )
+        response = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(confirmation),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(SystemSetting.objects.get(setting_code="WATER_CUP_STANDARD_ML").setting_value, "200")
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 0)
+
+    def test_save_failure_consumes_water_confirmation_and_retains_submitted_input(self):
+        from core.services.facility_operations import FacilityOperationError
+
+        client = self._client()
+        _, confirmation = self._water_preview(client, "275")
+        with patch("core.views.save_water_cup_ml", side_effect=FacilityOperationError("test failure")):
+            response = client.post(
+                "/staff/settings/water-cup/",
+                self._confirmation_post(confirmation),
+            )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["form"].data["milliliters"], "275")
+        self.assertIsNone(response.context["confirmation"])
+        self.assertFalse(SystemSetting.objects.filter(setting_code="WATER_CUP_STANDARD_ML").exists())
+        from core.models import A43SettingConfirmation
+        self.assertFalse(A43SettingConfirmation.objects.exists())
+
+    def test_water_health_confirmation_ticket_expires_after_15_minutes(self):
+        import time as time_module
+
+        client = self._client()
+        values = self._health_values()
+        preview = client.post("/staff/settings/water-cup/", {"setting_action": "health", **values})
+        confirmation = preview.context["confirmation"]
+        post = self._confirmation_post(confirmation, action="health")
+        expired_at = time_module.time() + 901
+        with patch("django.core.signing.time.time", return_value=expired_at):
+            response = client.post("/staff/settings/water-cup/", post)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(SystemSetting.objects.filter(setting_category="健康測定").exists())
+        self.assertEqual(OperationHistory.objects.filter(target_entity="No.32").count(), 0)
+        from core.models import A43SettingConfirmation
+        self.assertTrue(A43SettingConfirmation.objects.filter(feature="health").exists())
+
+    def test_successful_water_save_does_not_persist_unconfirmed_health_draft(self):
+        from core.models import A43SettingConfirmation
+        client = self._client()
+        health_values = self._health_values("36.1")
+        preserve = {f"preserve_health_{field}": value for field, value in health_values.items()}
+        preview = client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": "250", **preserve,
+        })
+        confirmation = preview.context["confirmation"]
+        payload = {
+            **self._confirmation_post(confirmation), **preserve,
+        }
+        saved = client.post("/staff/settings/water-cup/", payload)
+        self.assertEqual(saved.status_code, 302)
+        page = client.get("/staff/settings/water-cup/")
+        self.assertEqual(page.status_code, 200)
+        self.assertEqual(page.context["health_form"].initial["temperature_lower"], "")
+        self.assertEqual(page.context["health_values"]["temperature_lower"], "")
+        self.assertFalse(A43SettingConfirmation.objects.exists())
+        session_data = client.session.load()
+        self.assertNotIn("a43_setting_drafts_v1", session_data)
+        self.assertFalse(any(key.startswith("preserve_health_") for key in session_data))
+
+    def test_successful_health_save_does_not_persist_unconfirmed_water_draft(self):
+        from core.models import A43SettingConfirmation
+        client = self._client()
+        values = self._health_values("35.5")
+        preview = client.post("/staff/settings/water-cup/", {
+            "setting_action": "health", **values, "preserve_water_milliliters": "275",
+        })
+        confirmation = preview.context["confirmation"]
+        saved = client.post("/staff/settings/water-cup/", {
+            **self._confirmation_post(confirmation, action="health"),
+            "preserve_water_milliliters": "275",
+        })
+        self.assertEqual(saved.status_code, 302)
+        page = client.get("/staff/settings/water-cup/")
+        self.assertEqual(page.status_code, 200)
+        self.assertIsNone(page.context["form"].initial.get("milliliters"))
+        self.assertEqual(page.context["health_values"]["temperature_lower"], "35.5")
+        self.assertFalse(A43SettingConfirmation.objects.exists())
+        session_data = client.session.load()
+        self.assertNotIn("a43_setting_drafts_v1", session_data)
+        self.assertNotIn("preserve_water_milliliters", session_data)
+
+    def test_valid_cancel_invalidates_water_and_bath_slot_confirmation(self):
+        client = self._client()
+        _, confirmation = self._water_preview(client)
+        canceled = client.post("/staff/settings/water-cup/", {
+            "setting_action": "cancel", "confirmation_feature": "water",
+            "confirmation_token": confirmation["token"], "milliliters": "250",
+        })
+        self.assertEqual(canceled.status_code, 200)
+        replay = client.post(
+            "/staff/settings/water-cup/", self._confirmation_post(confirmation),
+        )
+        self.assertEqual(replay.status_code, 200)
+        self.assertFalse(SystemSetting.objects.exists())
+
+        values = {
+            "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+            "break_start": "", "break_end": "", "standard_minutes": "60",
+        }
+        preview = client.post("/staff/settings/bath-slots/", {**values, "action": "preview"})
+        token = preview.context["preview_token"]
+        canceled = client.post("/staff/settings/bath-slots/", {
+            **values, "action": "cancel", "preview_token": token,
+        })
+        self.assertEqual(canceled.status_code, 200)
+        replay = client.post("/staff/settings/bath-slots/", {
+            **values, "action": "save", "preview_token": token, "confirm_change": "on",
+        })
+        self.assertEqual(replay.status_code, 200)
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(BathSlot.objects.exists())
+
+    def test_bath_slot_confirmation_ticket_expires_after_30_minutes(self):
+        import time as time_module
+
+        client = self._client()
+        values = {
+            "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+            "break_start": "", "break_end": "", "standard_minutes": "60",
+        }
+        preview = client.post("/staff/settings/bath-slots/", {**values, "action": "preview"})
+        token = preview.context["preview_token"]
+        expired_at = time_module.time() + 1801
+        with patch("django.core.signing.time.time", return_value=expired_at):
+            response = client.post("/staff/settings/bath-slots/", {
+                **values, "action": "save", "preview_token": token, "confirm_change": "on",
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(BathSlot.objects.exists())
+        self.assertFalse(OperationHistory.objects.exists())
+
+    def test_changed_value_and_other_authenticated_session_cannot_use_ticket(self):
+        from django.test import Client
+
+        client = self._client()
+        _, confirmation = self._water_preview(client, "250")
+        altered = {
+            "setting_action": "water", "confirmation_step": "confirm",
+            "confirmation_token": confirmation["token"], "milliliters": "275",
+            "confirm_change": "on",
+        }
+        changed = client.post("/staff/settings/water-cup/", altered)
+        self.assertEqual(changed.status_code, 200)
+        self.assertFalse(SystemSetting.objects.exists())
+
+        other_user = SystemUser.objects.create_user(
+            login_identifier="PA-A43CONFIRM02", password="A43-Other-Test-Password-1",
+            permission_role=self.role, full_name="別セッション職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        other = Client()
+        other.force_login(other_user)
+        other_response = other.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(confirmation),
+        )
+        self.assertEqual(other_response.status_code, 200)
+        self.assertFalse(SystemSetting.objects.exists())
+
+    def test_feature_scoping_and_exact_cancel_do_not_consume_other_or_newer_preview(self):
+        client = self._client()
+        _, old_water = self._water_preview(client, "250")
+        health_values = self._health_values()
+        health_preview = client.post(
+            "/staff/settings/water-cup/", {"setting_action": "health", **health_values},
+        )
+        self.assertEqual(health_preview.status_code, 200)
+        health = health_preview.context["confirmation"]
+        _, new_water = self._water_preview(client, "275")
+
+        wrong_feature = client.post(
+            "/staff/settings/water-cup/",
+            {"setting_action": "water", "confirmation_step": "confirm",
+             "confirmation_token": health["token"], "milliliters": "275", "confirm_change": "on"},
+        )
+        self.assertEqual(wrong_feature.status_code, 200)
+        self.assertFalse(SystemSetting.objects.exists())
+
+        stale_cancel = client.post("/staff/settings/water-cup/", {
+            "setting_action": "cancel", "confirmation_feature": "water",
+            "confirmation_token": old_water["token"], "milliliters": "275",
+        })
+        self.assertEqual(stale_cancel.status_code, 200)
+        stale_confirm = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(old_water),
+        )
+        self.assertEqual(stale_confirm.status_code, 200)
+        self.assertFalse(SystemSetting.objects.exists())
+        saved = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(new_water),
+        )
+        self.assertEqual(saved.status_code, 302)
+        from core.models import A43SettingConfirmation
+        self.assertTrue(A43SettingConfirmation.objects.filter(feature="health").exists())
+        self.assertFalse(A43SettingConfirmation.objects.filter(feature="water").exists())
+        self.assertNotIn("a43_setting_confirmations_v1", client.session.load())
+
+    def test_missing_db_session_cannot_confirm(self):
+        from django.contrib.sessions.models import Session
+
+        client = self._client()
+        _, confirmation = self._water_preview(client)
+        key = client.session.session_key
+        Session.objects.filter(session_key=key).delete()
+        response = client.post(
+            "/staff/settings/water-cup/",
+            self._confirmation_post(confirmation),
+        )
+        self.assertIn(response.status_code, (302, 403))
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(OperationHistory.objects.exists())
+
+    def test_bath_slot_confirmation_requires_check_and_then_calls_existing_save_service(self):
+        from core.services.bath_slots import SETTING_FIELDS
+
+        client = self._client()
+        values = {
+            "overall_start": "09:00", "overall_end": "12:00", "break_enabled": "",
+            "break_start": "", "break_end": "", "standard_minutes": "60",
+        }
+        preview = client.post("/staff/settings/bath-slots/", {**values, "action": "preview"})
+        self.assertEqual(preview.status_code, 200)
+        token = preview.context["preview_token"]
+        unchecked = client.post("/staff/settings/bath-slots/", {
+            **values, "action": "save", "preview_token": token,
+        })
+        self.assertEqual(unchecked.status_code, 200)
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertEqual(unchecked.context["preview_token"], token)
+        saved = client.post("/staff/settings/bath-slots/", {
+            **values, "action": "save", "preview_token": token, "confirm_change": "on",
+        })
+        self.assertEqual(saved.status_code, 302)
+        self.assertEqual(SystemSetting.objects.filter(setting_code__in=[v[0] for v in SETTING_FIELDS.values()]).count(), 6)
+        self.assertEqual(BathSlot.objects.filter(is_active=True).count(), 3)
+
+
+class A43DedicatedConfirmationTests(TransactionTestCase):
+    """Isolated verification of the A43 confirmation model and manager."""
+
+    reset_sequences = True
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        if connection.vendor != "postgresql":
+            raise unittest.SkipTest("A43 confirmation lock tests require PostgreSQL")
+
+    def setUp(self):
+        self.role = PermissionRole.objects.create(
+            role_name="A43専用確認テスト", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        self.staff = SystemUser.objects.create_user(
+            login_identifier=f"PA-A43D{uuid4().hex[:8].upper()}", password="A43-Dedicated-Test-Password-1",
+            permission_role=self.role, full_name="A43専用確認テスト職員",
+            account_type=SystemUser.AccountType.STAFF, account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        for code in ("BATH_RECORD_SETTING", "BATH_SLOT_SETTING"):
+            FunctionPermission.objects.create(
+                permission_role=self.role, business_function=code,
+                view_permission=FunctionPermission.PermissionValue.ALLOW,
+                create_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                edit_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+                manage_permission=FunctionPermission.PermissionValue.ALLOW,
+            )
+        from django.contrib.sessions.backends.db import SessionStore
+        store = SessionStore()
+        store["unrelated_state"] = {"keep": True}
+        store.create()
+        self.login_session_key = store.session_key
+        self.login_session_expiry = store.get_expiry_date()
+
+    def _client(self):
+        from django.conf import settings as django_settings
+        from django.test import Client
+        client = Client()
+        client.force_login(self.staff)
+        session = client.session
+        session["unrelated_feature_state"] = {"preserve": "yes"}
+        session.save()
+        client.cookies[django_settings.SESSION_COOKIE_NAME] = session.session_key
+        return client
+
+    def _water_preview(self, client, milliliters="250"):
+        response = client.post("/staff/settings/water-cup/", {
+            "setting_action": "water", "milliliters": milliliters,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNotNone(response.context["confirmation"])
+        return response, response.context["confirmation"]
+
+    def _health_values(self, temperature="35.5"):
+        from core.services.facility_operations import HEALTH_THRESHOLD_FIELDS
+        values = {field: "" for field in HEALTH_THRESHOLD_FIELDS}
+        values["temperature_lower"] = temperature
+        return values
+
+    def _confirmation_post(self, confirmation, *, action="water", checked=True):
+        payload = {
+            "setting_action": action, "confirmation_step": "confirm",
+            "confirmation_token": confirmation["token"],
+            **{item["name"]: item["value"] for item in confirmation["fields"]},
+        }
+        if checked:
+            payload["confirm_change"] = "on"
+        return payload
+
+    def _request(self, *, user=None, session_key=None):
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.test import RequestFactory
+        request = RequestFactory().post("/staff/settings/water-cup/")
+        request.session = SessionStore(session_key=session_key or self.login_session_key)
+        request.user = user or self.staff
+        return request
+
+    def _payload(self, feature):
+        from core.services.facility_operations import (
+            HEALTH_THRESHOLD_FIELDS, health_threshold_setting_state, water_cup_setting_state,
+        )
+        if feature == "water":
+            return {"values": {"milliliters": "250"}, "expected_state": water_cup_setting_state()}
+        if feature == "health":
+            return {"values": {field: "" for field in HEALTH_THRESHOLD_FIELDS},
+                    "expected_state": health_threshold_setting_state()}
+        return {"values": {
+            "overall_start": "09:00:00", "overall_end": "12:00:00", "break_enabled": False,
+            "break_start": "", "break_end": "", "standard_minutes": 60,
+        }, "preview_token": "existing-signed-preview-token"}
+
+    def _issue(self, feature="water", request=None, payload=None):
+        from core.views import issue_a43_setting_confirmation
+        return issue_a43_setting_confirmation(request or self._request(), feature, payload or self._payload(feature))
+
+    def _assert_isolated_test_database(self):
+        import os
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT current_database()")
+            actual = cursor.fetchone()[0]
+        self.assertEqual(actual, f"test_{os.environ['PROJECT_A_DB_NAME']}")
+
+    def _constraint_info(self):
+        from core.models import A43SettingConfirmation
+        with connection.cursor() as cursor:
+            return connection.introspection.get_constraints(cursor, A43SettingConfirmation._meta.db_table)
+
+    def test_schema_has_exactly_seven_physical_columns_and_required_constraints(self):
+        from core.models import A43SettingConfirmation
+        table = A43SettingConfirmation._meta.db_table
+        self.assertEqual(table, "core_a43_setting_confirmation")
+        self.assertEqual(len(A43SettingConfirmation._meta.local_fields), 7)
+        self.assertEqual([field.column for field in A43SettingConfirmation._meta.local_fields],
+                         ["id", "actor_id", "session_binding", "feature", "payload", "issued_at", "expires_at"])
+        constraints = self._constraint_info()
+        self.assertTrue(any(value.get("unique") and value.get("columns") == ["actor_id", "session_binding", "feature"]
+                            for value in constraints.values()))
+        self.assertIn("core_a43conf_feature_valid", constraints)
+        self.assertIn("core_a43conf_expiry_after_issue", constraints)
+        self.assertTrue(any(value.get("index") and value.get("columns") == ["expires_at"]
+                            for value in constraints.values()))
+        self.assertTrue(any(value.get("foreign_key") and value["foreign_key"][0] == "core_systemuser"
+                            for value in constraints.values()))
+
+    def test_database_constraints_reject_bad_feature_bad_time_and_duplicate_scope(self):
+        from datetime import timedelta
+        from django.db import IntegrityError, transaction
+        from django.utils import timezone
+        from core.models import A43SettingConfirmation
+        now = timezone.now()
+        base = dict(actor=self.staff, session_binding="b" * 64, feature="water", payload={},
+                    issued_at=now, expires_at=now + timedelta(minutes=1))
+        A43SettingConfirmation.objects.create(**base)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                A43SettingConfirmation.objects.create(**{**base, "id": uuid4(), "feature": "invalid"})
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                A43SettingConfirmation.objects.create(**{**base, "id": uuid4(), "session_binding": "c" * 64,
+                                                          "expires_at": now})
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                A43SettingConfirmation.objects.create(**{**base, "id": uuid4()})
+
+    def test_legacy_or_incomplete_setting_history_payload_is_rejected(self):
+        from core.views import A43SettingConfirmationError, _a43_confirmation_payload
+        payload = self._payload("water")
+        item = payload["expected_state"]["settings"]["WATER_CUP_STANDARD_ML"]
+        item.pop("latest_history_id")
+        with self.assertRaises(A43SettingConfirmationError):
+            _a43_confirmation_payload("water", payload, self.login_session_key)
+
+    def test_issue_get_and_reissue_all_features_without_touching_login_session(self):
+        from django.contrib.sessions.models import Session
+        from core.models import A43SettingConfirmation
+        from core.views import get_a43_setting_confirmation
+        original = Session.objects.get(session_key=self.login_session_key)
+        original_values = (original.session_data, original.expire_date)
+        confirmations = {}
+        for feature in ("water", "health", "bath_slots"):
+            request = self._request()
+            issued = self._issue(feature, request=request)
+            confirmations[feature] = issued
+            self.assertNotIn(self.login_session_key, issued["token"])
+            self.assertEqual(get_a43_setting_confirmation(self._request(), feature, issued["token"]),
+                             self._payload(feature))
+            row = A43SettingConfirmation.objects.get(actor=self.staff, feature=feature)
+            self.assertNotEqual(str(row.pk), issued["confirmation_id"])
+            import hashlib
+            import hmac
+            from django.conf import settings
+            expected_binding = hmac.new(
+                str(settings.SECRET_KEY).encode(),
+                f"a43-confirmation-session-v1:{self.login_session_key}".encode(), hashlib.sha256,
+            ).hexdigest()
+            self.assertEqual(row.session_binding, expected_binding)
+            self.assertNotIn(self.login_session_key, json.dumps(row.payload))
+        old = confirmations["water"]
+        newest = self._issue("water")
+        self.assertNotEqual(old["confirmation_id"], newest["confirmation_id"])
+        with self.assertRaises(Exception):
+            get_a43_setting_confirmation(self._request(), "water", old["token"])
+        current = Session.objects.get(session_key=self.login_session_key)
+        self.assertEqual((current.session_data, current.expire_date), original_values)
+        self.assertEqual(self._request().session.session_key, self.login_session_key)
+
+    def test_consume_checkbox_and_failed_downstream_transaction_are_independent(self):
+        from django.db import transaction
+        from core.models import A43SettingConfirmation
+        from core.views import A43SettingConfirmationUnchecked, consume_a43_setting_confirmation
+        issued = self._issue("water")
+        with self.assertRaises(A43SettingConfirmationUnchecked):
+            consume_a43_setting_confirmation(self._request(), "water", issued["token"], confirmed=False)
+        self.assertEqual(A43SettingConfirmation.objects.filter(feature="water").count(), 1)
+        result = consume_a43_setting_confirmation(self._request(), "water", issued["token"], confirmed=True)
+        self.assertEqual(result, self._payload("water"))
+        with self.assertRaises(RuntimeError):
+            with transaction.atomic():
+                raise RuntimeError("simulated downstream save failure")
+        self.assertFalse(A43SettingConfirmation.objects.filter(feature="water").exists())
+        with self.assertRaises(Exception):
+            consume_a43_setting_confirmation(self._request(), "water", issued["token"], confirmed=True)
+
+    def test_cancel_is_exact_and_old_cancel_cannot_delete_reissued_confirmation(self):
+        from core.models import A43SettingConfirmation
+        from core.views import cancel_a43_setting_confirmation, consume_a43_setting_confirmation
+        old = self._issue("health")
+        new = self._issue("health")
+        self.assertFalse(cancel_a43_setting_confirmation(self._request(), "health", old["token"]))
+        self.assertEqual(A43SettingConfirmation.objects.filter(feature="health").count(), 1)
+        self.assertTrue(cancel_a43_setting_confirmation(self._request(), "health", new["token"]))
+        with self.assertRaises(Exception):
+            consume_a43_setting_confirmation(self._request(), "health", new["token"], confirmed=True)
+
+    def test_signature_payload_feature_actor_and_session_mismatches_are_rejected(self):
+        from core.models import A43SettingConfirmation
+        from core.views import get_a43_setting_confirmation
+        issued = self._issue("water")
+        altered = issued["token"][:-1] + ("A" if issued["token"][-1] != "A" else "B")
+        with self.assertRaises(Exception):
+            get_a43_setting_confirmation(self._request(), "water", altered)
+        with self.assertRaises(Exception):
+            get_a43_setting_confirmation(self._request(), "health", issued["token"])
+        other_role = self.role
+        other = SystemUser.objects.create_user(
+            login_identifier=f"PA-A43O{uuid4().hex[:8].upper()}", password="A43-Other-Password-1",
+            permission_role=other_role, full_name="別操作者", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED, credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        with self.assertRaises(Exception):
+            get_a43_setting_confirmation(self._request(user=other), "water", issued["token"])
+        from django.contrib.sessions.backends.db import SessionStore
+        other_session = SessionStore()
+        other_session.create()
+        with self.assertRaises(Exception):
+            get_a43_setting_confirmation(self._request(session_key=other_session.session_key), "water", issued["token"])
+        row = A43SettingConfirmation.objects.get(feature="water")
+        row.payload["payload"]["values"]["milliliters"] = "300"
+        row.save(update_fields=("payload",))
+        with self.assertRaises(Exception):
+            get_a43_setting_confirmation(self._request(), "water", issued["token"])
+
+    def test_initial_concurrent_issue_creates_one_row_and_old_token_is_stale(self):
+        from threading import Barrier, Thread
+        from django.db import close_old_connections, connection
+        from core.models import A43SettingConfirmation
+        gate, results, pids, errors = Barrier(2), [], [], []
+        def worker():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    pid = cursor.fetchone()[0]
+                gate.wait(timeout=10)
+                results.append(self._issue("water"))
+                pids.append(pid)
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+        workers = [Thread(target=worker) for _ in range(2)]
+        [worker.start() for worker in workers]
+        [worker.join(timeout=30) for worker in workers]
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(pids)), 2)
+        self.assertEqual(A43SettingConfirmation.objects.filter(actor=self.staff, feature="water").count(), 1)
+        from core.views import get_a43_setting_confirmation
+        with self.assertRaises(Exception):
+            get_a43_setting_confirmation(self._request(), "water", results[0]["token"])
+        self.assertEqual(get_a43_setting_confirmation(self._request(), "water", results[1]["token"]),
+                         self._payload("water"))
+
+    def test_same_confirmation_parallel_consume_has_one_winner_and_no_session_change(self):
+        from threading import Barrier, Thread
+        from django.contrib.sessions.models import Session
+        from django.db import close_old_connections, connection
+        from core.views import consume_a43_setting_confirmation
+        issued = self._issue("water")
+        gate, successes, errors, pids = Barrier(2), [], [], []
+        session_before = Session.objects.get(session_key=self.login_session_key)
+        original = (session_before.session_data, session_before.expire_date)
+        def worker():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    pids.append(cursor.fetchone()[0])
+                gate.wait(timeout=10)
+                successes.append(consume_a43_setting_confirmation(
+                    self._request(), "water", issued["token"], confirmed=True,
+                ))
+            except Exception as exc:
+                errors.append(type(exc).__name__)
+            finally:
+                close_old_connections()
+        workers = [Thread(target=worker) for _ in range(2)]
+        [worker.start() for worker in workers]
+        [worker.join(timeout=30) for worker in workers]
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(len(set(pids)), 2)
+        self.assertEqual(len(successes), 1)
+        self.assertEqual(len(errors), 1)
+        current = Session.objects.get(session_key=self.login_session_key)
+        self.assertEqual((current.session_data, current.expire_date), original)
+
+    def test_three_features_parallel_issue_and_consume_remain_independent(self):
+        from threading import Barrier, Thread
+        from django.db import close_old_connections
+        from core.models import A43SettingConfirmation
+        from core.views import consume_a43_setting_confirmation
+        features = ("water", "health", "bath_slots")
+        gate, results, errors = Barrier(3), [], []
+        def issue_worker(feature):
+            close_old_connections()
+            try:
+                gate.wait(timeout=10)
+                results.append((feature, self._issue(feature)))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+        workers = [Thread(target=issue_worker, args=(feature,)) for feature in features]
+        [worker.start() for worker in workers]
+        [worker.join(timeout=30) for worker in workers]
+        self.assertEqual(errors, [])
+        self.assertEqual(len({item[1]["confirmation_id"] for item in results}), 3)
+        self.assertEqual(A43SettingConfirmation.objects.filter(actor=self.staff).count(), 3)
+        consume_gate, outcomes = Barrier(3), []
+        def consume_worker(feature, issued):
+            close_old_connections()
+            try:
+                consume_gate.wait(timeout=10)
+                outcomes.append(consume_a43_setting_confirmation(
+                    self._request(), feature, issued["token"], confirmed=True,
+                ))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+        workers = [Thread(target=consume_worker, args=item) for item in results]
+        [worker.start() for worker in workers]
+        [worker.join(timeout=30) for worker in workers]
+        self.assertEqual(errors, [])
+        self.assertEqual(len(outcomes), 3)
+        self.assertFalse(A43SettingConfirmation.objects.filter(actor=self.staff).exists())
+
+    def test_a43_account_revocation_before_new_request_flushes_session_without_refresh(self):
+        from django.contrib.sessions.models import Session
+        from django.test import Client
+        from django.utils import timezone
+
+        client = self._client()
+        session_key = client.session.session_key
+        Session.objects.filter(session_key=session_key).update(
+            expire_date=timezone.now() + timedelta(seconds=120),
+        )
+        self.staff.account_status = SystemUser.AccountStatus.DISABLED
+        self.staff.save(update_fields=("account_status",))
+
+        response = client.get("/staff/settings/water-cup/")
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(Session.objects.filter(session_key=session_key).exists())
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(OperationHistory.objects.exists())
+
+    def test_a43_permission_revoked_before_service_recheck_prevents_save_and_expiry(self):
+        from django.contrib.sessions.models import Session
+        from django.utils import timezone
+        from core.models import A43SettingConfirmation
+        from core.services.facility_operations import FacilityOperationError, save_water_cup_ml
+
+        client = self._client()
+        _, confirmation = self._water_preview(client, "250")
+        session_key = client.session.session_key
+        Session.objects.filter(session_key=session_key).update(
+            expire_date=timezone.now() + timedelta(seconds=120),
+        )
+        before_expiry = Session.objects.get(session_key=session_key).expire_date
+        permission = FunctionPermission.objects.get(
+            permission_role=self.role, business_function="BATH_RECORD_SETTING",
+        )
+        prior_manage = permission.manage_permission
+
+        def revoke_before_service(request, value, *, expected_state):
+            FunctionPermission.objects.filter(pk=permission.pk).update(
+                manage_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            )
+            return save_water_cup_ml(request, value, expected_state=expected_state)
+
+        with patch("core.views.save_water_cup_ml", side_effect=revoke_before_service):
+            response = client.post(
+                "/staff/settings/water-cup/", self._confirmation_post(confirmation),
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Session.objects.get(session_key=session_key).expire_date, before_expiry)
+        self.assertFalse(SystemSetting.objects.exists())
+        self.assertFalse(OperationHistory.objects.exists())
+        self.assertFalse(A43SettingConfirmation.objects.exists())
+        permission.manage_permission = prior_manage
+        permission.save(update_fields=("manage_permission",))
+
+    def test_a43_set_cookie_jar_uses_cookie_from_real_response_after_key_changes(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.test import Client
+
+        for outcome in ("rotate", "logout", "logout_relogin"):
+            with self.subTest(outcome=outcome):
+                client = self._client()
+                old_key = client.session.session_key
+                old_response = client.get("/staff/settings/water-cup/")
+                self.assertEqual(old_response.status_code, 200)
+                delayed_cookie = old_response.cookies[django_settings.SESSION_COOKIE_NAME].copy()
+                self.assertEqual(delayed_cookie.value, old_key)
+                self.assertTrue(delayed_cookie["max-age"])
+                self.assertTrue(delayed_cookie["expires"])
+                self.assertEqual(delayed_cookie["path"], django_settings.SESSION_COOKIE_PATH)
+                self.assertEqual(delayed_cookie["samesite"], django_settings.SESSION_COOKIE_SAMESITE)
+                self.assertEqual(bool(delayed_cookie["secure"]), django_settings.SESSION_COOKIE_SECURE)
+                self.assertEqual(bool(delayed_cookie["httponly"]), django_settings.SESSION_COOKIE_HTTPONLY)
+
+                new_key = None
+                if outcome == "rotate":
+                    rotated = client.session
+                    rotated.cycle_key()
+                    rotated.save()
+                    new_key = rotated.session_key
+                    client.cookies[django_settings.SESSION_COOKIE_NAME] = new_key
+                else:
+                    logged_out = client.post("/staff/logout/", {})
+                    self.assertEqual(logged_out.status_code, 302)
+                    self.assertFalse(Session.objects.filter(session_key=old_key).exists())
+                    if outcome == "logout_relogin":
+                        client.force_login(self.staff)
+                        new_key = client.session.session_key
+                        self.assertNotEqual(new_key, old_key)
+
+                # Apply the actual Set-Cookie captured from the earlier A43 response.
+                client.cookies[django_settings.SESSION_COOKIE_NAME] = delayed_cookie.value
+                protected = client.get("/staff/settings/water-cup/")
+                self.assertEqual(protected.status_code, 403)
+                self.assertFalse(Session.objects.filter(session_key=old_key).exists())
+                if new_key is not None:
+                    self.assertTrue(Session.objects.filter(session_key=new_key).exists())
+                self.assertFalse(SystemSetting.objects.exists())
+                self.assertFalse(OperationHistory.objects.exists())
+
+    def test_expiry_batch_and_issue_cleanup_preserve_active_rows(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from core.models import A43SettingConfirmation
+        from core.views import delete_expired_a43_setting_confirmations
+        active = self._issue("water")
+        expired = self._issue("health")
+        expired_row = A43SettingConfirmation.objects.get(feature="health")
+        expired_row.issued_at = timezone.now() - timedelta(minutes=2)
+        expired_row.expires_at = timezone.now() - timedelta(seconds=1)
+        expired_row.save(update_fields=("issued_at", "expires_at"))
+        self.assertEqual(delete_expired_a43_setting_confirmations(limit=1), 1)
+        self.assertTrue(A43SettingConfirmation.objects.filter(feature="water").exists())
+        self.assertFalse(A43SettingConfirmation.objects.filter(feature="health").exists())
+        self.assertIn("confirmation_id", active)
+        self.assertIn("confirmation_id", expired)
+
+    def test_feature_expiry_values_and_unmodified_session_cookie(self):
+        from django.conf import settings
+        from django.contrib.sessions.backends.db import SessionStore
+        from django.contrib.sessions.middleware import SessionMiddleware
+        from django.contrib.sessions.models import Session
+        from django.http import HttpResponse
+        from django.test import RequestFactory
+        from core.models import A43SettingConfirmation
+        expected = {"water": 900, "health": 900, "bath_slots": 1800}
+        for feature, seconds in expected.items():
+            issued = self._issue(feature)
+            row = A43SettingConfirmation.objects.get(feature=feature)
+            self.assertEqual((row.expires_at - row.issued_at).total_seconds(), seconds)
+            self.assertNotIn(self.login_session_key, issued["token"])
+        original = Session.objects.get(session_key=self.login_session_key)
+        original_values = (original.session_data, original.expire_date)
+        request = RequestFactory().get("/staff/settings/water-cup/")
+        request.COOKIES[settings.SESSION_COOKIE_NAME] = self.login_session_key
+        request.session = SessionStore(session_key=self.login_session_key)
+        response = SessionMiddleware(lambda req: HttpResponse("ok")).process_response(request, HttpResponse("ok"))
+        self.assertFalse(response.has_header("Set-Cookie"))
+        current = Session.objects.get(session_key=self.login_session_key)
+        self.assertEqual((current.session_data, current.expire_date), original_values)
+
+    def test_confirmation_expiry_boundary_for_db_rows_and_signed_tokens(self):
+        """Expiry is strict at the database deadline for all three A43 features."""
+        from datetime import timedelta
+        from django.utils import timezone
+        from core.models import A43SettingConfirmation
+        from core.views import get_a43_setting_confirmation, consume_a43_setting_confirmation
+
+        self._assert_isolated_test_database()
+        ttls = {"water": 900, "health": 900, "bath_slots": 1800}
+        issued_at = timezone.now().replace(microsecond=0)
+        for feature, ttl in ttls.items():
+            for delta, allowed in ((timedelta(microseconds=-1), True), (timedelta(0), False),
+                                   (timedelta(microseconds=1), False)):
+                with self.subTest(feature=feature, offset=delta):
+                    with patch("core.views.timezone.now", return_value=issued_at), \
+                         patch("django.core.signing.time.time", return_value=issued_at.timestamp()):
+                        issued = self._issue(feature)
+                    row = A43SettingConfirmation.objects.get(actor=self.staff, feature=feature)
+                    deadline = issued_at + timedelta(seconds=ttl)
+                    self.assertEqual(row.expires_at, deadline)
+                    checked_at = deadline + delta
+                    with patch("core.views.timezone.now", return_value=checked_at), \
+                         patch("django.core.signing.time.time", return_value=checked_at.timestamp()):
+                        if allowed:
+                            self.assertEqual(get_a43_setting_confirmation(
+                                self._request(), feature, issued["token"]), self._payload(feature))
+                            self.assertEqual(row.refresh_from_db() or row.expires_at, deadline)
+                            self.assertEqual(consume_a43_setting_confirmation(
+                                self._request(), feature, issued["token"], confirmed=True), self._payload(feature))
+                        else:
+                            with self.assertRaises(Exception):
+                                get_a43_setting_confirmation(self._request(), feature, issued["token"])
+                            with self.assertRaises(Exception):
+                                consume_a43_setting_confirmation(
+                                    self._request(), feature, issued["token"], confirmed=True)
+                            self.assertTrue(A43SettingConfirmation.objects.filter(pk=row.pk).exists())
+
+    def test_expired_cleanup_races_consume_and_preserves_active_confirmation(self):
+        """Cleanup and consumption use independent PostgreSQL connections safely."""
+        from datetime import timedelta
+        from threading import Barrier, Thread
+        from django.db import close_old_connections, connection
+        from django.utils import timezone
+        from core.models import A43SettingConfirmation
+        from core.views import delete_expired_a43_setting_confirmations, consume_a43_setting_confirmation
+
+        self._assert_isolated_test_database()
+        issued = self._issue("water")
+        active_row = A43SettingConfirmation.objects.get(actor=self.staff, feature="water")
+        gate, results, pids, errors = Barrier(2), [], [], []
+
+        def consume_active():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    pids.append(cursor.fetchone()[0])
+                gate.wait(timeout=10)
+                results.append(("consume", consume_a43_setting_confirmation(
+                    self._request(), "water", issued["token"], confirmed=True)))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        def cleanup_active():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    pids.append(cursor.fetchone()[0])
+                gate.wait(timeout=10)
+                results.append(("cleanup", delete_expired_a43_setting_confirmations(limit=200)))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        workers = [Thread(target=consume_active), Thread(target=cleanup_active)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(len(set(pids)), 2)
+        self.assertEqual(errors, [])
+        self.assertEqual(next(value for name, value in results if name == "consume"), self._payload("water"))
+        self.assertEqual(next(value for name, value in results if name == "cleanup"), 0)
+        self.assertFalse(A43SettingConfirmation.objects.filter(pk=active_row.pk).exists())
+
+        expired = self._issue("health")
+        expired_row = A43SettingConfirmation.objects.get(actor=self.staff, feature="health")
+        A43SettingConfirmation.objects.filter(pk=expired_row.pk).update(
+            issued_at=timezone.now() - timedelta(minutes=20), expires_at=timezone.now() - timedelta(seconds=1))
+        gate, outcomes, errors = Barrier(2), [], []
+
+        def consume_expired():
+            close_old_connections()
+            try:
+                gate.wait(timeout=10)
+                try:
+                    consume_a43_setting_confirmation(self._request(), "health", expired["token"], confirmed=True)
+                    outcomes.append("consumed")
+                except Exception:
+                    outcomes.append("rejected")
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        def cleanup_expired():
+            close_old_connections()
+            try:
+                gate.wait(timeout=10)
+                outcomes.append(f"deleted:{delete_expired_a43_setting_confirmations(limit=200)}")
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+
+        workers = [Thread(target=consume_expired), Thread(target=cleanup_expired)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertIn("rejected", outcomes)
+        self.assertIn("deleted:1", outcomes)
+        self.assertNotIn("consumed", outcomes)
+        self.assertFalse(A43SettingConfirmation.objects.filter(pk=expired_row.pk).exists())
+        with self.assertRaises(Exception):
+            consume_a43_setting_confirmation(self._request(), "health", expired["token"], confirmed=True)
+
+    def test_deleted_or_expired_login_session_cannot_access_pending_confirmation(self):
+        from datetime import timedelta
+        from django.contrib.sessions.models import Session
+        from django.utils import timezone
+        from core.views import get_a43_setting_confirmation
+        issued = self._issue("water")
+        Session.objects.filter(session_key=self.login_session_key).update(expire_date=timezone.now() - timedelta(seconds=1))
+        with self.assertRaises(Exception):
+            get_a43_setting_confirmation(self._request(), "water", issued["token"])
+        Session.objects.filter(session_key=self.login_session_key).delete()
+        with self.assertRaises(Exception):
+            get_a43_setting_confirmation(self._request(), "water", issued["token"])
+
+    def test_cleanup_and_reissue_race_retains_the_new_active_confirmation(self):
+        from datetime import timedelta
+        from threading import Barrier, Thread
+        from django.contrib.sessions.models import Session
+        from django.db import close_old_connections
+        from django.utils import timezone
+        from core.models import A43SettingConfirmation
+        from core.views import delete_expired_a43_setting_confirmations, get_a43_setting_confirmation
+        old = self._issue("health")
+        row = A43SettingConfirmation.objects.get(feature="health")
+        row.issued_at = timezone.now() - timedelta(minutes=20)
+        row.expires_at = timezone.now() - timedelta(seconds=1)
+        row.save(update_fields=("issued_at", "expires_at"))
+        gate, outcomes, errors = Barrier(2), [], []
+        def cleanup_worker():
+            close_old_connections()
+            try:
+                gate.wait(timeout=10)
+                outcomes.append(("cleanup", delete_expired_a43_setting_confirmations()))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+        def issue_worker():
+            close_old_connections()
+            try:
+                gate.wait(timeout=10)
+                outcomes.append(("issue", self._issue("health")))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+        workers = [Thread(target=cleanup_worker), Thread(target=issue_worker)]
+        [worker.start() for worker in workers]
+        [worker.join(timeout=30) for worker in workers]
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        active = A43SettingConfirmation.objects.get(actor=self.staff, feature="health")
+        self.assertGreater(active.expires_at, timezone.now())
+        issued = next(value for name, value in outcomes if name == "issue")
+        self.assertEqual(get_a43_setting_confirmation(self._request(), "health", issued["token"]),
+                         self._payload("health"))
+        with self.assertRaises(Exception):
+            get_a43_setting_confirmation(self._request(), "health", old["token"])
+
+    def test_invalid_payload_and_missing_management_permission_fail_closed(self):
+        from django.core.exceptions import PermissionDenied
+        from core.views import A43SettingConfirmationError
+        request = self._request()
+        with self.assertRaises(A43SettingConfirmationError):
+            self._issue("health", request=request,
+                        payload={"values": {"temperature_lower": "0"}, "expected_state": {}})
+        role = PermissionRole.objects.create(
+            role_name="A43閲覧のみ", target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        FunctionPermission.objects.create(
+            permission_role=role, business_function="BATH_RECORD_SETTING",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            edit_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            delete_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            confirm_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            publish_permission=FunctionPermission.PermissionValue.NOT_APPLICABLE,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        read_only = SystemUser.objects.create_user(
+            login_identifier=f"PA-A43R{uuid4().hex[:8].upper()}", password="A43-Read-Only-Password-1",
+            permission_role=role, full_name="閲覧専用職員", account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED, credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        with self.assertRaises(PermissionDenied):
+            self._issue("water", request=self._request(user=read_only))
+
+    def test_cancel_and_consume_race_allows_only_one_terminal_action(self):
+        from threading import Barrier, Thread
+        from django.db import close_old_connections
+        from core.models import A43SettingConfirmation
+        from core.views import cancel_a43_setting_confirmation, consume_a43_setting_confirmation
+        issued = self._issue("bath_slots")
+        gate, outcomes, errors = Barrier(2), [], []
+        def cancel_worker():
+            close_old_connections()
+            try:
+                gate.wait(timeout=10)
+                outcomes.append(("cancel", cancel_a43_setting_confirmation(self._request(), "bath_slots", issued["token"])))
+            except Exception as exc:
+                errors.append(repr(exc))
+            finally:
+                close_old_connections()
+        def consume_worker():
+            close_old_connections()
+            try:
+                gate.wait(timeout=10)
+                consume_a43_setting_confirmation(self._request(), "bath_slots", issued["token"], confirmed=True)
+                outcomes.append(("consume", True))
+            except Exception as exc:
+                outcomes.append(("consume", False))
+            finally:
+                close_old_connections()
+        workers = [Thread(target=cancel_worker), Thread(target=consume_worker)]
+        [worker.start() for worker in workers]
+        [worker.join(timeout=30) for worker in workers]
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual(errors, [])
+        self.assertEqual(sum(bool(value) for _action, value in outcomes), 1)
+        self.assertFalse(A43SettingConfirmation.objects.filter(actor=self.staff, feature="bath_slots").exists())
+
+    def test_migration_can_reverse_and_reapply_inside_isolated_test_database(self):
+        from django.db.migrations.executor import MigrationExecutor
+        from django.db import connection as db_connection
+        from core.models import A43SettingConfirmation
+        table = A43SettingConfirmation._meta.db_table
+        executor = MigrationExecutor(db_connection)
+        executor.migrate([("core", "0023_contact_messages")])
+        with db_connection.cursor() as cursor:
+            self.assertNotIn(table, db_connection.introspection.table_names(cursor))
+        executor = MigrationExecutor(db_connection)
+        executor.migrate([("core", "0024_a43_setting_confirmation")])
+        with db_connection.cursor() as cursor:
+            self.assertIn(table, db_connection.introspection.table_names(cursor))
 
 
 class BathSlotConcurrencyTests(TransactionTestCase):
@@ -2778,6 +5933,7 @@ class DatabaseConstraintTests(TestCase):
             "core_contactmessage",
             "core_contactmessagedraft",
             "core_contactmessagedraftrecipient",
+            "core_a43_setting_confirmation",
             "django_migrations",
         }
         self.assertTrue(expected.issubset(tables))
@@ -2790,6 +5946,8 @@ class DatabaseConstraintTests(TestCase):
         self.assertNotIn("auth_group", tables)
         self.assertNotIn("auth_permission", tables)
         self.assertEqual(self.initial_model_row_counts, (0,) * 32)
+        from .models import A43SettingConfirmation
+        self.assertEqual(A43SettingConfirmation.objects.count(), 0)
 
     def test_login_identifier_is_unique_in_database(self):
         self.create_user("00001")
@@ -13823,7 +16981,22 @@ class BathPlanConcurrencyTests(TransactionTestCase):
     def test_t19_2_21_slot_version_change_and_initial_plan_use_one_version_or_reject_stale_view(self):
         from types import SimpleNamespace
         from core.services.bath_plans import BathPlanError, save_day_plan
-        from core.services.bath_slots import create_preview_token, confirm_settings
+        from core.services.bath_slots import SETTING_FIELDS, create_preview_token, confirm_settings
+        initial_values = {
+            "overall_start": "09:00", "overall_end": "11:00", "break_enabled": False,
+            "break_start": "", "break_end": "", "standard_minutes": 60,
+        }
+        for field, value in initial_values.items():
+            code, name, value_type = SETTING_FIELDS[field]
+            SystemSetting.objects.create(
+                setting_code=code,
+                setting_name=name,
+                setting_category="入浴枠設定",
+                setting_value=str(value).lower() if field == "break_enabled" else str(value),
+                value_type=value_type,
+                unit="分" if field == "standard_minutes" else "",
+                is_active=True,
+            )
         token, payload = self._token_and_payload(self.slots[0].pk)
         values = {"overall_start": "09:00", "overall_end": "12:00", "break_enabled": False,
                   "break_start": "", "break_end": "", "standard_minutes": 30}
@@ -15317,3 +18490,187 @@ class FacilityOperationExperienceUITests(TestCase):
         self.assertNotIn("operation_change_values", self.client.session)
         self.assertEqual(FacilityOperationVersion.objects.count(), before_count)
         self.assertTrue(FacilityOperationVersion.objects.filter(pk=saved.pk).exists())
+
+
+class NonA43SessionCookieContractTests(TestCase):
+    """Verify the normal staff and family HTTP session-cookie contract."""
+
+    def _assert_cookie_and_expiry(self, response, client, expected_db_expiry, expected_cookie_expiry):
+        from email.utils import parsedate_to_datetime
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+
+        cookie_name = django_settings.SESSION_COOKIE_NAME
+        self.assertIn(cookie_name, response.cookies)
+        cookie = response.cookies[cookie_name]
+        session_key = client.session.session_key
+        self.assertEqual(cookie.key, cookie_name)
+        self.assertEqual(cookie.value, session_key)
+        self.assertEqual(bool(cookie["secure"]), django_settings.SESSION_COOKIE_SECURE)
+        self.assertEqual(bool(cookie["httponly"]), django_settings.SESSION_COOKIE_HTTPONLY)
+        self.assertEqual(cookie["samesite"], django_settings.SESSION_COOKIE_SAMESITE)
+        self.assertEqual(cookie["path"], django_settings.SESSION_COOKIE_PATH)
+        self.assertEqual(cookie["domain"], django_settings.SESSION_COOKIE_DOMAIN or "")
+        self.assertEqual(int(cookie["max-age"]), django_settings.SESSION_COOKIE_AGE)
+        self.assertTrue(cookie["expires"])
+        cookie_expiry = parsedate_to_datetime(cookie["expires"])
+        self.assertLessEqual(abs((cookie_expiry - expected_cookie_expiry).total_seconds()), 1.1)
+        stored = Session.objects.get(session_key=session_key)
+        self.assertLessEqual(abs((stored.expire_date - expected_db_expiry).total_seconds()), 1.1)
+        return stored
+
+    def _secure_variants(self, configured_secure):
+        return tuple(dict.fromkeys((configured_secure, True)))
+
+    def test_staff_login_and_non_a43_valid_operation_preserve_cookie_contract(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.test import Client, override_settings
+        from django.utils import timezone as django_timezone
+        from core.models import FunctionPermission, PermissionRole, SystemUser
+
+        role = PermissionRole.objects.create(
+            role_name="通常セッションCookie職員テスト",
+            target_account_group=PermissionRole.AccountGroup.STAFF,
+            status=PermissionRole.Status.ENABLED,
+        )
+        FunctionPermission.objects.create(
+            permission_role=role,
+            business_function="NOTEBOOK_MANAGE",
+            view_permission=FunctionPermission.PermissionValue.ALLOW,
+            create_permission=FunctionPermission.PermissionValue.DENY,
+            edit_permission=FunctionPermission.PermissionValue.DENY,
+            delete_permission=FunctionPermission.PermissionValue.DENY,
+            confirm_permission=FunctionPermission.PermissionValue.DENY,
+            publish_permission=FunctionPermission.PermissionValue.DENY,
+            manage_permission=FunctionPermission.PermissionValue.DENY,
+        )
+        user = SystemUser.objects.create_user(
+            login_identifier="PA-CK0000000001",
+            password="Non-A43-Cookie-Staff-Password-1",
+            permission_role=role,
+            full_name="通常Cookie検証職員",
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+        )
+        now = django_timezone.now().replace(microsecond=0)
+        for secure_value in self._secure_variants(django_settings.SESSION_COOKIE_SECURE):
+            with self.subTest(secure=secure_value), override_settings(SESSION_COOKIE_SECURE=secure_value):
+                client = Client()
+                login_cookie_time = time.time()
+                with patch("django.utils.timezone.now", return_value=now):
+                    login = client.post("/staff/login/", {
+                        "login_identifier": user.login_identifier,
+                        "password": "Non-A43-Cookie-Staff-Password-1",
+                    })
+                self.assertEqual(login.status_code, 302)
+                session_key = client.session.session_key
+                self.assertEqual(client.cookies[django_settings.SESSION_COOKIE_NAME].value, session_key)
+                login_expiry = now + timedelta(seconds=django_settings.SESSION_COOKIE_AGE)
+                login_cookie_expiry = datetime.fromtimestamp(
+                    login_cookie_time + django_settings.SESSION_COOKIE_AGE, tz=timezone.utc,
+                )
+                self._assert_cookie_and_expiry(login, client, login_expiry, login_cookie_expiry)
+
+                session = client.session
+                session["cookie_contract_marker"] = "staff-preserved"
+                session.save()
+                before = Session.objects.get(session_key=session_key)
+                before_data = before.session_data
+                before_expiry = before.expire_date
+                activity_time = now + timedelta(minutes=20)
+                activity_cookie_time = time.time()
+                with patch("django.utils.timezone.now", return_value=activity_time):
+                    activity = client.get("/staff/notebooks/")
+                self.assertEqual(activity.status_code, 200)
+                activity_db_expiry = activity_time + timedelta(seconds=django_settings.SESSION_COOKIE_AGE)
+                activity_cookie_expiry = datetime.fromtimestamp(
+                    activity_cookie_time + django_settings.SESSION_COOKIE_AGE, tz=timezone.utc,
+                )
+                refreshed = self._assert_cookie_and_expiry(
+                    activity, client, activity_db_expiry, activity_cookie_expiry,
+                )
+                self.assertEqual(refreshed.session_data, before_data)
+                self.assertGreater(refreshed.expire_date, before_expiry)
+                self.assertEqual(client.session.get("cookie_contract_marker"), "staff-preserved")
+
+    def test_family_login_and_non_a43_valid_operation_preserve_cookie_contract(self):
+        from django.conf import settings as django_settings
+        from django.contrib.sessions.models import Session
+        from django.test import Client, override_settings
+        from django.utils import timezone as django_timezone
+        from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS
+        from core.models import FacilityUser, FunctionPermission, PermissionRole, SystemUser
+        from core.services.family_roles import FAMILY_ROLE_NAME, expected_family_permission_values
+
+        role = PermissionRole.objects.create(
+            role_name=FAMILY_ROLE_NAME,
+            target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON,
+            status=PermissionRole.Status.ENABLED,
+        )
+        FunctionPermission.objects.bulk_create([
+            FunctionPermission(
+                permission_role=role,
+                business_function=code,
+                **expected_family_permission_values(code),
+            )
+            for code in APPLICABLE_OPERATIONS
+        ])
+        facility_user = FacilityUser.objects.create(
+            full_name="架空Cookie検証利用者",
+            name_kana="カクウCookieケンショウリヨウシャ",
+            care_level=FacilityUser.CareLevel.CARE_1,
+            start_date=date(2026, 11, 1),
+        )
+        user = SystemUser.objects.create_user(
+            login_identifier="PA-FK0000000001",
+            password="Non-A43-Cookie-Family-Password-1",
+            permission_role=role,
+            facility_user=facility_user,
+            full_name="架空Cookie検証家族",
+            account_type=SystemUser.AccountType.FAMILY,
+            account_status=SystemUser.AccountStatus.ENABLED,
+            credential_status=SystemUser.CredentialStatus.REGULAR,
+            auto_disable_setting=SystemUser.AutoDisableSetting.UNDETERMINED,
+        )
+        now = django_timezone.now().replace(microsecond=0)
+        for secure_value in self._secure_variants(django_settings.SESSION_COOKIE_SECURE):
+            with self.subTest(secure=secure_value), override_settings(SESSION_COOKIE_SECURE=secure_value):
+                client = Client()
+                login_cookie_time = time.time()
+                with patch("django.utils.timezone.now", return_value=now):
+                    login = client.post("/family/login/", {
+                        "login_identifier": user.login_identifier,
+                        "password": "Non-A43-Cookie-Family-Password-1",
+                    })
+                self.assertEqual(login.status_code, 302)
+                session_key = client.session.session_key
+                self.assertEqual(client.cookies[django_settings.SESSION_COOKIE_NAME].value, session_key)
+                login_expiry = now + timedelta(seconds=django_settings.SESSION_COOKIE_AGE)
+                login_cookie_expiry = datetime.fromtimestamp(
+                    login_cookie_time + django_settings.SESSION_COOKIE_AGE, tz=timezone.utc,
+                )
+                self._assert_cookie_and_expiry(login, client, login_expiry, login_cookie_expiry)
+
+                session = client.session
+                session["cookie_contract_marker"] = "family-preserved"
+                session.save()
+                before = Session.objects.get(session_key=session_key)
+                before_data = before.session_data
+                before_expiry = before.expire_date
+                activity_time = now + timedelta(minutes=20)
+                activity_cookie_time = time.time()
+                with patch("django.utils.timezone.now", return_value=activity_time):
+                    activity = client.get("/family/")
+                self.assertEqual(activity.status_code, 200)
+                activity_db_expiry = activity_time + timedelta(seconds=django_settings.SESSION_COOKIE_AGE)
+                activity_cookie_expiry = datetime.fromtimestamp(
+                    activity_cookie_time + django_settings.SESSION_COOKIE_AGE, tz=timezone.utc,
+                )
+                refreshed = self._assert_cookie_and_expiry(
+                    activity, client, activity_db_expiry, activity_cookie_expiry,
+                )
+                self.assertEqual(refreshed.session_data, before_data)
+                self.assertGreater(refreshed.expire_date, before_expiry)
+                self.assertEqual(client.session.get("cookie_contract_marker"), "family-preserved")

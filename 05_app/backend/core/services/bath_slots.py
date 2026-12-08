@@ -192,8 +192,20 @@ def confirm_settings(request, values, preview_token):
             list(BathSlot.objects.select_for_update().filter(is_active=True).order_by("pk"))
             if payload["snapshot"] != _snapshot_digest():
                 raise BathSlotOperationError("プレビュー後に設定が変更されました。最新内容を再確認してください。")
-            if current_values() == normalized and active_slots().exists():
-                raise BathSlotOperationError("現在の設定と同じ内容です。変更はありません。")
+            if active_slots().exists():
+                saved_values = current_values()
+                if not saved_values:
+                    raise BathSlotOperationError(
+                        "現在の入浴枠設定を比較できないため、変更を中止しました。"
+                    )
+                try:
+                    normalized_saved_values, _saved_slots = normalize_values(saved_values)
+                except BathSlotOperationError as exc:
+                    raise BathSlotOperationError(
+                        "現在の入浴枠設定を比較できないため、変更を中止しました。"
+                    ) from exc
+                if normalized_saved_values == normalized:
+                    raise BathSlotOperationError("現在の設定と同じ内容です。変更はありません。")
             active = list(BathSlot.objects.filter(is_active=True).order_by("setting_version_id", "slot_number"))
             versions = {row.setting_version_id for row in active}
             if len(versions) > 1:

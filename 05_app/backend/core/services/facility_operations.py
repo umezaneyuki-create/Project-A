@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from datetime import date
 
 from django.core import signing
-from django.db import IntegrityError, connection, transaction
-from django.db.models import Q
+from django.db import DatabaseError, IntegrityError, connection, transaction
+from django.db.models import Max, Q
 from django.utils import timezone
 
 from core.models import (
@@ -61,10 +61,111 @@ OPERATION_CHANGE_FIELDS = (*OPERATION_FIELDS, "holiday_policy")
 _DATABASE_OPERATION = object()
 OPERATION_PREVIEW_SALT = "project-a-operation-version-preview-v1"
 OPERATION_PREVIEW_TTL_SECONDS = 15 * 60
+_SETTING_STATE_UNSET = object()
+_SETTING_STATE_VERSION = 2
+_SETTING_STATE_FIELDS = frozenset({
+    "setting_code", "exists", "id", "is_active", "setting_value", "setting_name",
+    "setting_category", "value_type", "unit", "display_order", "description",
+    "latest_history_id",
+})
 
 
 class FacilityOperationError(Exception):
     """An operation cannot be completed without violating approved rules."""
+
+
+class SettingStateConflict(FacilityOperationError):
+    """A No.32 setting changed after its confirmation state was captured."""
+
+
+def _setting_snapshot(row, code):
+    if row is None:
+        return {
+            "setting_code": code, "exists": False, "id": None, "is_active": None,
+            "setting_value": None, "setting_name": None, "setting_category": None,
+            "value_type": None, "unit": None, "display_order": None, "description": None,
+            "latest_history_id": None,
+        }
+    return {
+        "setting_code": row.setting_code, "exists": True, "id": row.pk,
+        "is_active": row.is_active, "setting_value": row.setting_value,
+        "setting_name": row.setting_name, "setting_category": row.setting_category,
+        "value_type": row.value_type, "unit": row.unit,
+        "display_order": row.display_order, "description": row.description,
+        "latest_history_id": None,
+    }
+
+
+def _latest_no32_history_ids(record_ids):
+    if not record_ids:
+        return {}
+    try:
+        return {
+            item["target_record_id"]: item["latest_history_id"]
+            for item in OperationHistory.objects.filter(
+                target_entity="No.32", target_record_id__in=record_ids,
+                operation_type__in=(
+                    OperationHistory.OperationType.CREATE,
+                    OperationHistory.OperationType.UPDATE,
+                    OperationHistory.OperationType.DELETE,
+                    OperationHistory.OperationType.STATUS_CHANGE,
+                ),
+            ).values("target_record_id").annotate(latest_history_id=Max("pk"))
+        }
+    except DatabaseError as exc:
+        raise FacilityOperationError("設定変更履歴を確認できないため、操作を続行できません。") from exc
+
+
+def _setting_state(rows, codes):
+    record_ids = [str(row.pk) for row in rows.values()]
+    history_ids = _latest_no32_history_ids(record_ids)
+    snapshots = {code: _setting_snapshot(rows.get(code), code) for code in codes}
+    for snapshot in snapshots.values():
+        if snapshot["exists"]:
+            snapshot["latest_history_id"] = history_ids.get(str(snapshot["id"]))
+    return {
+        "version": _SETTING_STATE_VERSION,
+        "settings": snapshots,
+    }
+
+
+def _validate_setting_state(state, codes):
+    """Reject malformed expected-state data; never downgrade to legacy save."""
+    if (not isinstance(state, dict) or set(state) != {"version", "settings"}
+            or type(state.get("version")) is not int or state["version"] != _SETTING_STATE_VERSION
+            or not isinstance(state.get("settings"), dict) or set(state["settings"]) != set(codes)):
+        raise FacilityOperationError("確認時の設定状態が不正です。設定を再確認してください。")
+    for code in codes:
+        item = state["settings"][code]
+        if not isinstance(item, dict) or set(item) != _SETTING_STATE_FIELDS or item.get("setting_code") != code:
+            raise FacilityOperationError("確認時の設定状態が不正です。設定を再確認してください。")
+        if type(item.get("exists")) is not bool:
+            raise FacilityOperationError("確認時の設定状態が不正です。設定を再確認してください。")
+        if item["exists"]:
+            if (type(item.get("id")) is not int or item["id"] < 1
+                    or type(item.get("is_active")) is not bool
+                    or (item.get("latest_history_id") is not None
+                        and (type(item.get("latest_history_id")) is not int
+                             or item["latest_history_id"] < 1))
+                    or not isinstance(item.get("setting_value"), str)
+                    or any(not isinstance(item.get(key), str) for key in (
+                        "setting_name", "setting_category", "value_type", "unit", "description",
+                    ))
+                    or (item.get("display_order") is not None and type(item["display_order"]) is not int)):
+                raise FacilityOperationError("確認時の設定状態が不正です。設定を再確認してください。")
+        elif any(item.get(key) is not None for key in _SETTING_STATE_FIELDS - {"setting_code", "exists"}):
+            raise FacilityOperationError("確認時の設定状態が不正です。設定を再確認してください。")
+
+
+def _lock_setting_rows(lock_id, codes):
+    if connection.vendor != "postgresql":
+        raise FacilityOperationError("設定の排他制御を利用できません。")
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_advisory_xact_lock(%s)", [lock_id])
+    return {
+        row.setting_code: row
+        for row in SystemSetting.objects.select_for_update().filter(setting_code__in=codes)
+    }
 
 
 def _actor_for(request, function, operation):
@@ -497,7 +598,14 @@ def confirm_operation_change(request, token):
         raise FacilityOperationError("No.38施設営業設定版を確定できませんでした。変更は取り消されました。") from exc
 
 
-def save_water_cup_ml(request, raw_value):
+def water_cup_setting_state():
+    """Return a read-only, lock-consistent snapshot for the water No.32 setting."""
+    with transaction.atomic():
+        rows = _lock_setting_rows(WATER_SETTING_LOCK_ID, (WATER_CUP_ML_CODE,))
+        return _setting_state(rows, (WATER_CUP_ML_CODE,))
+
+
+def save_water_cup_ml(request, raw_value, *, expected_state=_SETTING_STATE_UNSET):
     """Create/update only the approved water-cup conversion setting."""
     try:
         value = int(raw_value)
@@ -505,13 +613,17 @@ def save_water_cup_ml(request, raw_value):
         raise FacilityOperationError("1～1,000mLの整数を入力してください。") from exc
     if str(value) != str(raw_value).strip() or not 1 <= value <= 1000:
         raise FacilityOperationError("1～1,000mLの整数を入力してください。")
+    codes = (WATER_CUP_ML_CODE,)
+    if expected_state is not _SETTING_STATE_UNSET:
+        _validate_setting_state(expected_state, codes)
     with transaction.atomic():
         actor = _actor_for(request, "BATH_RECORD_SETTING", "manage")
-        if connection.vendor != "postgresql":
-            raise FacilityOperationError("水分設定の排他制御を利用できません。")
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [WATER_SETTING_LOCK_ID])
-        setting = SystemSetting.objects.select_for_update().filter(setting_code=WATER_CUP_ML_CODE).first()
+        rows = _lock_setting_rows(WATER_SETTING_LOCK_ID, codes)
+        setting = rows.get(WATER_CUP_ML_CODE)
+        if expected_state is not _SETTING_STATE_UNSET:
+            current_state = _setting_state(rows, codes)
+            if current_state != expected_state:
+                raise SettingStateConflict("水分換算設定が確認後に変更されました。最新の設定を確認してください。")
         if setting is not None and not setting.is_active:
             raise FacilityOperationError("水分換算設定が無効のため更新できません。")
         if setting is not None and setting.setting_value == str(value):
@@ -546,7 +658,15 @@ def health_threshold_settings():
     }
 
 
-def save_health_thresholds(request, values):
+def health_threshold_setting_state():
+    """Return a read-only snapshot of all nine health threshold No.32 rows."""
+    codes = tuple(item[0] for item in HEALTH_THRESHOLD_FIELDS.values())
+    with transaction.atomic():
+        rows = _lock_setting_rows(HEALTH_THRESHOLD_LOCK_ID, codes)
+        return _setting_state(rows, codes)
+
+
+def save_health_thresholds(request, values, *, expected_state=_SETTING_STATE_UNSET):
     """Atomically update the nine optional No.32 thresholds with No.29 histories."""
     if set(values) != set(HEALTH_THRESHOLD_FIELDS):
         raise FacilityOperationError("健康基準値9項目を確認してください。")
@@ -577,17 +697,16 @@ def save_health_thresholds(request, values):
                          ("diastolic_lower", "diastolic_upper"), ("pulse_lower", "pulse_upper")):
         if normalized[lower] is not None and normalized[upper] is not None and normalized[lower] >= normalized[upper]:
             raise FacilityOperationError("健康基準値の下限は上限より小さい値にしてください。")
+    codes = tuple(item[0] for item in HEALTH_THRESHOLD_FIELDS.values())
+    if expected_state is not _SETTING_STATE_UNSET:
+        _validate_setting_state(expected_state, codes)
     with transaction.atomic():
         actor = _actor_for(request, "BATH_RECORD_SETTING", "manage")
-        if connection.vendor != "postgresql":
-            raise FacilityOperationError("健康基準値の排他制御を利用できません。")
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [HEALTH_THRESHOLD_LOCK_ID])
-        codes = [item[0] for item in HEALTH_THRESHOLD_FIELDS.values()]
-        existing = {
-            row.setting_code: row
-            for row in SystemSetting.objects.select_for_update().filter(setting_code__in=codes)
-        }
+        existing = _lock_setting_rows(HEALTH_THRESHOLD_LOCK_ID, codes)
+        if expected_state is not _SETTING_STATE_UNSET:
+            current_state = _setting_state(existing, codes)
+            if current_state != expected_state:
+                raise SettingStateConflict("健康基準値が確認後に変更されました。最新の設定を確認してください。")
         for field, (code, name, unit, kind) in HEALTH_THRESHOLD_FIELDS.items():
             raw = normalized[field]
             row = existing.get(code)

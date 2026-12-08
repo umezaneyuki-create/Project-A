@@ -36,6 +36,44 @@ class TimestampedModel(models.Model):
         abstract = True
 
 
+class A43SettingConfirmation(models.Model):
+    """Short-lived confirmation state for the A43 staff settings screens."""
+
+    id = models.UUIDField(primary_key=True, default=uuid4, editable=False, verbose_name="確認情報ID")
+    actor = models.ForeignKey(
+        "core.SystemUser",
+        on_delete=models.CASCADE,
+        db_column="actor_id",
+        related_name="a43_setting_confirmations",
+        verbose_name="操作者ID",
+    )
+    session_binding = models.CharField(max_length=64, verbose_name="ログインセッション束縛情報")
+    feature = models.CharField(max_length=16, verbose_name="対象設定機能")
+    payload = models.JSONField(verbose_name="確認内容")
+    issued_at = models.DateTimeField(verbose_name="発行日時")
+    expires_at = models.DateTimeField(verbose_name="有効期限")
+
+    class Meta:
+        db_table = "core_a43_setting_confirmation"
+        verbose_name = "A43設定確認情報"
+        verbose_name_plural = "A43設定確認情報"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("actor", "session_binding", "feature"),
+                name="core_a43conf_actor_sess_feat_uniq",
+            ),
+            models.CheckConstraint(
+                condition=Q(feature__in=("water", "health", "bath_slots")),
+                name="core_a43conf_feature_valid",
+            ),
+            models.CheckConstraint(
+                condition=Q(expires_at__gt=F("issued_at")),
+                name="core_a43conf_expiry_after_issue",
+            ),
+        ]
+        indexes = [models.Index(fields=("expires_at",), name="core_a43conf_exp_idx")]
+
+
 class PermissionRole(TimestampedModel):
     class AccountGroup(models.TextChoices):
         STAFF = "職員系", "職員系"

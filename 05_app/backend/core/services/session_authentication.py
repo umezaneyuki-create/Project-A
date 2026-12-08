@@ -12,6 +12,9 @@ from django.contrib.auth import get_user_model
 from django.contrib.sessions.models import Session
 from django.core.exceptions import ImproperlyConfigured
 from django.db import DatabaseError
+from datetime import timedelta
+from django.db.models import F, Value
+from django.db.models.functions import Greatest
 from django.http import HttpResponseForbidden
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
@@ -37,6 +40,7 @@ class StaffSessionMiddleware:
             raise ImproperlyConfigured(
                 "StaffSessionMiddleware requires SessionMiddleware before it."
             )
+        request._staff_session_key_at_authentication = request.session.session_key
         request.user = self.get_user(request)
         if getattr(request.user, "is_authenticated", False):
             account_type = getattr(request.user, "account_type", None)
@@ -54,7 +58,12 @@ class StaffSessionMiddleware:
         if request.method not in {"GET", "POST"} or not 200 <= response.status_code < 400:
             return
         if request.method == "POST" and response.status_code < 300:
-            if not getattr(request, "_staff_session_activity_success", False):
+            staff_activity = getattr(request, "_staff_session_activity_success", False)
+            a43_activity = (
+                getattr(request, "_a43_session_expiry_only", False)
+                and getattr(request, "_a43_session_activity_success", False)
+            )
+            if not (staff_activity or a43_activity):
                 return
         if request.path_info.startswith(("/static/", "/media/")) or request.path_info == "/favicon.ico":
             return
@@ -73,6 +82,22 @@ class StaffSessionMiddleware:
 
             elif user.account_type == "職員":
                 permission_checks = getattr(request, "_staff_session_permission_checks", set())
+                if getattr(request, "_a43_session_expiry_only", False):
+                    if request.method == "POST" and not getattr(
+                        request, "_a43_session_activity_success", False
+                    ):
+                        return
+                    for business_function, operation in permission_checks:
+                        if (business_function, operation) in {
+                            ("BATH_RECORD_SETTING", "view"),
+                            ("BATH_RECORD_SETTING", "manage"),
+                            ("BATH_SLOT_SETTING", "view"),
+                            ("BATH_SLOT_SETTING", "manage"),
+                        } and refresh_a43_staff_session(
+                            request, business_function, operation, response
+                        ):
+                            return
+                    return
                 for business_function, operation in permission_checks:
                     if refresh_staff_session(
                         request,
@@ -178,6 +203,32 @@ def refresh_family_session(request, *, business_operation_allowed):
     return _refresh_expiry_if_active(request)
 
 
+def refresh_a43_staff_session(request, business_function, operation, response):
+    """Refresh a qualified A43 operation without rewriting session contents."""
+    if not getattr(request.user, "is_authenticated", False):
+        return False
+    if (business_function, operation) not in {
+        ("BATH_RECORD_SETTING", "view"),
+        ("BATH_RECORD_SETTING", "manage"),
+        ("BATH_SLOT_SETTING", "view"),
+        ("BATH_SLOT_SETTING", "manage"),
+    }:
+        return False
+
+    from .staff_permissions import has_staff_permission
+
+    if not has_staff_permission(request, business_function, operation):
+        return False
+
+    if (request.session.modified
+            or request.session.session_key != getattr(
+                request, "_staff_session_key_at_authentication", request.session.session_key
+            )):
+        # Preserve legitimate auth/session mutations through Django's normal path.
+        return _refresh_expiry_if_active(request)
+    return _refresh_expiry_in_database_only(request, response)
+
+
 def mark_family_session_activity(request):
     """Mark a fully authorized family/person read for post-response refresh."""
     request._family_session_activity = True
@@ -188,6 +239,13 @@ def mark_staff_session_activity(request):
     request._staff_session_activity_success = True
 
 
+def mark_a43_session_activity(request, *, succeeded=True):
+    """Mark a server-authorized A43 setting operation for expiry-only refresh."""
+    request._a43_session_expiry_only = True
+    if succeeded:
+        request._a43_session_activity_success = True
+
+
 def _refresh_expiry_if_active(request):
     session_key = request.session.session_key
     if not session_key:
@@ -196,4 +254,47 @@ def _refresh_expiry_if_active(request):
     if expiry is None or expiry <= timezone.now():
         return False
     request.session.set_expiry(settings.SESSION_COOKIE_AGE)
+    return True
+
+
+def _refresh_expiry_in_database_only(request, response):
+    """Monotonically extend an active DB session without saving session_data."""
+    session_key = request.session.session_key
+    if (not session_key or request.session.modified
+            or session_key != getattr(
+                request, "_staff_session_key_at_authentication", session_key
+            )):
+        return False
+
+    now = timezone.now()
+    target_expiry = now + timedelta(seconds=settings.SESSION_COOKIE_AGE)
+    updated = Session.objects.filter(
+        session_key=session_key,
+        expire_date__gt=now,
+    ).update(expire_date=Greatest(F("expire_date"), Value(target_expiry)))
+    if not updated:
+        return False
+
+    # Recheck after the write so a concurrent logout or key rotation does not
+    # cause a fresh cookie to be issued for a session row that is already gone.
+    current = Session.objects.filter(
+        session_key=session_key,
+        expire_date__gt=timezone.now(),
+    ).values_list("session_key", flat=True).first()
+    if current is None:
+        return False
+
+    # Match the established 30-minute cookie policy. The DB row remains the
+    # authentication authority if a delayed response arrives after logout.
+    cookie_age = settings.SESSION_COOKIE_AGE
+    response.set_cookie(
+        settings.SESSION_COOKIE_NAME,
+        session_key,
+        max_age=cookie_age,
+        domain=getattr(settings, "SESSION_COOKIE_DOMAIN", None),
+        path=getattr(settings, "SESSION_COOKIE_PATH", "/"),
+        secure=getattr(settings, "SESSION_COOKIE_SECURE", False),
+        httponly=getattr(settings, "SESSION_COOKIE_HTTPONLY", True),
+        samesite=getattr(settings, "SESSION_COOKIE_SAMESITE", "Lax"),
+    )
     return True

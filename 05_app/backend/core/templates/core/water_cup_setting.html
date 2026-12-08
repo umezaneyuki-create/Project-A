@@ -1,48 +1,109 @@
+{% load static %}
 <!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入浴・記録設定 | Project A</title></head>
-<body><main><h1>入浴・記録設定</h1>{% if can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}?target_entity=No.32">水分・健康基準値の変更履歴</a></p>{% endif %}<section><h2>水分1杯の標準換算量</h2>
-{% if setting %}<p>現在の設定：{{ setting.setting_value }}mL</p>{% else %}<p>未設定です。初期値は自動設定されません。</p>{% endif %}
-{% if can_manage_settings %}<form method="post">{% csrf_token %}<input type="hidden" name="setting_action" value="water">{{ form.as_p }}<button type="submit">変更内容を確認</button></form>{% endif %}</section>
-<section><h2>健康測定の要確認基準値</h2>
-<p>未設定の項目は判定しません。設定を変更すると当日の表示が再判定されますが、測定値・確定値・確認状態は変更されません。</p>
-<ul>{% for field, value in health_values.items %}<li>{{ field }}：{% if value %}{{ value }}{% else %}未設定{% endif %}</li>{% endfor %}</ul>
-{% if can_manage_settings %}<form method="post">{% csrf_token %}<input type="hidden" name="setting_action" value="health">{{ health_form.as_p }}<button type="submit">変更内容を確認</button></form>{% endif %}</section>
-{% if can_view_bath_slot_settings %}<p><a href="{% url 'bath-slot-settings' %}">入浴枠設定を開く</a></p>{% endif %}
-<p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p></main>
-{% if confirmation %}<dialog id="setting-confirmation" open aria-labelledby="setting-confirmation-title">
-<h2 id="setting-confirmation-title">設定変更の確認</h2>
-<table><thead><tr><th>項目</th><th>変更前</th><th>変更後</th></tr></thead><tbody>
-{% for row in confirmation.rows %}<tr><th>{{ row.label }}</th><td>{{ row.before }}</td><td>{{ row.after }}</td></tr>{% endfor %}
-</tbody></table>
-{% if confirmation.action == "water" %}
-<p>保存後に作成する新規水分記録へ適用します。過去の水分記録の換算量は変更しません。</p>
-{% else %}
-<p>当日の健康測定における「要確認」表示は、変更後の有効基準値で再判定します。</p>
-<p>測定値、No.16確定値、確認状態は自動変更しません。過去時点の判定状態を再現する属性や履歴は追加しません。</p>
-{% endif %}
-<form method="post">
-{% csrf_token %}<input type="hidden" name="setting_action" value="{{ confirmation.action }}">
-<input type="hidden" name="confirmation_step" value="confirm">
-<input type="hidden" name="confirmation_token" value="{{ confirmation.token }}">
-{% for item in confirmation.fields %}<input type="hidden" name="{{ item.name }}" value="{{ item.value }}">{% endfor %}
-<button type="submit">確定して保存</button>
-<button type="button" data-confirm-cancel>キャンセル</button>
-<noscript><a href="{% url 'water-cup-setting' %}">入力画面へ戻る</a></noscript>
-</form></dialog>
-<script>
-(() => {
-  const dialog = document.getElementById("setting-confirmation");
-  if (dialog) {
-    const cancelButton = dialog.querySelector("[data-confirm-cancel]");
-    if (cancelButton) cancelButton.addEventListener("click", () => {
-      if (typeof dialog.close === "function") dialog.close();
-      else dialog.removeAttribute("open");
-    });
-    if (typeof dialog.showModal === "function") {
-      dialog.removeAttribute("open");
-      dialog.showModal();
-    }
-  }
-})();
-</script>{% endif %}
-</body></html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>入浴・記録設定 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/bath-record-setting-experience.css' %}?v=1.0">
+  <script src="{% static 'core/bath-record-setting-experience.js' %}?v=1.0" defer></script>
+</head>
+<body class="bath-record-setting" data-a43-page="records">
+  <header class="ars-header">
+    <a class="ars-header__back" href="{% url 'staff-home' %}">職員ページへ戻る</a>
+    <h1>入浴・記録設定</h1>
+    <span aria-hidden="true"></span>
+  </header>
+  <main class="ars-shell">
+    <div class="ars-intro"><p>日々の記録に関する基準を確認・設定します。</p>
+      {% if can_view_operation_history %}<a class="ars-button ars-button--secondary" href="{% url 'operation-history-list' %}?target_entity=No.32">水分・健康基準値の変更履歴</a>{% endif %}
+    </div>
+    {% if form.non_field_errors %}<div class="ars-alert" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    {% if health_form.non_field_errors %}<div class="ars-alert" role="alert">{{ health_form.non_field_errors }}</div>{% endif %}
+    <div class="ars-grid">
+      <section class="ars-card ars-card--water" aria-labelledby="water-title">
+        <div class="ars-card__heading"><p class="ars-eyebrow">記録の換算基準</p><h2 id="water-title">水分1杯の標準換算量</h2></div>
+        <p class="ars-help">水分記録で杯数から換算量を表示するための設定です。過去の記録には遡って適用されません。</p>
+        <div class="ars-current" aria-live="polite"><span>現在の設定</span><strong>{% if setting %}{{ setting.setting_value }} <small>mL</small>{% else %}未設定{% endif %}</strong>
+          {% if not setting %}<p>初期値は自動設定されません。設定するまで杯数での登録はできません。</p>{% endif %}
+        </div>
+        {% if can_manage_settings %}<button class="ars-button ars-button--primary" type="button" data-open-dialog="water-editor">水分換算量を変更</button>{% endif %}
+        {% if can_view_bath_slot_settings %}<a class="ars-link-card" href="{% url 'bath-slot-settings' %}"><span>入浴枠設定</span><span aria-hidden="true">›</span></a>{% endif %}
+      </section>
+
+      <section class="ars-card ars-card--health" aria-labelledby="health-title">
+        <div class="ars-card__heading"><p class="ars-eyebrow">測定値の確認基準</p><h2 id="health-title">健康測定の要確認基準値</h2></div>
+        <p class="ars-help">未設定の項目は判定しません。変更後は当日の表示を再判定しますが、測定値・確定値・確認状態は変更されません。</p>
+        <div class="ars-table-wrap"><table class="ars-table"><thead><tr><th scope="col">測定項目</th><th scope="col">下限</th><th scope="col">上限</th></tr></thead><tbody>
+          <tr><th scope="row">体温 <span>℃</span></th><td>{% if health_values.temperature_lower != None and health_values.temperature_lower != "" %}{{ health_values.temperature_lower }}{% else %}<span class="ars-unset">未設定</span>{% endif %}</td><td>{% if health_values.temperature_upper != None and health_values.temperature_upper != "" %}{{ health_values.temperature_upper }}{% else %}<span class="ars-unset">未設定</span>{% endif %}</td></tr>
+          <tr><th scope="row">収縮期血圧 <span>mmHg</span></th><td>{% if health_values.systolic_lower != None and health_values.systolic_lower != "" %}{{ health_values.systolic_lower }}{% else %}<span class="ars-unset">未設定</span>{% endif %}</td><td>{% if health_values.systolic_upper != None and health_values.systolic_upper != "" %}{{ health_values.systolic_upper }}{% else %}<span class="ars-unset">未設定</span>{% endif %}</td></tr>
+          <tr><th scope="row">拡張期血圧 <span>mmHg</span></th><td>{% if health_values.diastolic_lower != None and health_values.diastolic_lower != "" %}{{ health_values.diastolic_lower }}{% else %}<span class="ars-unset">未設定</span>{% endif %}</td><td>{% if health_values.diastolic_upper != None and health_values.diastolic_upper != "" %}{{ health_values.diastolic_upper }}{% else %}<span class="ars-unset">未設定</span>{% endif %}</td></tr>
+          <tr><th scope="row">脈拍 <span>回/分</span></th><td>{% if health_values.pulse_lower != None and health_values.pulse_lower != "" %}{{ health_values.pulse_lower }}{% else %}<span class="ars-unset">未設定</span>{% endif %}</td><td>{% if health_values.pulse_upper != None and health_values.pulse_upper != "" %}{{ health_values.pulse_upper }}{% else %}<span class="ars-unset">未設定</span>{% endif %}</td></tr>
+          <tr><th scope="row">SpO₂ <span>%</span></th><td>{% if health_values.oxygen_saturation_lower != None and health_values.oxygen_saturation_lower != "" %}{{ health_values.oxygen_saturation_lower }}{% else %}<span class="ars-unset">未設定</span>{% endif %}</td><td>—</td></tr>
+        </tbody></table></div>
+        {% if can_manage_settings %}<button class="ars-button ars-button--primary" type="button" data-open-dialog="health-editor">健康基準値を変更</button>{% endif %}
+        <p class="ars-note">医学的な診断値ではなく、施設内の要確認表示に用いる設定です。</p>
+      </section>
+    </div>
+  </main>
+
+  {% if can_manage_settings %}
+  <dialog class="ars-dialog" id="water-editor" aria-labelledby="water-editor-title" data-editor-dialog {% if form.is_bound and not confirmation %}data-open-on-load="true"{% endif %}>
+    <form method="post" class="ars-dialog__form" data-a43-edit-form data-a43-feature="water">
+      {% csrf_token %}<input type="hidden" name="setting_action" value="water"><input type="hidden" name="setting_step" value="preview">
+      <span hidden data-a43-baseline-field="milliliters" data-a43-baseline-value="{% if setting %}{{ setting.setting_value }}{% endif %}"></span>
+      <header class="ars-dialog__header"><h2 id="water-editor-title">水分換算量の変更</h2><button class="ars-dialog__close" type="button" data-close-dialog aria-label="閉じる">×</button></header>
+      <div class="ars-dialog__body">
+        <p>設定を変更しても過去の水分記録は変わりません。</p>
+        <div class="ars-field"><label for="{{ form.milliliters.id_for_label }}">{{ form.milliliters.label }}</label>{{ form.milliliters }}{% if form.milliliters.errors %}<div class="ars-errors">{{ form.milliliters.errors }}</div>{% endif %}</div>
+        {% if form.non_field_errors %}<div class="ars-alert" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+      </div>
+      <footer class="ars-dialog__footer"><button class="ars-button ars-button--secondary" type="button" data-close-dialog>キャンセル</button><button class="ars-button ars-button--primary" type="submit" data-a43-change-submit disabled>変更内容を確認</button></footer>
+    </form>
+  </dialog>
+
+  <dialog class="ars-dialog" id="health-editor" aria-labelledby="health-editor-title" data-editor-dialog {% if health_form.is_bound and not confirmation %}data-open-on-load="true"{% endif %}>
+    <form method="post" class="ars-dialog__form" data-a43-edit-form data-a43-feature="health">
+      {% csrf_token %}<input type="hidden" name="setting_action" value="health"><input type="hidden" name="setting_step" value="preview">
+      <span hidden data-a43-baseline-field="temperature_lower" data-a43-baseline-value="{{ health_values.temperature_lower|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="temperature_upper" data-a43-baseline-value="{{ health_values.temperature_upper|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="systolic_lower" data-a43-baseline-value="{{ health_values.systolic_lower|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="systolic_upper" data-a43-baseline-value="{{ health_values.systolic_upper|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="diastolic_lower" data-a43-baseline-value="{{ health_values.diastolic_lower|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="diastolic_upper" data-a43-baseline-value="{{ health_values.diastolic_upper|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="pulse_lower" data-a43-baseline-value="{{ health_values.pulse_lower|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="pulse_upper" data-a43-baseline-value="{{ health_values.pulse_upper|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="oxygen_saturation_lower" data-a43-baseline-value="{{ health_values.oxygen_saturation_lower|default_if_none:'' }}"></span>
+      <header class="ars-dialog__header"><h2 id="health-editor-title">健康基準値の変更</h2><button class="ars-dialog__close" type="button" data-close-dialog aria-label="閉じる">×</button></header>
+      <div class="ars-dialog__body">
+        <p>空欄にすると、その項目の判定基準を未設定にします。設定変更だけで測定値や確認状態は変更されません。</p>
+        <div class="ars-health-fields">
+          {% for field in health_form %}<div class="ars-field"><label for="{{ field.id_for_label }}">{{ field.label }}</label>{{ field }}{% if field.errors %}<div class="ars-errors">{{ field.errors }}</div>{% endif %}</div>{% endfor %}
+        </div>
+        {% if health_form.non_field_errors %}<div class="ars-alert" role="alert">{{ health_form.non_field_errors }}</div>{% endif %}
+      </div>
+      <footer class="ars-dialog__footer"><button class="ars-button ars-button--secondary" type="button" data-close-dialog>キャンセル</button><button class="ars-button ars-button--primary" type="submit" data-a43-change-submit disabled>変更内容を確認</button></footer>
+    </form>
+  </dialog>
+
+  {% if confirmation %}
+  <dialog class="ars-dialog" id="setting-confirmation" aria-labelledby="confirmation-title" data-confirmation-dialog data-open-on-load="true">
+    <header class="ars-dialog__header"><h2 id="confirmation-title">{% if confirmation.action == 'water' %}水分換算量の変更確認{% else %}健康基準値の変更確認{% endif %}</h2><button class="ars-dialog__close" type="button" data-server-cancel data-confirm-cancel aria-label="確認を中止して閉じる">×</button></header>
+    <form method="post" class="ars-dialog__form" data-a43-confirm-form data-a43-feature="{{ confirmation.action }}">
+      {% csrf_token %}<input type="hidden" name="setting_action" value="cancel"><input type="hidden" name="confirmation_feature" value="{{ confirmation.action }}"><input type="hidden" name="confirmation_step" value="confirm"><input type="hidden" name="confirmation_token" value="{{ confirmation.token }}">
+      {% for item in confirmation.fields %}<input type="hidden" name="{{ item.name }}" value="{{ item.value }}">{% endfor %}
+      {% if confirmation.action == 'water' %}<span hidden data-a43-baseline-field="milliliters" data-a43-baseline-value="{% if setting %}{{ setting.setting_value }}{% endif %}"></span>{% else %}
+      <span hidden data-a43-baseline-field="temperature_lower" data-a43-baseline-value="{{ health_values.temperature_lower|default_if_none:'' }}"></span><span hidden data-a43-baseline-field="temperature_upper" data-a43-baseline-value="{{ health_values.temperature_upper|default_if_none:'' }}"></span><span hidden data-a43-baseline-field="systolic_lower" data-a43-baseline-value="{{ health_values.systolic_lower|default_if_none:'' }}"></span><span hidden data-a43-baseline-field="systolic_upper" data-a43-baseline-value="{{ health_values.systolic_upper|default_if_none:'' }}"></span><span hidden data-a43-baseline-field="diastolic_lower" data-a43-baseline-value="{{ health_values.diastolic_lower|default_if_none:'' }}"></span><span hidden data-a43-baseline-field="diastolic_upper" data-a43-baseline-value="{{ health_values.diastolic_upper|default_if_none:'' }}"></span><span hidden data-a43-baseline-field="pulse_lower" data-a43-baseline-value="{{ health_values.pulse_lower|default_if_none:'' }}"></span><span hidden data-a43-baseline-field="pulse_upper" data-a43-baseline-value="{{ health_values.pulse_upper|default_if_none:'' }}"></span><span hidden data-a43-baseline-field="oxygen_saturation_lower" data-a43-baseline-value="{{ health_values.oxygen_saturation_lower|default_if_none:'' }}"></span>{% endif %}
+      <div class="ars-dialog__body">
+        <p class="ars-change-count">{% if confirmation.action == 'health' %}変更項目数：<strong data-change-count></strong>{% else %}変更内容を確認してください{% endif %}</p>
+        <div class="ars-table-wrap"><table class="ars-table ars-change-table"><thead><tr><th scope="col">項目</th><th scope="col">変更前</th><th scope="col">変更後</th></tr></thead><tbody>{% for row in confirmation.rows %}{% if confirmation.action != 'health' or row.before != row.after %}<tr data-change-row><th scope="row">{{ row.label }}</th><td>{{ row.before }}</td><td>{{ row.after }}</td></tr>{% endif %}{% endfor %}</tbody></table></div>
+        {% if confirmation.action == 'water' %}<p class="ars-note">保存後に作成する新規水分記録へ適用します。過去の水分記録の換算量は変更しません。</p>{% else %}<p class="ars-note">当日の健康測定における「要確認」表示は変更後の有効基準値で再判定します。測定値、No.16確定値、確認状態は自動変更しません。</p>{% endif %}
+        <label class="ars-check"><input type="checkbox" name="confirm_change" value="on"><span>変更内容を確認しました。</span></label>
+      </div>
+      <footer class="ars-dialog__footer"><button class="ars-button ars-button--secondary" type="submit" name="setting_action" value="edit">編集へ戻る</button><button class="ars-button ars-button--primary" type="submit" name="setting_action" value="{{ confirmation.action }}" data-a43-confirm-submit disabled>確定して保存</button></footer>
+    </form>
+  </dialog>
+  {% endif %}
+  {% endif %}
+</body>
+</html>

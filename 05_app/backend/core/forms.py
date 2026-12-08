@@ -633,6 +633,11 @@ class WaterCupSettingForm(forms.Form):
     milliliters = forms.IntegerField(label="水分1杯の標準換算量（mL）", min_value=1, max_value=1000)
 
 
+class A43ConfirmationCheckForm(forms.Form):
+    """Server-validated acknowledgement for A43 setting confirmation only."""
+    confirm_change = forms.BooleanField(label="変更内容を確認しました", required=False)
+
+
 class WaterRecordEntryForm(forms.Form):
     ENTRY_NOTE_ONLY = "note_only"
     ENTRY_CUPS_AND_NOTE = "cups_and_note"

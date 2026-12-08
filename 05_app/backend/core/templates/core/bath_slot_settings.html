@@ -1,35 +1,102 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>入浴枠設定 | Project A</title></head>
-<body><main>
-  <h1>A-4 入浴枠設定</h1>
-  {% if can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}?target_entity=No.35">入浴枠設定の変更履歴</a> · <a href="{% url 'operation-history-list' %}?target_entity=No.32">入浴枠設定値の変更履歴</a></p>{% endif %}
-  <p>未設定の時刻は自動補完されません。プレビューでは設定を保存しません。</p>
-  {% if saved %}<p role="status">入浴枠設定を保存しました。</p>{% endif %}
-  <section>
-    <h2>現在の有効設定</h2>
-    {% if active_slots %}
-      {% with active_slots|first as first_slot %}<p>設定版ID：{{ first_slot.setting_version_id }}</p>{% endwith %}
-      <ol>{% for slot in active_slots %}<li>枠{{ slot.slot_number }}：{{ slot.start_time|time:"H:i" }}〜{{ slot.end_time|time:"H:i" }}（{{ slot.get_slot_type_display }}）</li>{% endfor %}</ol>
-    {% else %}<p>未設定です。</p>{% endif %}
-  </section>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>入浴枠設定 | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/bath-record-setting-experience.css' %}?v=1.0">
+  <script src="{% static 'core/bath-record-setting-experience.js' %}?v=1.0" defer></script>
+</head>
+<body class="bath-record-setting" data-a43-page="bath-slots">
+  <header class="ars-header ars-header--bath">
+    <a class="ars-header__back" href="{% url 'water-cup-setting' %}">入浴・記録設定へ戻る</a>
+    <h1>入浴枠設定</h1>
+    <a class="ars-header__home" href="{% url 'staff-home' %}">職員ページ</a>
+  </header>
+  <main class="ars-shell ars-shell--bath">
+    <div class="ars-intro"><p>入浴時間と休憩条件から、入浴予定に使用する枠をプレビューします。設定値はプレビューだけでは保存されません。</p>
+      {% if can_view_operation_history %}<div class="ars-intro__links"><a href="{% url 'operation-history-list' %}?target_entity=No.35">入浴枠の変更履歴</a><a href="{% url 'operation-history-list' %}?target_entity=No.32">設定値の変更履歴</a></div>{% endif %}
+    </div>
+    {% if saved %}<p class="ars-alert ars-alert--success" role="status">入浴枠設定を保存しました。</p>{% endif %}
+    {% if form.non_field_errors %}<div class="ars-alert" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    <div class="ars-bath-grid">
+      <section class="ars-card" aria-labelledby="bath-current-title">
+        <div class="ars-card__heading"><p class="ars-eyebrow">現在有効な内容</p><h2 id="bath-current-title">現在の入浴枠</h2></div>
+        {% if current %}<dl class="ars-condition-list">
+          <div><dt>全体時間</dt><dd>{{ current.overall_start }}〜{{ current.overall_end }}</dd></div>
+          <div><dt>昼休憩</dt><dd>{% if current.break_enabled %}あり（{{ current.break_start }}〜{{ current.break_end }}）{% else %}なし{% endif %}</dd></div>
+          <div><dt>標準所要時間</dt><dd>{{ current.standard_minutes }}分</dd></div>
+        </dl>{% else %}<p class="ars-unset-panel">未設定です。設定条件を入力してプレビューしてください。</p>{% endif %}
+      </section>
+      <section class="ars-card ars-card--slots" aria-labelledby="bath-slots-title">
+        <div class="ars-card__heading"><p class="ars-eyebrow">現在利用できる枠</p><h2 id="bath-slots-title">有効な入浴枠 <span class="ars-count">{{ active_slots|length }}枠</span></h2></div>
+        {% if active_slots %}<div class="ars-slot-groups">
+          {% for slot in active_slots %}<article class="ars-slot"><span class="ars-slot__kind">{{ slot.get_slot_type_display }}</span><strong>枠{{ slot.slot_number }}</strong><time>{{ slot.start_time|time:"H:i" }}〜{{ slot.end_time|time:"H:i" }}</time></article>{% endfor %}
+        </div>{% else %}<p class="ars-unset-panel">有効な入浴枠はありません。</p>{% endif %}
+      </section>
+    </div>
+    {% if can_manage %}<section class="ars-card ars-manage-card"><div class="ars-card__heading"><div><p class="ars-eyebrow">設定変更</p><h2>入浴時間・休憩条件</h2></div><p class="ars-version-note">プレビュー後、明示確認して確定します。旧版の枠は履歴として保持されます。</p></div><button class="ars-button ars-button--primary" type="button" data-open-dialog="bath-editor">設定条件を編集</button></section>{% endif %}
+  </main>
+
   {% if can_manage %}
-  <section>
-    <h2>入浴枠生成条件</h2>
-    <form method="post">
+  <dialog class="ars-dialog" id="bath-editor" aria-labelledby="bath-editor-title" data-editor-dialog {% if form.is_bound and not preview_slots %}data-open-on-load="true"{% endif %}>
+    <form method="post" class="ars-dialog__form" data-a43-edit-form data-a43-feature="bath_slots" data-bath-editor-form>
       {% csrf_token %}
-      {{ form.as_p }}
-      <button type="submit" name="action" value="preview">プレビュー</button>
-      {% if preview_slots %}
-        <input type="hidden" name="preview_token" value="{{ preview_token }}">
-        <h3>生成プレビュー</h3>
-        <p>枠数：{{ preview_slots|length }}</p>
-        <ol>{% for slot in preview_slots %}<li>枠{{ slot.slot_number }}：{{ slot.start_time|time:"H:i" }}〜{{ slot.end_time|time:"H:i" }}（{{ slot.slot_type }}）</li>{% endfor %}</ol>
-        <p>確定するとNo.32設定値を更新し、No.35新版を作成して旧版を無効化します。旧版の枠は保持されます。</p>
-        <button type="submit" name="action" value="save">この内容で設定する</button>
-      {% endif %}
+      <span hidden data-a43-baseline-field="overall_start" data-a43-baseline-value="{{ current.overall_start|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="overall_end" data-a43-baseline-value="{{ current.overall_end|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="break_enabled" data-a43-baseline-value="{% if current.break_enabled %}true{% else %}false{% endif %}"></span>
+      <span hidden data-a43-baseline-field="break_start" data-a43-baseline-value="{{ current.break_start|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="break_end" data-a43-baseline-value="{{ current.break_end|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="standard_minutes" data-a43-baseline-value="{{ current.standard_minutes|default_if_none:'' }}"></span>
+      <header class="ars-dialog__header"><h2 id="bath-editor-title">入浴枠生成条件の編集</h2><button class="ars-dialog__close" type="button" data-close-dialog aria-label="閉じる">×</button></header>
+      <div class="ars-dialog__body">
+        <p>入力条件をサーバーで検証し、生成される枠を確認してから確定します。</p>
+        <div class="ars-bath-fields">
+          <div class="ars-time-pair">
+            <div class="ars-field"><label for="{{ form.overall_start.id_for_label }}">{{ form.overall_start.label }}</label>{{ form.overall_start }}{% if form.overall_start.errors %}<div class="ars-errors">{{ form.overall_start.errors }}</div>{% endif %}</div>
+            <div class="ars-field"><label for="{{ form.overall_end.id_for_label }}">{{ form.overall_end.label }}</label>{{ form.overall_end }}{% if form.overall_end.errors %}<div class="ars-errors">{{ form.overall_end.errors }}</div>{% endif %}</div>
+          </div>
+          <div class="ars-field ars-field--toggle"><label class="ars-toggle" for="{{ form.break_enabled.id_for_label }}">{{ form.break_enabled }}<span>{{ form.break_enabled.label }}</span></label>{% if form.break_enabled.errors %}<div class="ars-errors">{{ form.break_enabled.errors }}</div>{% endif %}</div>
+          <div class="ars-time-pair ars-time-pair--break">
+            <div class="ars-field" data-break-field><label for="{{ form.break_start.id_for_label }}">{{ form.break_start.label }}</label>{{ form.break_start }}{% if form.break_start.errors %}<div class="ars-errors">{{ form.break_start.errors }}</div>{% endif %}</div>
+            <div class="ars-field" data-break-field><label for="{{ form.break_end.id_for_label }}">{{ form.break_end.label }}</label>{{ form.break_end }}{% if form.break_end.errors %}<div class="ars-errors">{{ form.break_end.errors }}</div>{% endif %}</div>
+          </div>
+          <div class="ars-field"><label for="{{ form.standard_minutes.id_for_label }}">{{ form.standard_minutes.label }}</label>{{ form.standard_minutes }}{% if form.standard_minutes.errors %}<div class="ars-errors">{{ form.standard_minutes.errors }}</div>{% endif %}</div>
+        </div>
+        {% if form.non_field_errors %}<div class="ars-alert" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+        <p class="ars-note">昼休憩なしの場合、休憩時刻は既存サービスの処理により保存対象から除外されます。</p>
+      </div>
+      <footer class="ars-dialog__footer"><button class="ars-button ars-button--secondary" type="button" data-close-dialog>キャンセル</button><button class="ars-button ars-button--primary" type="submit" name="action" value="preview" data-a43-change-submit disabled>枠をプレビュー</button></footer>
     </form>
-  </section>
+  </dialog>
+
+  {% if preview_slots %}
+  <dialog class="ars-dialog ars-dialog--wide" id="bath-confirmation" aria-labelledby="bath-confirm-title" data-confirmation-dialog data-open-on-load="true">
+    <header class="ars-dialog__header"><h2 id="bath-confirm-title">入浴枠設定の変更確認</h2><button class="ars-dialog__close" type="button" data-server-cancel aria-label="プレビューを取り消して閉じる">×</button></header>
+    <form method="post" class="ars-dialog__form" data-bath-confirm-form data-a43-confirm-form data-a43-feature="bath_slots">
+      {% csrf_token %}<input type="hidden" name="action" value="cancel"><input type="hidden" name="preview_token" value="{{ preview_token }}">
+      {% for field in form %}<input type="hidden" name="{{ field.name }}" value="{{ field.value|default_if_none:'' }}">{% endfor %}
+      <span hidden data-a43-baseline-field="overall_start" data-a43-baseline-value="{{ current.overall_start|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="overall_end" data-a43-baseline-value="{{ current.overall_end|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="break_enabled" data-a43-baseline-value="{% if current.break_enabled %}true{% else %}false{% endif %}"></span>
+      <span hidden data-a43-baseline-field="break_start" data-a43-baseline-value="{{ current.break_start|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="break_end" data-a43-baseline-value="{{ current.break_end|default_if_none:'' }}"></span>
+      <span hidden data-a43-baseline-field="standard_minutes" data-a43-baseline-value="{{ current.standard_minutes|default_if_none:'' }}"></span>
+      <div class="ars-dialog__body">
+        <p class="ars-change-count">生成予定：<strong>{{ preview_slots|length }}枠</strong></p>
+        <div class="ars-comparison-grid">
+          <section class="ars-comparison-card"><h3>現在の設定条件</h3>{% if current %}<dl class="ars-condition-list"><div><dt>全体時間</dt><dd>{{ current.overall_start }}〜{{ current.overall_end }}</dd></div><div><dt>昼休憩</dt><dd>{% if current.break_enabled %}あり（{{ current.break_start }}〜{{ current.break_end }}）{% else %}なし{% endif %}</dd></div><div><dt>標準所要時間</dt><dd>{{ current.standard_minutes }}分</dd></div></dl><p>現在の枠数：{{ active_slots|length }}枠</p>{% else %}<p>未設定</p><p>現在の枠数：{{ active_slots|length }}枠</p>{% endif %}</section>
+          <section class="ars-comparison-card ars-comparison-card--new"><h3>変更後の設定条件</h3><dl class="ars-condition-list"><div><dt>全体時間</dt><dd>{{ form.overall_start.value }}〜{{ form.overall_end.value }}</dd></div><div><dt>昼休憩</dt><dd>{% if form.break_enabled.value %}あり（{{ form.break_start.value }}〜{{ form.break_end.value }}）{% else %}なし{% endif %}</dd></div><div><dt>標準所要時間</dt><dd>{{ form.standard_minutes.value }}分</dd></div></dl><p>変更後の枠数：{{ preview_slots|length }}枠</p></section>
+        </div>
+        <section class="ars-preview-list"><h3>サーバー生成プレビュー</h3><div class="ars-slot-groups">{% for slot in preview_slots %}<article class="ars-slot"><span class="ars-slot__kind">{{ slot.slot_type }}</span><strong>枠{{ slot.slot_number }}</strong><time>{{ slot.start_time|time:"H:i" }}〜{{ slot.end_time|time:"H:i" }}</time></article>{% endfor %}</div></section>
+        <p class="ars-note">確定後、新しいNo.35設定版を作成します。既存の入浴予定が参照する旧版は保持され、過去の記録は変更されません。</p>
+        <label class="ars-check"><input type="checkbox" name="confirm_change" value="on"><span>変更内容と生成される入浴枠を確認しました。</span></label>
+      </div>
+      <footer class="ars-dialog__footer"><button class="ars-button ars-button--secondary" type="submit" name="action" value="cancel">編集へ戻る</button><button class="ars-button ars-button--primary" type="submit" name="action" value="save" data-a43-confirm-submit disabled>この内容で設定する</button></footer>
+    </form>
+  </dialog>
   {% endif %}
-  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-</main></body></html>
+  {% endif %}
+</body>
+</html>

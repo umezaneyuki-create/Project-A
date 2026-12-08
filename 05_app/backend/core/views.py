@@ -5,16 +5,19 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import calendar
+import hashlib
+import hmac
 import json
 import os
 import uuid
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from django.core.paginator import Paginator
 from django.core import signing
+from django.core.serializers.json import DjangoJSONEncoder
 from django.conf import settings
 from django.contrib.sessions.backends.db import SessionStore
 from django.contrib.sessions.models import Session
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, connection, transaction
 from django.http import FileResponse, Http404, HttpResponseForbidden, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
@@ -84,6 +87,7 @@ from core.forms import (
     StaffRoleForm,
     StaffRoleListForm,
     TemporaryPasswordChangeForm,
+    A43ConfirmationCheckForm,
     WaterCupSettingForm,
     WaterRecordEntryForm,
     BathSlotSettingForm,
@@ -105,7 +109,7 @@ from core.forms import (
     SystemLogSearchForm,
 )
 from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
-from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, HolidayYear, OperationHistory, PermissionRole, SystemLog, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
+from core.models import A43SettingConfirmation, ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathPlan, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, HealthMeasurementRecord, HealthRecord, HolidayYear, OperationHistory, PermissionRole, SystemLog, SystemSetting, SystemUser, VisitPlanChange, WaterRecord, WeeklyPlanVersion
 from core.models import MealMenu, MealMenuSource, MealRecord, OtherRecord
 from core.models import ContactMessage, ContactMessageDraft, ContactMessageDraftRecipient, Notebook, NotebookPhotoRelation, Photo, PhotoFacilityUserRelation
 from core.services.family_accounts import (
@@ -175,6 +179,7 @@ from core.services.visit_schedule import (
 )
 from core.services.session_authentication import (
     logout_staff,
+    mark_a43_session_activity,
     mark_family_session_activity,
     mark_staff_session_activity,
 )
@@ -212,7 +217,9 @@ from core.services.photos import (
 )
 from core.services.facility_operations import (
     FacilityOperationError,
+    HEALTH_THRESHOLD_FIELDS,
     WATER_CUP_ML_CODE,
+    _validate_setting_state,
     evaluate_facility_opening,
     confirm_operation_change,
     import_initial_holidays_after_operation_registration,
@@ -221,7 +228,9 @@ from core.services.facility_operations import (
     register_weekly_plan,
     save_water_cup_ml,
     health_threshold_settings,
+    health_threshold_setting_state,
     save_health_thresholds,
+    water_cup_setting_state,
 )
 from core.services.facility_calendar import FacilityCalendarError, bath_plan_closure_impact, change_calendar_exception
 from core.services.bath_slots import (
@@ -230,6 +239,7 @@ from core.services.bath_slots import (
     confirm_settings as confirm_bath_slot_settings,
     create_preview_token as create_bath_slot_preview,
     current_values as current_bath_slot_values,
+    normalize_values as normalize_bath_slot_values,
 )
 from core.services.bath_plans import (
     BathPlanError, candidates_for_day as bath_plan_candidates,
@@ -3523,54 +3533,246 @@ def _a42_date_label(value):
     return f"{target.year}年{target.month}月{target.day}日"
 
 
+_A43_CONFIRMATION_FEATURE_PERMISSIONS = {
+    "water": "BATH_RECORD_SETTING",
+    "health": "BATH_RECORD_SETTING",
+    "bath_slots": "BATH_SLOT_SETTING",
+}
+_A43_CONFIRMATION_FEATURE_TTLS = {"water": 900, "health": 900, "bath_slots": 1800}
+_A43_CONFIRMATION_SIGNING_SALT = "core.a43-setting-confirmation-record-v1"
+_A43_CONFIRMATION_ADVISORY_NAMESPACE = 0x41343343
+_A43_CONFIRMATION_CLEANUP_BATCH = 200
+
+
+class A43SettingConfirmationError(Exception):
+    """An A43 confirmation record is invalid, expired, or unavailable."""
+
+
+class A43SettingConfirmationUnchecked(A43SettingConfirmationError):
+    """The user has not accepted the final confirmation checkbox."""
+
+
+def _a43_setting_context(request, feature):
+    permission_code = _A43_CONFIRMATION_FEATURE_PERMISSIONS.get(feature)
+    if permission_code is None:
+        raise A43SettingConfirmationError("確認対象の設定機能が無効です。")
+    if not getattr(getattr(request, "user", None), "is_authenticated", False):
+        raise PermissionDenied("職員ログインが必要です。")
+    if not _can(request, permission_code, "manage"):
+        raise PermissionDenied("設定を管理する権限がありません。")
+    login_session_key = getattr(request.session, "session_key", None)
+    now = timezone.now()
+    if (not login_session_key or not Session.objects.filter(
+            session_key=login_session_key, expire_date__gt=now).exists()):
+        raise A43SettingConfirmationError("ログインセッションが無効です。再度ログインしてください。")
+    binding_message = f"a43-confirmation-session-v1:{login_session_key}".encode("utf-8")
+    binding = hmac.new(str(settings.SECRET_KEY).encode("utf-8"), binding_message, hashlib.sha256).hexdigest()
+    return request.user, login_session_key, binding
+
+
+def _a43_confirmation_payload(feature, payload, login_session_key):
+    if not isinstance(payload, dict):
+        raise A43SettingConfirmationError("確認内容の形式が不正です。")
+    if feature in {"water", "health"}:
+        if set(payload) != {"values", "expected_state"} or not isinstance(payload["values"], dict) or not isinstance(payload["expected_state"], dict):
+            raise A43SettingConfirmationError("設定値または確認時状態が不足しています。")
+        expected_codes = ((WATER_CUP_ML_CODE,) if feature == "water" else
+                          tuple(item[0] for item in HEALTH_THRESHOLD_FIELDS.values()))
+        try:
+            _validate_setting_state(payload["expected_state"], expected_codes)
+        except FacilityOperationError as exc:
+            raise A43SettingConfirmationError("確認時の設定状態または変更履歴が不正です。") from exc
+        if feature == "water":
+            if set(payload["values"]) != {"milliliters"}:
+                raise A43SettingConfirmationError("水分設定の確認内容が不正です。")
+            value = payload["values"]["milliliters"]
+            if isinstance(value, bool) or not str(value).isdigit() or not 1 <= int(value) <= 1000:
+                raise A43SettingConfirmationError("水分設定値が範囲外です。")
+            payload = {"values": {"milliliters": str(int(value))}, "expected_state": payload["expected_state"]}
+        else:
+            if set(payload["values"]) != set(HEALTH_THRESHOLD_FIELDS):
+                raise A43SettingConfirmationError("健康基準値9項目がそろっていません。")
+    elif feature == "bath_slots":
+        slot_fields = {"overall_start", "overall_end", "break_enabled", "break_start", "break_end", "standard_minutes"}
+        if set(payload) != {"values", "preview_token"} or not isinstance(payload["values"], dict):
+            raise A43SettingConfirmationError("入浴枠設定の確認内容が不正です。")
+        if set(payload["values"]) != slot_fields or not isinstance(payload["preview_token"], str) or not payload["preview_token"]:
+            raise A43SettingConfirmationError("入浴枠の生成条件または署名付きプレビューが不足しています。")
+    else:
+        raise A43SettingConfirmationError("確認対象の設定機能が無効です。")
+    try:
+        encoded = json.dumps(payload, cls=DjangoJSONEncoder, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        normalized = json.loads(encoded)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise A43SettingConfirmationError("確認内容を安全なJSON形式に変換できません。") from exc
+    if login_session_key in encoded:
+        raise A43SettingConfirmationError("確認内容にログインセッション情報を含められません。")
+    return normalized, hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _a43_confirmation_advisory_lock(actor_id, session_binding, feature):
+    if connection.vendor != "postgresql":
+        raise A43SettingConfirmationError("確認情報の排他制御を利用できません。")
+    message = f"a43-confirmation-lock-v1:{actor_id}:{session_binding}:{feature}".encode("ascii")
+    digest = hmac.new(str(settings.SECRET_KEY).encode("utf-8"), message, hashlib.sha256).digest()
+    lock_key = int.from_bytes(digest[:4], "big", signed=True)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s, %s)",
+            [_A43_CONFIRMATION_ADVISORY_NAMESPACE, lock_key],
+        )
+
+
+def delete_expired_a43_setting_confirmations(*, limit=_A43_CONFIRMATION_CLEANUP_BATCH):
+    """Delete a bounded batch of expired A43 confirmation rows only."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= _A43_CONFIRMATION_CLEANUP_BATCH:
+        raise A43SettingConfirmationError("期限切れ情報の削除件数が許容範囲外です。")
+    if connection.vendor != "postgresql":
+        raise A43SettingConfirmationError("確認情報の期限切れ削除を利用できません。")
+    now = timezone.now()
+    with transaction.atomic():
+        rows = list(
+            A43SettingConfirmation.objects.select_for_update(skip_locked=True)
+            .filter(expires_at__lte=now).order_by("expires_at", "id")[:limit]
+        )
+        deleted = 0
+        for row in rows:
+            if row.expires_at <= timezone.now():
+                row.delete()
+                deleted += 1
+    return deleted
+
+
+def issue_a43_setting_confirmation(request, feature, payload):
+    """Issue or replace a short-lived, server-only A43 confirmation record."""
+    actor, _login_session_key, binding = _a43_setting_context(request, feature)
+    delete_expired_a43_setting_confirmations()
+    normalized, payload_digest = _a43_confirmation_payload(feature, payload, request.session.session_key)
+    now = timezone.now()
+    expires_at = now + timedelta(seconds=_A43_CONFIRMATION_FEATURE_TTLS[feature])
+    confirmation_id = uuid.uuid4()
+    token = signing.dumps({
+        "confirmation_id": str(confirmation_id),
+        "actor_id": actor.pk,
+        "session_binding": binding,
+        "feature": feature,
+        "payload_digest": payload_digest,
+    }, salt=_A43_CONFIRMATION_SIGNING_SALT)
+    record_payload = {
+        "confirmation_id": str(confirmation_id),
+        "feature": feature,
+        "payload": normalized,
+        "payload_digest": payload_digest,
+    }
+    with transaction.atomic():
+        _a43_confirmation_advisory_lock(actor.pk, binding, feature)
+        actor, _login_session_key, current_binding = _a43_setting_context(request, feature)
+        if not hmac.compare_digest(binding, current_binding):
+            raise A43SettingConfirmationError("ログインセッションが変更されました。再確認してください。")
+        A43SettingConfirmation.objects.select_for_update().filter(
+            actor=actor, session_binding=binding, feature=feature,
+        ).delete()
+        A43SettingConfirmation.objects.create(
+            actor=actor,
+            session_binding=binding,
+            feature=feature,
+            payload=record_payload,
+            issued_at=now,
+            expires_at=expires_at,
+        )
+    return {
+        "confirmation_id": str(confirmation_id),
+        "token": token,
+        "expires_at": expires_at,
+        "payload": normalized,
+    }
+
+
+def _a43_load_confirmation_locked(request, feature, token):
+    actor, _login_session_key, binding = _a43_setting_context(request, feature)
+    if not isinstance(token, str) or not token:
+        raise A43SettingConfirmationError("確認情報がありません。再度プレビューしてください。")
+    try:
+        signed = signing.loads(token, salt=_A43_CONFIRMATION_SIGNING_SALT,
+                               max_age=_A43_CONFIRMATION_FEATURE_TTLS[feature])
+    except (signing.BadSignature, signing.SignatureExpired) as exc:
+        raise A43SettingConfirmationError("確認情報が無効または期限切れです。再度プレビューしてください。") from exc
+    if (not isinstance(signed, dict) or signed.get("actor_id") != actor.pk
+            or signed.get("feature") != feature
+            or not isinstance(signed.get("session_binding"), str)
+            or not hmac.compare_digest(signed["session_binding"], binding)):
+        raise A43SettingConfirmationError("確認情報が現在の操作者・セッション・機能と一致しません。")
+    row = A43SettingConfirmation.objects.select_for_update().filter(
+        actor=actor, session_binding=binding, feature=feature, expires_at__gt=timezone.now(),
+    ).first()
+    if row is None:
+        raise A43SettingConfirmationError("確認情報が見つからないか、期限切れです。")
+    payload = row.payload
+    if not isinstance(payload, dict) or payload.get("feature") != feature:
+        raise A43SettingConfirmationError("保存された確認内容の形式が不正です。")
+    confirmation_id = payload.get("confirmation_id")
+    if (not isinstance(confirmation_id, str)
+            or signed.get("confirmation_id") != confirmation_id
+            or signed.get("payload_digest") != payload.get("payload_digest")):
+        raise A43SettingConfirmationError("確認情報が現在の内容と一致しません。")
+    data = payload.get("payload")
+    normalized, digest = _a43_confirmation_payload(feature, data, request.session.session_key)
+    if not hmac.compare_digest(digest, str(payload.get("payload_digest", ""))):
+        raise A43SettingConfirmationError("確認内容の署名照合に失敗しました。")
+    return row, normalized
+
+
+def get_a43_setting_confirmation(request, feature, token):
+    """Read and validate a confirmation without consuming or extending it."""
+    actor, _login_session_key, binding = _a43_setting_context(request, feature)
+    with transaction.atomic():
+        _a43_confirmation_advisory_lock(actor.pk, binding, feature)
+        _row, payload = _a43_load_confirmation_locked(request, feature, token)
+        return payload
+
+
+def consume_a43_setting_confirmation(request, feature, token, *, confirmed):
+    """Consume once in its own committed transaction before a business save."""
+    if connection.in_atomic_block:
+        raise A43SettingConfirmationError("確認情報は独立トランザクションで消費する必要があります。")
+    actor, _login_session_key, binding = _a43_setting_context(request, feature)
+    with transaction.atomic():
+        _a43_confirmation_advisory_lock(actor.pk, binding, feature)
+        row, payload = _a43_load_confirmation_locked(request, feature, token)
+        if not confirmed:
+            raise A43SettingConfirmationUnchecked("確定前の確認チェックが必要です。")
+        row.delete()
+    return payload
+
+
+def cancel_a43_setting_confirmation(request, feature, token):
+    """Cancel only the currently stored confirmation matching this token."""
+    actor, _login_session_key, binding = _a43_setting_context(request, feature)
+    with transaction.atomic():
+        _a43_confirmation_advisory_lock(actor.pk, binding, feature)
+        try:
+            row, _payload = _a43_load_confirmation_locked(request, feature, token)
+        except A43SettingConfirmationError:
+            return False
+        row.delete()
+    return True
+
+
 @require_http_methods(["GET", "POST"])
 def water_cup_setting(request):
     setting = SystemSetting.objects.filter(setting_code=WATER_CUP_ML_CODE, is_active=True).first()
     health_values = health_threshold_settings()
     health_form = HealthThresholdForm(initial=health_values)
     confirmation = None
-
     def canonical_health_values(values):
         return {
             key: ("" if value in (None, "") else format(value, "f") if hasattr(value, "as_tuple") else str(value))
             for key, value in values.items()
         }
 
-    def confirm_payload(action, before, after):
-        return signing.dumps({
-            "actor_id": request.user.pk, "action": action,
-            "before": before, "after": after,
-        }, salt="core.water-cup-setting-confirmation")
-
-    def confirmation_is_current(token, action, before, after):
-        try:
-            payload = signing.loads(
-                token, salt="core.water-cup-setting-confirmation", max_age=900,
-            )
-        except signing.BadSignature:
-            return False
-        return payload == {
-            "actor_id": request.user.pk, "action": action,
-            "before": before, "after": after,
-        }
-
-    def build_confirmation(action, before, after, raw_fields):
-        return {
-            "action": action,
-            "token": confirm_payload(action, before, after),
-            "rows": [
-                {"label": "水分1杯の標準換算量（mL）",
-                 "before": before or "未設定", "after": after}
-            ] if action == "water" else [
-                {"label": health_form.fields[key].label, "before": before[key] or "未設定",
-                 "after": after[key] or "未設定"}
-                for key in health_values
-            ],
-            "fields": raw_fields,
-        }
-
     if request.method == "GET":
         _require_screen_permission(request, "BATH_RECORD_SETTING", "view")
+        mark_a43_session_activity(request)
         form = WaterCupSettingForm(initial={"milliliters": setting.setting_value} if setting else None)
         return render(request, "core/water_cup_setting.html", {
             "form": form, "setting": setting, "health_form": health_form,
@@ -3580,52 +3782,162 @@ def water_cup_setting(request):
         })
     if not _can(request, "BATH_RECORD_SETTING", "manage"):
         raise PermissionDenied("この操作を実行する権限がありません。")
-    if request.POST.get("setting_action") == "health":
+    action = request.POST.get("setting_action", "")
+    step = request.POST.get("setting_step", request.POST.get("confirmation_step", "preview"))
+    form = WaterCupSettingForm(initial={"milliliters": setting.setting_value} if setting else None)
+    health_form = HealthThresholdForm(initial=health_values)
+
+    if action in {"cancel", "edit"}:
+        feature = request.POST.get("confirmation_feature", "")
+        if feature not in {"water", "health"}:
+            raise PermissionDenied("中止対象の設定機能が不正です。")
+        target_form = WaterCupSettingForm(request.POST) if feature == "water" else HealthThresholdForm(request.POST)
+        try:
+            canceled = cancel_a43_setting_confirmation(
+                request, feature, request.POST.get("confirmation_token", ""),
+            )
+            if not canceled:
+                target_form.add_error(None, "確認内容は既に更新または失効しています。")
+        except A43SettingConfirmationError as exc:
+            target_form.add_error(None, str(exc))
+        else:
+            if canceled:
+                mark_a43_session_activity(request)
+        if feature == "water":
+            form = target_form
+        else:
+            health_form = target_form
+    elif action == "health":
         health_form = HealthThresholdForm(request.POST)
         if health_form.is_valid():
             after = canonical_health_values({
                 key: health_form.cleaned_data[key] for key in health_values
             })
-            before = canonical_health_values(health_values)
-            step = request.POST.get("confirmation_step")
             if step == "confirm":
-                if (not confirmation_is_current(request.POST.get("confirmation_token", ""), "health", before, after)):
-                    health_form.add_error(None, "設定値がプレビュー後に変更されたか、確認情報が無効です。もう一度確認してください。")
-                else:
-                    try:
-                        save_health_thresholds(request, {
-                            key: health_form.cleaned_data[key] for key in health_values
-                        })
+                token = request.POST.get("confirmation_token", "")
+                try:
+                    check_form = A43ConfirmationCheckForm(request.POST)
+                    stored = get_a43_setting_confirmation(request, "health", token)
+                    if stored["values"] != after:
+                        raise A43SettingConfirmationError("提出された健康基準値が確認内容と一致しません。")
+                    if not (check_form.is_valid() and check_form.cleaned_data["confirm_change"]):
+                        rows = []
+                        for key, (code, _label, _unit, _kind) in HEALTH_THRESHOLD_FIELDS.items():
+                            row = stored["expected_state"]["settings"][code]
+                            before = row["setting_value"] if row["exists"] and row["is_active"] else ""
+                            rows.append({"label": health_form.fields[key].label,
+                                         "before": before or "未設定",
+                                         "after": stored["values"][key] or "未設定"})
+                        confirmation = {"action": "health", "token": token, "rows": rows,
+                                        "fields": [{"name": key, "value": value}
+                                                   for key, value in stored["values"].items()]}
+                        health_form.add_error(None, "確定前の確認チェックを選択してください。")
+                    else:
+                        payload = consume_a43_setting_confirmation(request, "health", token, confirmed=True)
+                        if payload != stored or payload["values"] != after:
+                            raise A43SettingConfirmationError("確認内容が取得後に更新されました。再度確認してください。")
+                        save_health_thresholds(
+                            request, payload["values"], expected_state=payload["expected_state"],
+                        )
+                        mark_a43_session_activity(request)
                         return redirect("water-cup-setting")
-                    except FacilityOperationError as exc:
-                        health_form.add_error(None, str(exc))
+                except (A43SettingConfirmationError, FacilityOperationError) as exc:
+                    health_form.add_error(None, f"{exc} 入力内容を確認して再度プレビューしてください。")
+                    health_values = health_threshold_settings()
+                    setting = SystemSetting.objects.filter(setting_code=WATER_CUP_ML_CODE, is_active=True).first()
+                except Exception:
+                    health_form.add_error(None, "設定を確定できませんでした。確認情報は使用済みです。入力を保持しました。")
+                    health_values = health_threshold_settings()
+                    setting = SystemSetting.objects.filter(setting_code=WATER_CUP_ML_CODE, is_active=True).first()
+            elif step == "preview":
+                try:
+                    state = health_threshold_setting_state()
+                    before = {
+                        field: (row["setting_value"] if row["exists"] and row["is_active"] else "")
+                        for field, (code, _name, _unit, _kind) in HEALTH_THRESHOLD_FIELDS.items()
+                        for row in (state["settings"][code],)
+                    }
+                    rows = [
+                        {"label": health_form.fields[key].label,
+                         "before": before[key] or "未設定", "after": after[key] or "未設定"}
+                        for key in health_values
+                    ]
+                    fields = [{"name": key, "value": after[key]} for key in health_values]
+                    payload = issue_a43_setting_confirmation(
+                        request, "health", {"values": after, "expected_state": state},
+                    )
+                    mark_a43_session_activity(request)
+                    confirmation = {"action": "health", "token": payload["token"],
+                                    "rows": rows, "fields": fields}
+                except (A43SettingConfirmationError, FacilityOperationError) as exc:
+                    health_form.add_error(None, str(exc))
             else:
-                raw_fields = [
-                    {"name": key, "value": after[key]}
-                    for key in health_values
-                ]
-                confirmation = build_confirmation("health", before, after, raw_fields)
+                health_form.add_error(None, "操作内容を確認してください。")
         form = WaterCupSettingForm(initial={"milliliters": setting.setting_value} if setting else None)
-    else:
+    elif action == "water":
         form = WaterCupSettingForm(request.POST)
         if form.is_valid():
             after = str(form.cleaned_data["milliliters"])
-            before = setting.setting_value if setting else ""
-            step = request.POST.get("confirmation_step")
             if step == "confirm":
-                if not confirmation_is_current(request.POST.get("confirmation_token", ""), "water", before, after):
-                    form.add_error(None, "設定値がプレビュー後に変更されたか、確認情報が無効です。もう一度確認してください。")
-                else:
-                    try:
-                        save_water_cup_ml(request, after)
+                token = request.POST.get("confirmation_token", "")
+                try:
+                    check_form = A43ConfirmationCheckForm(request.POST)
+                    stored = get_a43_setting_confirmation(request, "water", token)
+                    if stored["values"] != {"milliliters": after}:
+                        raise A43SettingConfirmationError("提出された水分換算量が確認内容と一致しません。")
+                    if not (check_form.is_valid() and check_form.cleaned_data["confirm_change"]):
+                        row = stored["expected_state"]["settings"][WATER_CUP_ML_CODE]
+                        before = row["setting_value"] if row["exists"] and row["is_active"] else ""
+                        confirmation = {
+                            "action": "water", "token": token,
+                            "rows": [{"label": "水分1杯の標準換算量（mL）",
+                                      "before": before or "未設定",
+                                      "after": stored["values"]["milliliters"]}],
+                            "fields": [{"name": "milliliters", "value": stored["values"]["milliliters"]}],
+                        }
+                        form.add_error(None, "確定前の確認チェックを選択してください。")
+                    else:
+                        payload = consume_a43_setting_confirmation(request, "water", token, confirmed=True)
+                        if payload != stored or payload["values"] != {"milliliters": after}:
+                            raise A43SettingConfirmationError("確認内容が取得後に更新されました。再度確認してください。")
+                        save_water_cup_ml(
+                            request, payload["values"]["milliliters"],
+                            expected_state=payload["expected_state"],
+                        )
+                        mark_a43_session_activity(request)
                         return redirect("water-cup-setting")
-                    except FacilityOperationError as exc:
-                        form.add_error(None, str(exc))
+                except (A43SettingConfirmationError, FacilityOperationError) as exc:
+                    form.add_error(None, f"{exc} 最新の設定を確認して再度プレビューしてください。")
+                    setting = SystemSetting.objects.filter(setting_code=WATER_CUP_ML_CODE, is_active=True).first()
+                    health_values = health_threshold_settings()
+                except Exception:
+                    form.add_error(None, "設定を確定できませんでした。確認情報は使用済みです。入力を保持しました。")
+                    setting = SystemSetting.objects.filter(setting_code=WATER_CUP_ML_CODE, is_active=True).first()
+                    health_values = health_threshold_settings()
+            elif step == "preview":
+                try:
+                    state = water_cup_setting_state()
+                    row = state["settings"][WATER_CUP_ML_CODE]
+                    before = row["setting_value"] if row["exists"] and row["is_active"] else ""
+                    presentation = {
+                        "rows": [{"label": "水分1杯の標準換算量（mL）",
+                                  "before": before or "未設定", "after": after}],
+                        "fields": [{"name": "milliliters", "value": after}],
+                    }
+                    payload = issue_a43_setting_confirmation(
+                        request, "water", {"values": {"milliliters": after}, "expected_state": state},
+                    )
+                    mark_a43_session_activity(request)
+                    confirmation = {"action": "water", "token": payload["token"],
+                                    **presentation}
+                except A43SettingConfirmationError as exc:
+                    form.add_error(None, str(exc))
             else:
-                confirmation = build_confirmation(
-                    "water", before, after,
-                    [{"name": "milliliters", "value": after}],
-                )
+                form.add_error(None, "操作内容を確認してください。")
+        health_form = HealthThresholdForm(initial=health_values)
+    else:
+        form = WaterCupSettingForm(request.POST)
+        health_form.add_error(None, "操作内容を確認してください。")
     return render(request, "core/water_cup_setting.html", {
         "form": form, "setting": setting, "health_form": health_form,
         "health_values": health_values, "can_manage_settings": True,
@@ -3641,6 +3953,7 @@ def bath_slot_settings(request):
     can_manage = _can(request, "BATH_SLOT_SETTING", "manage")
     if request.method == "GET":
         _require_screen_permission(request, "BATH_SLOT_SETTING", "view")
+        mark_a43_session_activity(request)
         current = current_bath_slot_values()
         form = BathSlotSettingForm(initial=current or None)
         return render(request, "core/bath_slot_settings.html", {
@@ -3655,26 +3968,56 @@ def bath_slot_settings(request):
     action = request.POST.get("action")
     preview_token = ""
     preview_slots = None
-    if form.is_valid():
-        values = {key: form.cleaned_data[key] for key in form.fields}
-        try:
+    try:
+        if action == "cancel":
+            preview_token = request.POST.get("preview_token", "")
+            if not cancel_a43_setting_confirmation(request, "bath_slots", preview_token):
+                form.add_error(None, "プレビューは既に更新または失効しています。")
+            else:
+                mark_a43_session_activity(request)
+        elif action in {"preview", "save"} and form.is_valid():
+            values = {key: form.cleaned_data[key] for key in form.fields}
+            normalized, generated_slots = normalize_bath_slot_values(values)
             if action == "preview":
-                _normalized, preview_slots, preview_token = create_bath_slot_preview(
+                normalized, preview_slots, internal_preview_token = create_bath_slot_preview(
                     actor_id=request.user.pk, values=values,
                 )
-            elif action == "save":
-                confirm_bath_slot_settings(request, values, request.POST.get("preview_token", ""))
-                return redirect(f"{reverse('bath-slot-settings')}?saved=1")
+                issued = issue_a43_setting_confirmation(
+                    request, "bath_slots",
+                    {"values": normalized, "preview_token": internal_preview_token},
+                )
+                preview_token = issued["token"]
+                mark_a43_session_activity(request)
             else:
-                form.add_error(None, "操作内容を確認してください。")
-        except BathSlotOperationError as exc:
-            form.add_error(None, str(exc))
-        except Exception:
-            form.add_error(None, "設定を保存できませんでした。変更は確定していません。")
-    else:
-        # Every POST, including invalid values, is subject to server-side manage permission.
-        if not can_manage:
-            raise PermissionDenied("入浴枠設定の管理権限がありません。")
+                preview_token = request.POST.get("preview_token", "")
+                check_form = A43ConfirmationCheckForm(request.POST)
+                stored = get_a43_setting_confirmation(request, "bath_slots", preview_token)
+                if stored["values"] != normalized:
+                    raise A43SettingConfirmationError("提出された入浴枠条件がプレビュー内容と一致しません。")
+                if not (check_form.is_valid() and check_form.cleaned_data["confirm_change"]):
+                    preview_slots = generated_slots
+                    form.add_error(None, "確定前の確認チェックを選択してください。")
+                else:
+                    consumed = consume_a43_setting_confirmation(
+                        request, "bath_slots", preview_token, confirmed=True,
+                    )
+                    if consumed != stored:
+                        raise A43SettingConfirmationError("確認内容が取得後に更新されました。再度プレビューしてください。")
+                    confirm_bath_slot_settings(
+                        request, consumed["values"], consumed["preview_token"],
+                    )
+                    mark_a43_session_activity(request)
+                    return redirect(f"{reverse('bath-slot-settings')}?saved=1")
+        else:
+            form.add_error(None, "操作内容を確認してください。")
+    except (A43SettingConfirmationError, BathSlotOperationError) as exc:
+        form.add_error(None, f"{exc} 入力内容を確認して再度プレビューしてください。")
+        preview_token = ""
+        preview_slots = None
+    except Exception:
+        form.add_error(None, "設定を保存できませんでした。変更は確定していません。もう一度プレビューしてください。")
+        preview_token = ""
+        preview_slots = None
     return render(request, "core/bath_slot_settings.html", {
         "form": form, "active_slots": active_slots(), "current": current_bath_slot_values(),
         "can_manage": can_manage, "preview_slots": preview_slots, "preview_token": preview_token,
