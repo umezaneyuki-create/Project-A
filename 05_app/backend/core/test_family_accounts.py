@@ -618,3 +618,223 @@ class FamilyAccountViewPermissionTests(FamilyAccountBaseTests):
         request.user = self.actor
         with self.assertRaises(PermissionDenied):
             family_account_detail(request, account_id=account.pk)
+
+
+@override_settings(
+    AUTHENTICATION_BACKENDS=['core.test_family_accounts.FamilySessionTestBackend'],
+    EMAIL_HOST='smtp.example.test', DEFAULT_FROM_EMAIL='no-reply@example.test', EMAIL_USE_TLS=True,
+    PROJECT_A_LOGIN_URL='https://example.test/login/', PROJECT_A_SUPPORT_CONTACT='support@example.test',
+)
+class FamilyAccountDetailSecurityTests(FamilyAccountBaseTests):
+    def setUp(self):
+        super().setUp()
+        from django.test import Client
+        self.facility = self.make_facility_user(start_date=timezone.localdate() - timedelta(days=20), end_date=timezone.localdate() - timedelta(days=1))
+        self.account = self.make_account(self.facility, phone='090-1234-5678')
+        self.path = f'/staff/family-accounts/{self.account.pk}/'
+        self.client = Client(enforce_csrf_checks=True)
+        self.client.force_login(self.actor, backend='core.test_family_accounts.FamilySessionTestBackend')
+        self.client.get(self.path)
+        self.csrf = self.client.cookies['csrftoken'].value
+        self.evidence_data = dict(section='credential', credential_action='issue', verification_method='独立照合', verification_result='一致', recipient_category='家族', recipient_authority_result='確認済み', identity_confirmation_reference='記録', maintenance_record_reference='記録', facility_approval_reference='記録', operator_reference='記録', reason='検証', confirm_change='on')
+
+    def permissions(self, view, manage):
+        FunctionPermission.objects.filter(permission_role=self.manager_role, business_function='FAMILY_ACCOUNT').update(view_permission='ALLOW' if view else 'DENY', manage_permission='ALLOW' if manage else 'DENY')
+
+    def post(self, path, data):
+        return self.client.post(path, data, HTTP_X_CSRFTOKEN=self.csrf)
+
+    def test_permission_before_target_and_invalid_sections(self):
+        missing = '/staff/family-accounts/999999999/'
+        for view, manage in ((True, True), (True, False), (False, True), (False, False)):
+            self.permissions(view, manage)
+            self.assertEqual(self.client.get(self.path).status_code, 200 if view else 403)
+            self.assertEqual(self.client.get(missing).status_code, 404 if view else 403)
+            for section in (None, '', 'unknown'):
+                data = {} if section is None else {'section': section}
+                for path in (self.path, missing):
+                    self.assertEqual(self.post(path, data).status_code, 400 if manage else 403)
+            if not manage:
+                for path in (self.path, missing):
+                    self.assertEqual(self.post(path, self.evidence_data).status_code, 403)
+                    self.assertEqual(self.post(path, {'section': 'status', 'action': 'stop', 'confirm_change': 'on'}).status_code, 403)
+        self.assertEqual(self.client.post(self.path, {'section': 'status'}).status_code, 403)
+
+    @patch('core.services.credential_issuance.send_mail')
+    def test_manage_without_view_uniform_failure_and_no_unauthorized_effects(self, send_mail):
+        self.permissions(False, True)
+        before = (self.account.password, self.account.credential_status, self.account.account_status, OperationHistory.objects.count())
+        responses = [self.post('/staff/family-accounts/999999999/', self.evidence_data),
+                     self.post(self.path, {'section': 'credential'}),
+                     self.post(self.path, {'section': 'status', 'action': 'reactivate', 'reason': '検証', 'confirm_change': 'on'})]
+        self.assertTrue(all(r.status_code == 400 for r in responses))
+        self.assertEqual(responses[0].content, responses[1].content)
+        self.assertEqual(responses[1].content, responses[2].content)
+        for response in responses:
+            self.assertEqual(response['Cache-Control'], 'no-store, private')
+            self.assertNotContains(response, self.account.login_identifier, status_code=400)
+            self.assertNotContains(response, self.account.full_name, status_code=400)
+            self.assertNotContains(response, self.facility.contact_email, status_code=400)
+            self.assertNotContains(response, 'recipient_category', status_code=400)
+        self.account.refresh_from_db()
+        self.assertEqual(before, (self.account.password, self.account.credential_status, self.account.account_status, OperationHistory.objects.count()))
+        send_mail.assert_not_called()
+
+    @patch('core.services.credential_issuance.send_mail', return_value=1)
+    def test_manage_without_view_success_issue_reissue_revoke_and_status(self, send_mail):
+        self.permissions(False, True)
+        for action, expected in [('issue', SystemUser.CredentialStatus.TEMPORARY), ('reissue', SystemUser.CredentialStatus.TEMPORARY), ('revoke', SystemUser.CredentialStatus.REVOKED)]:
+            response = self.post(self.path, {**self.evidence_data, 'credential_action': action})
+            self.assertEqual(response.status_code, 200)
+            self.assertContains(response, '操作が完了しました')
+            self.assertNotContains(response, self.account.login_identifier)
+            self.assertNotIn('Location', response)
+            self.assertEqual(response['Cache-Control'], 'no-store, private')
+            self.account.refresh_from_db()
+            self.assertEqual(self.account.credential_status, expected)
+        self.assertEqual(send_mail.call_count, 2)
+        self.assertEqual(send_mail.call_args.kwargs['recipient_list'], [self.facility.contact_email])
+        self.assertEqual(OperationHistory.objects.filter(target_entity='No.1', target_record_id=str(self.account.pk)).count(), 5)
+        for action, expected in [('stop', SystemUser.AccountStatus.DISABLED), ('reactivate', SystemUser.AccountStatus.ENABLED)]:
+            response = self.post(self.path, {'section':'status', 'action':action, 'reason':'検証', 'confirm_change':'on'})
+            self.assertEqual(response.status_code, 200)
+            self.account.refresh_from_db()
+            self.assertEqual(self.account.account_status, expected)
+        self.assertTrue(self.account.auto_disable_exempt)
+        self.assertEqual(OperationHistory.objects.filter(target_entity='No.1', target_record_id=str(self.account.pk)).count(), 7)
+        self.assertEqual(self.client.get(self.path).status_code, 403)
+
+    @patch('core.services.credential_issuance.send_mail', side_effect=TimeoutError('unknown'))
+    def test_manage_without_view_send_failure_and_target_variants_are_uniform(self, send_mail):
+        self.permissions(False, True)
+        baseline = self.post('/staff/family-accounts/999999999/', self.evidence_data)
+        invalid = self.post(self.path, {'section':'credential'})
+        failed = self.post(self.path, self.evidence_data)
+        self.account.refresh_from_db()
+        self.assertEqual(self.account.credential_status, SystemUser.CredentialStatus.REVOKED)
+        self.assertEqual(send_mail.call_count, 1)
+        self.assertEqual(baseline.status_code, 400)
+        self.assertEqual(baseline.content, invalid.content)
+        self.assertEqual(baseline.content, failed.content)
+        self.assertNotContains(failed, self.account.login_identifier, status_code=400)
+        person = self.make_account(self.make_facility_user(), account_type=SystemUser.AccountType.PERSON)
+        person_response = self.post(f'/staff/family-accounts/{person.pk}/', {'section':'credential'})
+        self.assertEqual(person_response.content, baseline.content)
+        self.account.refresh_from_db()
+        revoked_response = self.post(self.path, {'section':'credential'})
+        self.assertEqual(revoked_response.content, baseline.content)
+
+    @patch('core.services.credential_issuance.send_mail', return_value=1)
+    def test_view_and_manage_normal_operations_preserve_detail_and_redirect(self, send_mail):
+        self.permissions(True, True)
+        self.assertEqual(self.client.get(self.path).status_code, 200)
+        for action in ('issue', 'reissue', 'revoke'):
+            response = self.post(self.path, {**self.evidence_data, 'credential_action':action})
+            self.assertEqual(response.status_code, 302)
+            self.assertTrue(response['Location'].endswith('?credential=updated'))
+        self.assertEqual(send_mail.call_count, 2)
+        for action in ('stop', 'reactivate'):
+            response = self.post(self.path, {'section':'status', 'action':action, 'reason':'検証', 'confirm_change':'on'})
+            self.assertEqual(response.status_code, 302)
+            self.assertTrue(response['Location'].endswith('?status=updated'))
+        self.account.refresh_from_db()
+        self.assertTrue(self.account.auto_disable_exempt)
+        self.assertEqual(OperationHistory.objects.filter(target_entity='No.1', target_record_id=str(self.account.pk)).count(), 7)
+        error = self.post(self.path, {'section':'status'})
+        self.assertEqual(error.status_code, 200)
+        self.assertContains(error, '家族・本人アカウント詳細')
+
+    def test_permissions_are_rechecked_after_operation(self):
+        def lose_view(*args, **kwargs):
+            self.permissions(False, True)
+        with patch('core.views.change_family_account_status', side_effect=lose_view):
+            response = self.post(self.path, {'section':'status', 'action':'stop', 'confirm_change':'on'})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, '操作が完了しました')
+        self.assertNotContains(response, self.account.login_identifier)
+        self.permissions(True, True)
+        def lose_manage(*args, **kwargs):
+            self.permissions(True, False)
+        with patch('core.views.change_family_account_status', side_effect=lose_manage):
+            response = self.post(self.path, {'section':'status', 'action':'stop', 'confirm_change':'on'})
+        self.assertEqual(response.status_code, 403)
+
+@override_settings(AUTHENTICATION_BACKENDS=['core.test_family_accounts.FamilySessionTestBackend'])
+class A46ListExperienceTests(FamilyAccountBaseTests):
+    def setUp(self):
+        super().setUp()
+        from django.test import Client
+        today = timezone.localdate()
+        self.before = self.make_facility_user(name='前田', start_date=today + timedelta(days=2))
+        self.active = self.make_facility_user(name='青木', start_date=today - timedelta(days=30))
+        self.paused = self.make_facility_user(name='休止', start_date=today - timedelta(days=30), suspension_start_date=today - timedelta(days=2))
+        self.ended = self.make_facility_user(name='終了', start_date=today - timedelta(days=60), end_date=today - timedelta(days=10))
+        for item, kana in ((self.before, 'マエダ'), (self.active, 'アオキ'), (self.paused, 'キュウシ'), (self.ended, 'シュウリョウ')):
+            item.name_kana = kana
+            item.save(update_fields=['name_kana'])
+        self.family = self.make_account(self.active, full_name='家族利用者')
+        self.person = self.make_account(self.ended, account_type=SystemUser.AccountType.PERSON, account_status=SystemUser.AccountStatus.ENABLED, auto_disable_setting=SystemUser.AutoDisableSetting.ON, auto_disable_grace_days=1)
+        self.client = Client()
+        self.client.force_login(self.actor, backend='core.test_family_accounts.FamilySessionTestBackend')
+        self.path = '/staff/family-accounts/'
+
+    def ids(self, params=None):
+        response = self.client.get(self.path, params or {})
+        self.assertEqual(response.status_code, 200)
+        return [row['facility_user'].pk for row in response.context['rows']]
+
+    def test_initial_three_states_ignore_unrelated_parameters_and_no_writes(self):
+        before = (SystemUser.objects.count(), OperationHistory.objects.count())
+        self.assertEqual(self.ids(), [self.active.pk, self.paused.pk, self.before.pk])
+        self.assertEqual(self.ids({'utm_source':'test'}), self.ids())
+        self.assertEqual(before, (SystemUser.objects.count(), OperationHistory.objects.count()))
+        response = self.client.get(self.path)
+        self.assertContains(response, '未登録')
+        self.assertContains(response, '施設利用者氏名・カナ')
+        self.assertContains(response, '期限停止')
+        self.assertNotContains(response, '認証状態')
+
+    def test_individual_name_status_and_registration_filters(self):
+        self.assertEqual(self.ids({'facility_name':'青'}), [self.active.pk])
+        self.assertEqual(self.ids({'facility_kana':'マエ'}), [self.before.pk])
+        self.assertEqual(self.ids({'account_name':'家族'}), [self.active.pk])
+        self.assertEqual(self.ids({'statuses':['利用終了']}), [self.ended.pk])
+        self.assertEqual(self.ids({'registration':'unregistered'}), [self.paused.pk, self.before.pk])
+        self.assertEqual(self.ids({'registration':'registered'}), [self.active.pk])
+        self.assertEqual(self.ids({'search_submitted':'1'}), [])
+
+    def test_combined_or_and_deadline_sort_and_no_match(self):
+        self.assertEqual(self.ids({'statuses':['利用中','利用終了'], 'account_types':['家族','本人']}), [self.active.pk, self.ended.pk])
+        self.assertEqual(self.ids({'statuses':['利用中','利用終了'], 'account_types':['本人'], 'account_states':['有効'], 'deadline_only':'on'}), [self.ended.pk])
+        self.assertEqual(self.ids({'account_types':['本人']}), [])
+        self.assertEqual(self.ids({'account_states':['無効']}), [])
+        self.assertEqual(self.ids({'kana_order':'desc'}), [self.before.pk, self.paused.pk, self.active.pk])
+        self.assertEqual(self.ids({'facility_name':'存在しない'}), [])
+        self.assertContains(self.client.get(self.path, {'facility_name':'存在しない'}), '該当する利用者はいません')
+
+    def test_invalid_filter_fails_closed_and_registration_link_respects_status(self):
+        self.assertEqual(self.ids({'statuses':['不正']}), [])
+        self.assertEqual(self.ids({'kana_order':'invalid'}), [])
+        response = self.client.get(self.path, {'statuses':['利用終了']})
+        self.assertContains(response, '期限により停止')
+        self.assertNotContains(response, '?facility_user_id=%s' % self.ended.pk)
+        self.assertContains(self.client.get(self.path), '全条件解除')
+
+    def test_nine_columns_invalid_selection_and_no1_state_filters(self):
+        from html.parser import HTMLParser
+        class HeaderCounter(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.headers = 0
+            def handle_starttag(self, tag, attrs):
+                if tag == 'th': self.headers += 1
+        parser = HeaderCounter()
+        parser.feed(self.client.get(self.path).content.decode('utf-8'))
+        self.assertEqual(parser.headers, 9)
+        self.family.account_status = SystemUser.AccountStatus.DISABLED
+        self.family.save(update_fields=['account_status'])
+        self.assertEqual(self.ids({'account_states':['無効']}), [self.active.pk])
+        self.assertEqual(self.ids({'registration':'unregistered', 'account_types':['家族']}), [])
+        self.assertEqual(self.ids({'registration':'registered', 'account_states':['有効','無効']}), [self.active.pk])
+        self.assertEqual(self.ids({'account_types':['不正']}), [])
+        self.assertEqual(self.ids({'registration':'invalid'}), [])

@@ -192,8 +192,8 @@ def family_login_state_valid(account, facility_user, *, as_of=None):
     return not deadline_access_stopped(account, facility_user, as_of=as_of)
 
 
-def list_family_account_rows():
-    """Return the small 24-1 directory; the full 9-column/8-filter UI is deferred."""
+def list_family_account_rows(filters=None):
+    """Return one row per facility user, optionally filtered by validated inputs."""
     accounts = {
         account.facility_user_id: account
         for account in SystemUser.objects.filter(
@@ -204,12 +204,34 @@ def list_family_account_rows():
     rows = []
     for facility_user in FacilityUser.objects.order_by("name_kana", "pk"):
         account = accounts.get(facility_user.pk)
+        status = derive_facility_user_status(facility_user)
+        stopped = bool(account and deadline_access_stopped(account, facility_user))
+        if filters is not None:
+            if status not in filters["statuses"]:
+                continue
+            if any(needle and needle.casefold() not in (value or "").casefold() for needle, value in (
+                (filters["facility_name"], facility_user.full_name),
+                (filters["facility_kana"], facility_user.name_kana),
+                (filters["account_name"], account.full_name if account else ""),
+            )):
+                continue
+            registration = filters["registration"]
+            if (registration == "registered" and not account) or (registration == "unregistered" and account):
+                continue
+            if filters["account_types"] and (not account or account.account_type not in filters["account_types"]):
+                continue
+            if filters["account_states"] and (not account or account.account_status not in filters["account_states"]):
+                continue
+            if filters["deadline_only"] and not stopped:
+                continue
         rows.append({
             "facility_user": facility_user,
-            "facility_status": derive_facility_user_status(facility_user),
+            "facility_status": status,
             "account": account,
-            "deadline_stopped": bool(account and deadline_access_stopped(account, facility_user)),
+            "deadline_stopped": stopped,
         })
+    if filters and filters["kana_order"] == "desc":
+        rows.sort(key=lambda row: (row["facility_user"].name_kana, row["facility_user"].pk), reverse=True)
     return rows
 
 

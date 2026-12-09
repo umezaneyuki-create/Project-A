@@ -29,6 +29,7 @@ from django.utils.http import content_disposition_header
 from core.forms import (
     CredentialManagementForm,
     FamilyAccountRegistrationForm,
+    FamilyAccountListForm,
     FamilyAccountStatusForm,
     FamilyCredentialManagementForm,
     ActivityMasterForm,
@@ -4263,8 +4264,15 @@ def facility_user_detail(request, facility_user_id):
 @require_http_methods(["GET"])
 def family_account_list(request):
     _require_screen_permission(request, "FAMILY_ACCOUNT", "view")
+    data = request.GET.copy()
+    if "statuses" not in data and "search_submitted" not in data:
+        data.setlist("statuses", ["利用開始前", "利用中", "休止"])
+    form = FamilyAccountListForm(data)
+    rows = list_family_account_rows(form.cleaned_data) if form.is_valid() else []
     return render(request, "core/family_account_list.html", {
-        "rows": list_family_account_rows(),
+        "rows": rows,
+        "form": form,
+        "result_count": len(rows),
         "can_create": _can(request, "FAMILY_ACCOUNT", "create"),
     })
 
@@ -4293,15 +4301,30 @@ def family_account_new(request):
 
 @require_http_methods(["GET", "POST"])
 def family_account_detail(request, account_id):
-    account = get_object_or_404(
-        SystemUser.objects.select_related("facility_user", "permission_role"),
-        pk=account_id,
-        account_type__in=(SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON),
-    )
+    def result(success):
+        if not _can(request, "FAMILY_ACCOUNT", "manage"):
+            raise PermissionDenied("家族・本人アカウントの管理権限がありません。")
+        response = render(request, "core/family_account_operation_result.html", {"success": success}, status=200 if success else 400)
+        response["Cache-Control"] = "no-store, private"
+        return response
+
+    if request.method == "GET":
+        _require_screen_permission(request, "FAMILY_ACCOUNT", "view")
+    else:
+        _require_screen_permission(request, "FAMILY_ACCOUNT", "manage")
+        if request.POST.get("section") not in {"credential", "status"}:
+            return result(False)
+
     can_view = _can(request, "FAMILY_ACCOUNT", "view")
     can_manage = _can(request, "FAMILY_ACCOUNT", "manage")
-    if request.method == "GET" and not can_view:
-        raise PermissionDenied("家族・本人アカウントの閲覧権限がありません。")
+    account = SystemUser.objects.select_related("facility_user", "permission_role").filter(
+        pk=account_id,
+        account_type__in=(SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON),
+    ).first()
+    if account is None:
+        if request.method == "POST" and not can_view:
+            return result(False)
+        raise Http404("対象アカウントが見つかりません。")
     credential_form = FamilyCredentialManagementForm(initial={
         "credential_action": (
             "issue" if account.credential_status == SystemUser.CredentialStatus.NOT_ISSUED else "reissue"
@@ -4330,6 +4353,10 @@ def family_account_detail(request, account_id):
                             credential_form.to_evidence(),
                             reissue=(action == "reissue"),
                         )
+                    if not _can(request, "FAMILY_ACCOUNT", "manage"):
+                        raise PermissionDenied("家族・本人アカウントの管理権限がありません。")
+                    if not _can(request, "FAMILY_ACCOUNT", "view"):
+                        return result(True)
                     return redirect(f"{reverse('family-account-detail', args=(account.pk,))}?credential=updated")
                 except CredentialOperationError as exc:
                     credential_form.add_error(None, str(exc))
@@ -4345,13 +4372,19 @@ def family_account_detail(request, account_id):
                         action=status_form.cleaned_data["action"],
                         reason=status_form.cleaned_data["reason"],
                     )
+                    if not _can(request, "FAMILY_ACCOUNT", "manage"):
+                        raise PermissionDenied("家族・本人アカウントの管理権限がありません。")
+                    if not _can(request, "FAMILY_ACCOUNT", "view"):
+                        return result(True)
                     return redirect(f"{reverse('family-account-detail', args=(account.pk,))}?status=updated")
                 except FamilyAccountError as exc:
                     status_form.add_error(None, str(exc))
                 except Exception:
                     status_form.add_error(None, "状態とNo.29履歴を一体確定できませんでした。変更は保存されていません。")
-        else:
-            credential_form.add_error(None, "操作区分を確認してください。")
+        if not _can(request, "FAMILY_ACCOUNT", "manage"):
+            raise PermissionDenied("家族・本人アカウントの管理権限がありません。")
+        if not _can(request, "FAMILY_ACCOUNT", "view"):
+            return result(False)
 
     facility_user = FacilityUser.objects.filter(pk=account.facility_user_id).first() if account.facility_user_id else None
     return render(request, "core/family_account_detail.html", {

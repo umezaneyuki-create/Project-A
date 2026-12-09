@@ -18636,6 +18636,16 @@ class FacilityOperationExperienceUITests(TestCase):
 class NonA43SessionCookieContractTests(TestCase):
     """Verify the normal staff and family HTTP session-cookie contract."""
 
+    def _assert_verified_session_data_equal(self, before_data, after_data):
+        from importlib import import_module
+        from django.conf import settings as django_settings
+        from django.core import signing
+
+        store = import_module(django_settings.SESSION_ENGINE).SessionStore()
+        before = signing.loads(before_data, salt=store.key_salt, serializer=store.serializer)
+        after = signing.loads(after_data, salt=store.key_salt, serializer=store.serializer)
+        self.assertTrue(before == after, "Verified session content changed")
+
     def _assert_cookie_and_expiry(self, response, client, expected_db_expiry, expected_cookie_expiry):
         from email.utils import parsedate_to_datetime
         from django.conf import settings as django_settings
@@ -18732,7 +18742,7 @@ class NonA43SessionCookieContractTests(TestCase):
                 refreshed = self._assert_cookie_and_expiry(
                     activity, client, activity_db_expiry, activity_cookie_expiry,
                 )
-                self.assertEqual(refreshed.session_data, before_data)
+                self._assert_verified_session_data_equal(before_data, refreshed.session_data)
                 self.assertGreater(refreshed.expire_date, before_expiry)
                 self.assertEqual(client.session.get("cookie_contract_marker"), "staff-preserved")
 
@@ -18812,6 +18822,6 @@ class NonA43SessionCookieContractTests(TestCase):
                 refreshed = self._assert_cookie_and_expiry(
                     activity, client, activity_db_expiry, activity_cookie_expiry,
                 )
-                self.assertEqual(refreshed.session_data, before_data)
+                self._assert_verified_session_data_equal(before_data, refreshed.session_data)
                 self.assertGreater(refreshed.expire_date, before_expiry)
                 self.assertEqual(client.session.get("cookie_contract_marker"), "family-preserved")

@@ -369,6 +369,19 @@ class StaffRoleAssignmentForm(forms.Form):
         ).order_by("role_name")
 
 
+class FamilyAccountListForm(forms.Form):
+    STATUS_CHOICES = tuple((v, v) for v in ("利用開始前", "利用中", "休止", "利用終了"))
+    facility_name = forms.CharField(label="施設利用者氏名", required=False, max_length=200)
+    facility_kana = forms.CharField(label="施設利用者氏名カナ", required=False, max_length=200)
+    account_name = forms.CharField(label="アカウント使用者氏名", required=False, max_length=200)
+    statuses = forms.MultipleChoiceField(label="利用状態", choices=STATUS_CHOICES, required=False, widget=forms.CheckboxSelectMultiple)
+    registration = forms.ChoiceField(label="登録状況", choices=(("all", "すべて"), ("registered", "登録済み"), ("unregistered", "未登録")), required=False)
+    account_types = forms.MultipleChoiceField(label="アカウント種別", choices=(("家族", "家族"), ("本人", "本人")), required=False, widget=forms.CheckboxSelectMultiple)
+    account_states = forms.MultipleChoiceField(label="アカウント状態", choices=(("有効", "有効"), ("無効", "無効")), required=False, widget=forms.CheckboxSelectMultiple)
+    deadline_only = forms.BooleanField(label="期限により停止のみ", required=False)
+    kana_order = forms.ChoiceField(label="氏名カナ順", choices=(("asc", "昇順"), ("desc", "降順")), required=False)
+
+
 class FamilyAccountRegistrationForm(forms.Form):
     account_type = forms.ChoiceField(
         label="種別",

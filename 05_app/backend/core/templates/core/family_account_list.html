@@ -1,31 +1,12 @@
-<!doctype html>
-<html lang="ja">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>家族・本人アカウント管理</title></head>
-<body>
-  <main>
-    <h1>家族・本人アカウント管理</h1>
-    <p>24-1の簡易一覧です。詳細検索・全列表示は後続工程で扱います。</p>
-    <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-    {% if rows %}
-      <table>
-        <thead><tr><th>施設利用者</th><th>利用状態</th><th>アカウント</th><th>認証状態</th><th>操作</th></tr></thead>
-        <tbody>
-        {% for row in rows %}
-          <tr>
-            <td><a href="{% url 'facility-user-detail' row.facility_user.pk %}">{{ row.facility_user.full_name }}</a></td>
-            <td>{{ row.facility_status }}</td>
-            <td>{% if row.account %}{{ row.account.account_type }}・{{ row.account.account_status }}{% if row.deadline_stopped %}（期限により停止）{% endif %}{% else %}未登録{% endif %}</td>
-            <td>{% if row.account %}{{ row.account.credential_status }}{% else %}—{% endif %}</td>
-            <td>
-              {% if row.account %}<a href="{% url 'family-account-detail' row.account.pk %}">詳細</a>
-              {% elif can_create %}<a href="{% url 'family-account-new' %}?facility_user_id={{ row.facility_user.pk }}">登録</a>
-              {% else %}—{% endif %}
-            </td>
-          </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    {% else %}<p>施設利用者は登録されていません。</p>{% endif %}
-  </main>
-</body>
-</html>
+{% load static %}<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>家族・本人アカウント管理</title><link rel="stylesheet" href="{% static 'core/staff-family-account/family-account-theme.css' %}?v=1.2"><script src="{% static 'core/staff-family-account/family-account.js' %}?v=1.0" defer></script></head>
+<body class="fa-page fa-page--list"><header class="fa-header"><a href="{% url 'staff-home' %}" class="fa-back">職員ページへ戻る</a><h1>家族・本人アカウント管理</h1></header><main class="fa-shell">
+<form method="get" class="fa-list-form"><input type="hidden" name="search_submitted" value="1"><section class="fa-card fa-search" aria-label="検索条件">
+<div class="fa-search-row"><label>施設利用者氏名{{ form.facility_name }}</label><label>施設利用者氏名カナ{{ form.facility_kana }}</label><label>アカウント使用者氏名{{ form.account_name }}</label><label>氏名カナ順{{ form.kana_order }}</label></div>
+<div class="fa-search-row fa-search-row--bottom"><fieldset><legend>利用状態</legend>{{ form.statuses }}</fieldset><button type="submit" class="fa-button">検索</button><a class="fa-button fa-button--secondary" href="{% url 'family-account-list' %}">全条件解除</a></div>{% if form.errors %}<div class="fa-error" role="alert">検索条件を確認してください。{{ form.errors }}</div>{% endif %}</section>
+<section class="fa-card fa-results"><h2>施設利用者 <span>{{ result_count }}名</span></h2><div class="fa-table-scroll"><table><thead><tr><th>施設利用者氏名・カナ</th><th>利用状態</th><th>利用期間</th>
+<th><details class="fa-filter"><summary>登録状況 {% if form.registration.value and form.registration.value != 'all' %}●{% endif %}</summary><div class="fa-filter-panel"><label>登録状況 {{ form.registration }}</label><button type="submit" class="fa-button">適用</button></div></details></th>
+<th>アカウント使用者氏名</th><th><details class="fa-filter"><summary>種別 {% if form.account_types.value %}●{% endif %}</summary><div class="fa-filter-panel">{{ form.account_types }}<button type="submit" class="fa-button">適用</button></div></details></th>
+<th><details class="fa-filter"><summary>状態 {% if form.account_states.value %}●{% endif %}</summary><div class="fa-filter-panel">{{ form.account_states }}<button type="submit" class="fa-button">適用</button></div></details></th>
+<th><details class="fa-filter"><summary>期限停止 {% if form.deadline_only.value %}●{% endif %}</summary><div class="fa-filter-panel"><label>{{ form.deadline_only }} 期限により停止のみ</label><button type="submit" class="fa-button">適用</button></div></details></th><th>管理</th></tr></thead><tbody>
+{% for row in rows %}<tr><td><strong>{{ row.facility_user.full_name }}</strong><small>{{ row.facility_user.name_kana }}</small></td><td>{{ row.facility_status }}</td><td>{{ row.facility_user.start_date|date:'Y/m/d'|default:'未定' }}<br>〜 {{ row.facility_user.end_date|date:'Y/m/d'|default:'未定' }}</td><td>{% if row.account %}登録済み{% else %}未登録{% endif %}</td><td>{% if row.account %}{{ row.account.full_name }}{% else %}－{% endif %}</td><td>{% if row.account %}{{ row.account.account_type }}{% else %}－{% endif %}</td><td>{% if row.account %}{{ row.account.account_status }}{% else %}－{% endif %}</td><td>{% if row.deadline_stopped %}期限により停止{% else %}－{% endif %}</td><td>{% if row.account %}<a class="fa-button fa-button--secondary fa-list-link" href="{% url 'family-account-detail' row.account.pk %}">詳細</a>{% elif can_create and row.facility_status != '利用終了' %}<a class="fa-button fa-button--secondary fa-list-link" href="{% url 'family-account-new' %}?facility_user_id={{ row.facility_user.pk }}">登録</a>{% else %}－{% endif %}</td></tr>{% empty %}<tr><td colspan="9" class="fa-empty">該当する利用者はいません。検索条件を変更してください。</td></tr>{% endfor %}
+</tbody></table></div></section></form></main></body></html>
