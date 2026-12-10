@@ -1,104 +1,74 @@
-<!doctype html>
+{% load static %}<!doctype html>
 <html lang="ja">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% if is_new %}職員登録{% else %}職員アカウント詳細{% endif %} | Project A</title>
-  <style>
-    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; font-family: system-ui, sans-serif; }
-    main { max-width: 58rem; margin: auto; padding: 1.25rem; background: white; border: 1px solid #d7dde3; border-radius: .5rem; }
-    section { margin: 1.25rem 0; padding: 1rem; border: 1px solid #d7dde3; border-radius: .4rem; }
-    form.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: .75rem; align-items: end; }
-    label { display: grid; gap: .25rem; } input, select, textarea, button { min-height: 2.5rem; padding: .45rem .65rem; font: inherit; }
-    textarea { min-height: 4rem; } .error { color: #a32020; } .candidate { border-left: .25rem solid #a32020; padding-left: .75rem; }
-    dl { display: grid; grid-template-columns: minmax(9rem, 12rem) 1fr; gap: .5rem; } dt { font-weight: 600; }
-    .actions { display: flex; flex-wrap: wrap; gap: .75rem; }
-  </style>
+  <link rel="stylesheet" href="{% static 'core/staff-account/staff-account-theme.css' %}?v=1.4">
+  <script defer src="{% static 'core/staff-account/staff-account.js' %}?v=1.4"></script>
 </head>
-<body><main>
-  <p><a href="{% url 'staff-home' %}">職員ページ</a> · <a href="{% url 'staff-account-list' %}">職員一覧</a></p>
-  <h1>{% if is_new %}職員アカウント登録{% else %}職員アカウント詳細{% endif %}</h1>
-  {% if not is_new and can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}?target_entity=No.1&amp;target_record_id={{ user.pk }}">この職員の変更・操作履歴</a></p>{% endif %}
-  {% if message %}<p class="{% if message_level == 'error' %}error{% endif %}" role="status">{{ message }}</p>{% endif %}
-  {% if is_new %}
-    <p>登録直後は無効・認証情報未発行です。ログイン識別子は自動生成されます。</p>
-    <form class="fields" method="post">
-      {% csrf_token %}<input type="hidden" name="action" value="create">
-      {% for field in form %}<label>{{ field.label }}{{ field }}{% if field.errors %}<span class="error">{{ field.errors }}</span>{% endif %}</label>{% endfor %}
-      {% if form.non_field_errors %}<div class="error">{{ form.non_field_errors }}</div>{% endif %}
-      <button type="submit">入力内容を確認して登録</button>
-    </form>
-    {% if candidates %}<section><h2>重複候補の確認</h2><p>{{ candidate_message }}</p>
-      {% if can_view_staff %}{% for candidate in candidates %}<div class="candidate"><p>{{ candidate.full_name }}（{{ candidate.name_kana|default:"－" }}）／{{ candidate.permission_role.role_name }}／{{ candidate.account_status }}</p>
-        <a href="{% url 'staff-account-detail' candidate.pk %}">既存アカウント詳細</a>
-      </div>{% endfor %}{% endif %}
-      <form method="post" class="fields">{% csrf_token %}
-        {% for field in form %}<input type="hidden" name="{{ field.name }}" value="{{ field.value|default_if_none:'' }}">{% endfor %}
-        <label>{{ form.duplicate_resolution.label }}{{ form.duplicate_resolution }}</label>
-        <button type="submit">確認結果を反映</button>
+<body class="sa-page">
+  <header class="sa-header"><a class="sa-back" href="{% url 'staff-home' %}">職員ページへ戻る</a><h1>職員アカウント管理</h1><span aria-hidden="true"></span></header>
+  <main class="sa-shell sa-shell--form">
+    <div class="sa-toolbar"><div><p class="sa-breadcrumb"><a href="{% url 'staff-account-list' %}">職員アカウント一覧</a> › {% if is_new %}新規登録{% else %}詳細・管理{% endif %}</p><h2>{% if is_new %}職員アカウント登録{% else %}{{ user.full_name }}{% endif %}</h2></div>
+      {% if not is_new %}<div class="sa-heading-actions"><span class="sa-status-badge {% if user.account_status == '有効' %}is-enabled{% else %}is-disabled{% endif %}">アカウント：{{ user.account_status }}</span>{% if can_view_operation_history %}<a class="sa-button sa-button--secondary" href="{% url 'operation-history-list' %}?target_entity=No.1&amp;target_record_id={{ user.pk }}">履歴を見る</a>{% endif %}</div>{% endif %}
+    </div>
+    {% if message %}<p class="sa-notice {% if message_level == 'error' %}is-error{% endif %}" role="status">{{ message }}</p>{% endif %}
+    {% if is_new %}
+      <p class="sa-intro">職員の登録、有効化、認証情報の発行はそれぞれ別の操作です。登録直後は無効・認証情報未発行です。ログイン識別子は自動生成されます。</p>
+      <form method="post" class="sa-registration" id="sa-registration-form">
+        {% csrf_token %}<input type="hidden" name="action" value="create">
+        {% if form.non_field_errors %}<div class="sa-error sa-wide" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+        <section class="sa-card"><h3>基本情報・連絡先</h3>
+          <div class="sa-form-grid">
+            {% for field in form %}{% if field.name == 'full_name' or field.name == 'name_kana' or field.name == 'position' or field.name == 'email' or field.name == 'phone' %}<label class="sa-field">{{ field.label }}{% if field.field.required %}<span class="sa-required">必須</span>{% endif %}{{ field }}{% if field.errors %}<span class="sa-error">{{ field.errors }}</span>{% endif %}</label>{% endif %}{% endfor %}
+          </div>
+        </section>
+        <section class="sa-card"><h3>権限ロール・登録時のアカウント情報</h3>
+          <label class="sa-field">割当ロール <span class="sa-required">必須</span>{{ form.permission_role }}{% if form.permission_role.errors %}<span class="sa-error">{{ form.permission_role.errors }}</span>{% endif %}</label>
+          <div class="sa-role-summary" data-sa-role-summary>
+            <p data-sa-role-summary-empty>ロールを選択すると、説明と主な許可機能が表示されます。</p>
+            {% for item in role_summaries %}<article data-role-summary="{{ item.id }}" {% if form.permission_role.value|stringformat:'s' != item.id|stringformat:'s' %}hidden{% endif %}><h4>{{ item.name }}</h4><p>{{ item.description|default:'－' }}</p><strong>主な許可機能</strong>{% if item.functions %}<ul class="sa-function-badges">{% for function in item.functions %}<li>{{ function }}</li>{% endfor %}</ul>{% else %}<p>許可された機能はありません。</p>{% endif %}</article>{% endfor %}
+          </div>
+          <dl class="sa-registration-facts"><dt>アカウント種別</dt><dd>職員</dd><dt>ログイン識別子</dt><dd>登録時に自動生成</dd><dt>アカウント状態</dt><dd>無効</dd><dt>認証状態</dt><dd>未発行</dd></dl>
+        </section>
+        {% if form.duplicate_resolution.errors %}<div class="sa-error sa-wide" role="alert">{{ form.duplicate_resolution.errors }}</div>{% endif %}
+        <div class="sa-confirm-actions sa-wide"><label class="sa-confirm">{{ form.confirm_registration }}<span>{{ form.confirm_registration.label }}{% if form.confirm_registration.errors %}<span class="sa-error">{{ form.confirm_registration.errors }}</span>{% endif %}</span></label><button class="sa-button" type="submit">登録内容を確認して登録</button></div>
       </form>
-    </section>{% endif %}
-  {% else %}
-    <section><h2>基本情報・連絡先</h2><dl>
-      <dt>氏名</dt><dd>{{ user.full_name }}</dd><dt>氏名カナ</dt><dd>{{ user.name_kana|default:"－" }}</dd>
-      <dt>役職・立場</dt><dd>{{ user.position|default:"－" }}</dd><dt>メール</dt><dd>{{ user.email|default:"－" }}</dd>
-      <dt>電話</dt><dd>{{ user.phone|default:"－" }}</dd>
-    </dl>
-    {% if can_edit %}<form class="fields" method="post">{% csrf_token %}<input type="hidden" name="action" value="save_basic">
-      {% for field in basic_form %}<label>{{ field.label }}{{ field }}{% if field.errors %}<span class="error">{{ field.errors }}</span>{% endif %}</label>{% endfor %}
-      <button type="submit">基本情報を保存</button>
-    </form>{% endif %}</section>
-    <section><h2>ログイン情報</h2><dl>
-      <dt>ログイン識別子</dt><dd>{{ user.login_identifier }}</dd><dt>認証状態</dt><dd>{{ user.credential_status }}</dd>
-      <dt>一時有効期限</dt><dd>{{ user.temporary_expires_at|date:"Y-m-d H:i"|default:"－" }}</dd>
-    </dl>
-    {% if can_manage_credentials %}<details><summary>認証情報の発行・再発行・緊急失効</summary>
-      {% if not user.email %}<p>メール未登録職員は、本人確認・受取権限確認後に対面交付を行います。発行準備後の一時表示はこの応答だけで、実際の交付完了を確認するまでは認証されません。</p>{% endif %}
-      <form method="post" class="fields">{% csrf_token %}<input type="hidden" name="action" value="credential">
-        {% for field in credential_form %}<label>{{ field.label }}{{ field }}{% if field.errors %}<span class="error">{{ field.errors }}</span>{% endif %}</label>{% endfor %}
-        <button type="submit">{% if not user.email %}対面発行準備／失効{% else %}認証情報操作を実行{% endif %}</button>
-      </form><p>発行・失効条件は既存の共通サービスで再確認されます。{% if user.email %}秘密情報は画面に再表示しません。{% else %}発行準備後に一度限り表示されます。{% endif %}</p>
-    </details>{% endif %}
-    {% if one_time_credentials %}<section class="candidate" aria-labelledby="in-person-credential-heading">
-      <h3 id="in-person-credential-heading">今回限りの対面交付表示</h3>
-      <p class="error">この画面を閉じたり再読み込みしたりすると、一時パスワードは再表示できません。受取人へ実際に交付するまで、下の完了確認を送信しないでください。</p>
-      <dl><dt>ログイン識別子</dt><dd>{{ one_time_credentials.login_identifier }}</dd>
-        <dt>一時パスワード</dt><dd><strong>{{ one_time_credentials.temporary_password }}</strong></dd>
-        <dt>有効期限</dt><dd>{{ one_time_credentials.temporary_expires_at|date:"Y-m-d H:i:s T" }}</dd>
-        <dt>発行処理ID</dt><dd>{{ one_time_credentials.issuance_id }}</dd></dl>
-      <form method="post">{% csrf_token %}<input type="hidden" name="action" value="confirm_in_person_delivery">
-        {{ delivery_confirm_form.issuance_id }}
-        <label>{{ delivery_confirm_form.confirm_delivery }}{{ delivery_confirm_form.confirm_delivery.label }}</label>
-        {% if delivery_confirm_form.errors %}<p class="error">{{ delivery_confirm_form.errors }}</p>{% endif %}
-        <button type="submit">対面交付完了を確認して認証を有効化</button>
-      </form>
-    </section>{% endif %}</section>
-    <section><h2>権限ロール</h2><p>現在：{{ user.permission_role.role_name }}</p>
-      {% if can_manage %}<form method="get" class="fields">
-        <label>{{ role_form.permission_role.label }}{{ role_form.permission_role }}</label>
-        <button type="submit">権限差分を表示</button>
-      </form>
-      {% if selected_role %}<p>変更前：{{ user.permission_role.role_name }} → 変更後：{{ selected_role.role_name }}。対象職員：1名。</p>
-        {% if role_comparison %}<ul>{% for change in role_comparison %}<li>{{ change.business_function }}：許可追加 {{ change.increased|join:"、" }} ／ 許可減少 {{ change.decreased|join:"、" }}</li>{% endfor %}</ul>
-        {% else %}<p>主な機能別権限に差はありません。</p>{% endif %}
-        {% if role_form.is_bound and role_form.errors %}<p class="error">{{ role_form.errors }}</p>{% endif %}
-        {% if selected_role.pk != user.permission_role_id %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="change_role">
-          <input type="hidden" name="permission_role" value="{{ selected_role.pk }}"><input type="hidden" name="expected_updated_at" value="{{ version_token }}">
-          <label>理由（任意）<input name="reason" maxlength="300"></label>
-          <label><input type="checkbox" name="confirm_change" required>対象職員・変更先ロール・権限差分を確認しました</label>
-          <button type="submit">確認したロールへ変更</button>
-        </form>{% endif %}
-      {% endif %}<p>変更理由は未確定のため必須にしていません。</p>{% endif %}
-    </section>
-    <section><h2>アカウント状態</h2><p>{{ user.account_status }}</p>
-      {% if reason_form.is_bound and reason_form.errors %}<p class="error">{{ reason_form.errors }}</p>{% endif %}
-      {% if can_manage %}<div class="actions">
-        {% if user.account_status == '無効' %}
-          {% if was_enabled %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="resume">{{ reason_form.expected_updated_at }}<label>再開理由<input name="reason" maxlength="300" required></label><label><input type="checkbox" name="confirm_change" required>対象職員・ロール・再開理由を確認しました</label><button type="submit">通常再開</button></form>
-          {% elif was_enabled == False %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="initial_enable">{{ reason_form.expected_updated_at }}<label><input type="checkbox" name="confirm_change" required>対象職員・割当ロール・使用可能権限を確認しました</label><button type="submit">初回有効化</button></form>
-          {% else %}<p class="error">状態履歴を確認できないため操作を保留します。</p>{% endif %}
-        {% else %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="suspend">{{ reason_form.expected_updated_at }}<label>停止理由<input name="reason" maxlength="300" required></label><label><input type="checkbox" name="confirm_change" required>対象職員・停止後のアクセス遮断・履歴保持・管理権限者を確認しました</label><button type="submit">職員を停止</button></form>{% endif %}
-      </div>{% endif %}
-    </section>
-  {% endif %}
-</main></body></html>
+      {% if candidates and can_view_staff %}
+        <dialog class="sa-dialog" data-sa-duplicate-dialog {% if duplicate_modal_open %}open{% endif %} aria-labelledby="duplicate-heading">
+          <div class="sa-dialog-header"><h2 id="duplicate-heading">重複候補の確認</h2><button type="button" class="sa-dialog-close" data-sa-dialog-close aria-label="入力へ戻る">×</button></div>
+          <div class="sa-dialog-body"><p>{{ candidate_message }}</p>
+            {% for candidate in candidates %}<article class="sa-candidate"><h3>{{ candidate.full_name }}</h3><p>氏名カナ：{{ candidate.name_kana|default:"－" }}　／ ロール：{{ candidate.permission_role.role_name }}　／ 状態：{{ candidate.account_status }}</p><a class="sa-link" href="{% url 'staff-account-detail' candidate.pk %}">既存アカウント詳細を確認</a></article>{% endfor %}
+            <fieldset class="sa-resolution"><legend>確認結果を選択してください</legend>
+              <label><input type="radio" name="duplicate_resolution" form="sa-registration-form" value="same_person" {% if form.duplicate_resolution.value == 'same_person' %}checked{% endif %}>同一人物：新規登録せず既存アカウントへ</label>
+              <label><input type="radio" name="duplicate_resolution" form="sa-registration-form" value="different_person" {% if form.duplicate_resolution.value == 'different_person' %}checked{% endif %}>別人：既存の確認条件を満たす場合に登録を続行</label>
+              <label><input type="radio" name="duplicate_resolution" form="sa-registration-form" value="undetermined" {% if form.duplicate_resolution.value == 'undetermined' %}checked{% endif %}>判定できない：登録を保留</label>
+            </fieldset>
+            <p class="sa-dialog-note">閉じると入力へ戻ります。登録処理は行われません。</p>
+          </div>
+          <div class="sa-dialog-footer"><button type="button" class="sa-button sa-button--secondary" data-sa-dialog-close>入力へ戻る</button><button class="sa-button" type="submit" form="sa-registration-form">選択した結果で続ける</button></div>
+        </dialog>
+      {% endif %}
+    {% else %}
+      <div class="sa-detail-grid">
+        <section class="sa-card sa-detail-card"><h3>基本情報・連絡先</h3><dl class="sa-definition"><dt>氏名</dt><dd>{{ user.full_name }}</dd><dt>氏名カナ</dt><dd>{{ user.name_kana|default:"－" }}</dd><dt>役職・立場</dt><dd>{{ user.position|default:"－" }}</dd><dt>メール</dt><dd>{{ user.email|default:"－" }}</dd><dt>電話</dt><dd>{{ user.phone|default:"－" }}</dd></dl>
+          {% if can_edit %}<details class="sa-operation" {% if expanded_panel == 'basic' %}open{% endif %}><summary>基本情報を編集</summary><form method="post" class="sa-form-grid">{% csrf_token %}<input type="hidden" name="action" value="save_basic">{{ basic_form.expected_updated_at }}{% for field in basic_form %}{% if field.name != 'expected_updated_at' and field.name != 'confirm_change' %}<label class="sa-field">{{ field.label }}{{ field }}{% if field.errors %}<span class="sa-error">{{ field.errors }}</span>{% endif %}</label>{% endif %}{% endfor %}<div class="sa-wide sa-confirm-actions"><label class="sa-confirm">{{ basic_form.confirm_change }}<span>{{ basic_form.confirm_change.label }}{% if basic_form.confirm_change.errors %}<span class="sa-error">{{ basic_form.confirm_change.errors }}</span>{% endif %}</span></label><button class="sa-button" type="submit">基本情報を保存</button></div></form></details>{% endif %}
+        </section>
+        <section class="sa-card sa-detail-card"><h3>ログイン情報</h3><dl class="sa-definition"><dt>ログイン識別子</dt><dd>{{ user.login_identifier }}</dd><dt>アカウント種別</dt><dd>{{ user.get_account_type_display }}</dd><dt>認証状態</dt><dd>{{ user.credential_status }}</dd><dt>一時有効期限</dt><dd>{{ user.temporary_expires_at|date:"Y-m-d H:i"|default:"－" }}</dd></dl>
+          {% if can_manage_credentials and not is_self %}<details class="sa-operation" {% if expanded_panel == 'credential' %}open{% endif %}><summary>認証情報を管理</summary>{% if not user.email %}<p>メール未登録職員は本人確認・受取権限確認後に対面交付します。実際の交付完了を確認するまで認証は有効になりません。</p>{% endif %}<form method="post" class="sa-form-grid" data-staff-credential-form>{% csrf_token %}<input type="hidden" name="action" value="credential">{% for field in credential_form %}{% if field.name != 'confirm_change' %}<label class="sa-field" {% if field.name == 'recipient_category' or field.name == 'recipient_authority_result' %}data-credential-delivery-only{% endif %}>{{ field.label }}{{ field }}{% if field.errors %}<span class="sa-error">{{ field.errors }}</span>{% endif %}</label>{% endif %}{% endfor %}<p class="sa-wide sa-hint" data-credential-revoke-note hidden>緊急失効では対象職員・失効理由・利用不能化の確認が必須です。本人確認や受取権限を確認できない場合は、実際の状況を選択または未選択のまま記録してください。発行・交付の確認条件は適用されません。</p><div class="sa-wide sa-confirm-actions"><label class="sa-confirm">{{ credential_form.confirm_change }}<span>{{ credential_form.confirm_change.label }}{% if credential_form.confirm_change.errors %}<span class="sa-error">{{ credential_form.confirm_change.errors }}</span>{% endif %}</span></label><button class="sa-button sa-button--danger" type="submit">{% if not user.email %}対面発行準備／失効{% else %}認証情報操作を実行{% endif %}</button></div></form></details>{% elif can_manage_credentials and is_self %}<p class="sa-hint">自分自身の認証情報は管理できません。</p>{% endif %}
+          {% if one_time_credentials and not is_self %}<section class="sa-secret" aria-labelledby="in-person-credential-heading"><h4 id="in-person-credential-heading">今回限りの対面交付表示</h4><p class="sa-error">この画面を閉じたり再読み込みしたりすると一時パスワードは再表示できません。実際に交付するまで完了確認を送信しないでください。</p><dl class="sa-definition"><dt>ログイン識別子</dt><dd>{{ one_time_credentials.login_identifier }}</dd><dt>一時パスワード</dt><dd><strong>{{ one_time_credentials.temporary_password }}</strong></dd><dt>有効期限</dt><dd>{{ one_time_credentials.temporary_expires_at|date:"Y-m-d H:i:s T" }}</dd><dt>発行処理ID</dt><dd>{{ one_time_credentials.issuance_id }}</dd></dl><form method="post">{% csrf_token %}<input type="hidden" name="action" value="confirm_in_person_delivery">{{ delivery_confirm_form.issuance_id }}<div class="sa-confirm-actions"><label class="sa-confirm">{{ delivery_confirm_form.confirm_delivery }}<span>{{ delivery_confirm_form.confirm_delivery.label }}</span></label><button class="sa-button" type="submit">対面交付完了を確認して認証を有効化</button></div></form></section>{% endif %}
+        </section>
+        <section class="sa-card sa-detail-card"><h3>権限ロール</h3><dl class="sa-definition"><dt>現在のロール</dt><dd>{{ user.permission_role.role_name }}</dd><dt>説明</dt><dd>{{ user.permission_role.description|default:"－" }}</dd><dt>主な許可機能</dt><dd>{% if current_role_functions %}<ul class="sa-function-badges">{% for function in current_role_functions %}<li>{{ function }}</li>{% endfor %}</ul>{% else %}－{% endif %}</dd></dl>
+          {% if can_manage and not is_self %}<details class="sa-operation" {% if expanded_panel == 'role' or role_comparison %}open{% endif %}><summary>ロール割当を変更</summary><form method="get" class="sa-inline-form"><label class="sa-field">変更先ロール{{ role_form.permission_role }}</label><button class="sa-button sa-button--secondary" type="submit">権限差分を表示</button></form>{% if role_selection_error %}<p class="sa-error" role="alert">{{ role_selection_error }}</p>{% endif %}{% if role_form.is_bound and role_form.errors %}<p class="sa-error" role="alert">{{ role_form.errors }}</p>{% endif %}
+            {% if selected_role %}<div class="sa-role-diff"><h4>変更前後の比較</h4><p>{{ user.permission_role.role_name }} → {{ selected_role.role_name }}。対象職員：1名。</p>{% if role_comparison %}<ul>{% for change in role_comparison %}<li>{{ change.business_function_label }}：許可追加 {{ change.increased_labels|join:"、" }} ／ 許可減少 {{ change.decreased_labels|join:"、" }}</li>{% endfor %}</ul>{% else %}<p>主な機能別権限に差はありません。</p>{% endif %}{% if selected_role.pk != user.permission_role_id %}<form method="post" class="sa-form-grid">{% csrf_token %}<input type="hidden" name="action" value="change_role"><input type="hidden" name="permission_role" value="{{ selected_role.pk }}"><input type="hidden" name="expected_updated_at" value="{{ version_token }}"><label class="sa-field">理由（任意）<input name="reason" maxlength="300"></label><div class="sa-wide sa-confirm-actions"><label class="sa-confirm"><input type="checkbox" name="confirm_change" required><span>対象職員・変更先ロール・権限差分を確認しました</span></label><button class="sa-button" type="submit">確認したロールへ変更</button></div></form>{% endif %}</div>{% endif %}</details>{% endif %}
+        </section>
+        <section class="sa-card sa-detail-card"><h3>アカウント状態</h3><dl class="sa-definition"><dt>アカウント状態</dt><dd>{{ user.account_status }}</dd><dt>最終更新日時</dt><dd>{{ user.updated_at|date:"Y-m-d H:i" }}</dd></dl>
+          {% if can_manage and not is_self %}<details class="sa-operation" {% if expanded_panel == 'status' %}open{% endif %}><summary>状態を変更</summary>{% if reason_form.is_bound and reason_form.errors %}<p class="sa-error">{{ reason_form.errors }}</p>{% endif %}<div class="sa-status-actions">
+            {% if user.account_status == '無効' %}{% if was_enabled %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="resume">{{ reason_form.expected_updated_at }}<label class="sa-field">再開理由<input name="reason" maxlength="300" required></label><div class="sa-confirm-actions"><label class="sa-confirm"><input type="checkbox" name="confirm_change" required><span>対象職員・ロール・再開理由を確認しました</span></label><button class="sa-button" type="submit">通常再開</button></div></form>{% elif was_enabled == False %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="initial_enable">{{ reason_form.expected_updated_at }}<div class="sa-confirm-actions"><label class="sa-confirm"><input type="checkbox" name="confirm_change" required><span>対象職員・割当ロール・使用可能権限を確認しました</span></label><button class="sa-button" type="submit">初回有効化</button></div></form>{% else %}<p class="sa-error">状態履歴を確認できないため操作を保留します。</p>{% endif %}{% else %}{% if not is_self %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="suspend">{{ reason_form.expected_updated_at }}<label class="sa-field">停止理由<input name="reason" maxlength="300" required></label><div class="sa-confirm-actions"><label class="sa-confirm"><input type="checkbox" name="confirm_change" required><span>対象職員・停止後のアクセス遮断・履歴保持・管理権限者を確認しました</span></label><button class="sa-button sa-button--danger" type="submit">職員を停止</button></div></form>{% else %}<p class="sa-hint">自分自身のアカウントは停止できません。</p>{% endif %}{% endif %}
+          </div></details>{% elif can_manage and is_self %}<p class="sa-hint">自分自身のアカウントは停止できません。</p>{% endif %}
+        </section>
+      </div>
+    {% endif %}
+  </main>
+</body>
+</html>

@@ -26,6 +26,12 @@ from core.models import (
     SystemUser,
 )
 from core.services.staff_permissions import has_staff_permission
+from core.services.staff_account_management import (
+    ManagementOperationError,
+    _ensure_management_operators_remain,
+    _lock_management,
+    _management_operator_counts,
+)
 
 
 PASSWORD_ALPHABET = string.ascii_uppercase.replace("I", "").replace("L", "").replace("O", "") + string.ascii_lowercase.replace("i", "").replace("l", "").replace("o", "") + "23456789"
@@ -50,7 +56,7 @@ class VerificationEvidence:
     reason: str
 
 
-def _clean_evidence(evidence: VerificationEvidence) -> dict[str, str]:
+def _clean_evidence(evidence: VerificationEvidence, *, require_verified_recipient=True) -> dict[str, str]:
     if not isinstance(evidence, VerificationEvidence):
         raise CredentialOperationError("本人確認・承認記録が不足しています。")
     values = {
@@ -64,11 +70,25 @@ def _clean_evidence(evidence: VerificationEvidence) -> dict[str, str]:
         "operator_reference": evidence.operator_reference,
         "reason": evidence.reason,
     }
-    if any(not isinstance(value, str) or not value.strip() for value in values.values()):
-        raise CredentialOperationError("本人確認・承認・保守記録・理由はすべて必須です。")
+    if any(not isinstance(value, str) for value in values.values()):
+        raise CredentialOperationError("確認記録の形式が不正です。")
     values = {key: value.strip() for key, value in values.items()}
-    if values["verification_result"] != "一致" or values["recipient_authority_result"] != "確認済み":
-        raise CredentialOperationError("本人確認または受取権限を確認できません。")
+    if require_verified_recipient:
+        required = (
+            "verification_method", "verification_result", "recipient_category",
+            "recipient_authority_result", "identity_confirmation_reference",
+            "maintenance_record_reference", "facility_approval_reference", "operator_reference", "reason",
+        )
+        if any(not values[field] for field in required):
+            raise CredentialOperationError("本人確認・承認・保守記録・理由はすべて必須です。")
+        if values["verification_result"] != "一致" or values["recipient_authority_result"] != "確認済み":
+            raise CredentialOperationError("本人確認または受取権限を確認できません。")
+    elif not values["reason"]:
+        raise CredentialOperationError("緊急失効の理由が必要です。")
+    if values["verification_result"] not in {"", "一致", "不一致", "確認不能"}:
+        raise CredentialOperationError("本人確認結果が不正です。")
+    if values["recipient_authority_result"] not in {"", "確認済み", "未確認"}:
+        raise CredentialOperationError("受取権限確認の値が不正です。")
     if any(len(value) > 300 for value in values.values()):
         raise CredentialOperationError("確認記録の参照情報が長すぎます。")
     return values
@@ -158,10 +178,48 @@ def _eligible_staff(user, *, require_email=True):
     )
 
 
+def staff_credential_action_choices(user):
+    """Return A47 staff credential actions that the existing service can accept."""
+    if user.account_type != SystemUser.AccountType.STAFF:
+        return (("", "選択してください"),)
+
+    choices = [("", "選択してください")]
+    status = user.credential_status
+    has_email = bool(user.email.strip())
+    eligible = _eligible_staff(user, require_email=False)
+    manual_delivery_allowed = False
+    if eligible and not has_email:
+        try:
+            _reject_initial_admin_for_manual_delivery(user)
+            manual_delivery_allowed = True
+        except CredentialOperationError:
+            pass
+
+    if eligible and status == SystemUser.CredentialStatus.NOT_ISSUED and not user.has_usable_password():
+        if has_email or manual_delivery_allowed:
+            choices.append(("issue", "初回発行"))
+    elif eligible and status in {
+        SystemUser.CredentialStatus.TEMPORARY,
+        SystemUser.CredentialStatus.REGULAR,
+        SystemUser.CredentialStatus.REVOKED,
+    }:
+        if has_email or (status == SystemUser.CredentialStatus.REVOKED and manual_delivery_allowed):
+            choices.append(("reissue", "再発行"))
+
+    if status != SystemUser.CredentialStatus.REVOKED or user.has_usable_password():
+        choices.append(("revoke", "緊急失効"))
+    return tuple(choices)
+
+
+def _reject_staff_self_credential_operation(actor, target):
+    if actor.pk == target.pk:
+        raise CredentialOperationError("自分自身の認証情報は発行・再発行・失効できません。")
+
+
 def _authorized_actor(request):
     try:
-        if not has_staff_permission(request, "STAFF_ACCOUNT", "manage"):
-            raise CredentialOperationError("職員アカウント管理権限がありません。")
+        if not has_staff_permission(request, "STAFF_ACCOUNT", "view") or not has_staff_permission(request, "STAFF_ACCOUNT", "manage"):
+            raise CredentialOperationError("職員アカウントの閲覧・管理権限がありません。")
         actor = SystemUser.objects.get(pk=request.user.pk)
     except CredentialOperationError:
         raise
@@ -171,6 +229,10 @@ def _authorized_actor(request):
 
 
 def _prepare(user_id, *, actor, evidence, action, initial=False, allow_reissue=False, channel="email", request=None):
+    if request is not None and not initial:
+        current_actor = _authorized_actor(request)
+        if current_actor.pk == user_id:
+            raise CredentialOperationError("自分自身の認証情報は発行・再発行できません。")
     evidence_data = _clean_evidence(evidence)
     if channel == "email":
         _email_configuration()
@@ -178,14 +240,22 @@ def _prepare(user_id, *, actor, evidence, action, initial=False, allow_reissue=F
         raise CredentialOperationError("認証情報の交付経路を確認できません。")
     elif "対面" not in evidence_data["verification_method"]:
         raise CredentialOperationError("メール未登録職員は対面で本人確認してください。")
-    temporary_password = _new_temporary_password()
-    issuance_id = uuid4()
-    expires_at = timezone.now() + timedelta(hours=168)
+    temporary_password = None
+    issuance_id = None
+    expires_at = None
     try:
         with transaction.atomic():
+            before_operators = None
+            if not initial:
+                _lock_management()
+                if request is not None:
+                    actor = _authorized_actor(request)
+                before_operators = _management_operator_counts()
             user = SystemUser.objects.select_for_update().get(pk=user_id)
             if request is not None:
                 actor = _authorized_actor(request)
+                if not initial:
+                    _reject_staff_self_credential_operation(actor, user)
             if channel == "in_person":
                 _reject_initial_admin_for_manual_delivery(user)
             if not _eligible_staff(user, require_email=channel == "email"):
@@ -209,12 +279,23 @@ def _prepare(user_id, *, actor, evidence, action, initial=False, allow_reissue=F
                 raise CredentialOperationError("未発行状態に使用可能なパスワードが残っているため発行を拒否しました。")
             if initial and user.credential_status not in {SystemUser.CredentialStatus.NOT_ISSUED, SystemUser.CredentialStatus.REVOKED}:
                 raise CredentialOperationError("初回管理者の初期復旧状態ではありません。")
+            if (
+                not initial
+                and user.credential_status == SystemUser.CredentialStatus.REGULAR
+                and user.has_usable_password()
+            ):
+                _ensure_management_operators_remain(before_operators, exclude_user_ids=(user.pk,))
+            temporary_password = _new_temporary_password()
+            issuance_id = uuid4()
+            expires_at = timezone.now() + timedelta(hours=168)
             before = _snapshot(user)
             user.set_password(temporary_password)
             user.issuance_id = issuance_id
             user.temporary_expires_at = expires_at
             user.credential_status = SystemUser.CredentialStatus.PREPARING
             user.save(update_fields=("password", ISSUANCE_ID_KEY, "temporary_expires_at", "credential_status", "updated_at"))
+            if not initial:
+                _ensure_management_operators_remain(before_operators)
             _write_history(
                 user,
                 before,
@@ -256,6 +337,7 @@ def _prepare(user_id, *, actor, evidence, action, initial=False, allow_reissue=F
 def _mark_failed(user_id, issuance_id, *, action, reason, initial):
     try:
         with transaction.atomic():
+            _lock_management()
             user = SystemUser.objects.select_for_update().get(pk=user_id)
             if user.issuance_id != issuance_id or user.credential_status != SystemUser.CredentialStatus.PREPARING:
                 return False
@@ -288,8 +370,12 @@ def _mark_failed(user_id, issuance_id, *, action, reason, initial):
         return False
 
 
-def _activate_after_send(user_id, issuance_id, expected_email, *, action, evidence):
+def _activate_after_send(user_id, issuance_id, expected_email, *, action, evidence, request=None, initial=False):
     with transaction.atomic():
+        if not initial:
+            _lock_management()
+            if request is not None:
+                _authorized_actor(request)
         user = SystemUser.objects.select_for_update().get(pk=user_id)
         if (
             user.issuance_id != issuance_id
@@ -322,7 +408,7 @@ def _activate_after_send(user_id, issuance_id, expected_email, *, action, eviden
         )
 
 
-def _send_and_activate(user_id, prepared, *, action, initial):
+def _send_and_activate(user_id, prepared, *, action, initial, request=None):
     password, issuance_id, expires_at, recipient, login_identifier, evidence = prepared
     user = SystemUser.objects.get(pk=user_id)
     try:
@@ -339,7 +425,10 @@ def _send_and_activate(user_id, prepared, *, action, initial):
         _mark_failed(user_id, issuance_id, action=action, reason=type(exc).__name__, initial=initial)
         raise CredentialOperationError("メール送信に失敗または結果不明のため、認証を有効化しませんでした。") from None
     try:
-        _activate_after_send(user_id, issuance_id, recipient, action=action, evidence=evidence)
+        _activate_after_send(
+            user_id, issuance_id, recipient, action=action, evidence=evidence,
+            request=request, initial=initial,
+        )
     except Exception as exc:
         # A commit may have succeeded despite a client-side error. Confirm by ID;
         # never resend. An unreadable state is reported as uncertain.
@@ -363,12 +452,13 @@ def issue_staff_credentials(request, target_user_id, evidence, *, reissue=False)
     user = SystemUser.objects.filter(pk=target_user_id).first()
     if user is None or user.account_type != SystemUser.AccountType.STAFF:
         raise CredentialOperationError("対象職員を確認できません。")
+    _reject_staff_self_credential_operation(actor, user)
     if not reissue and user.credential_status != SystemUser.CredentialStatus.NOT_ISSUED:
         raise CredentialOperationError("初回発行対象の認証状態ではありません。")
     if reissue and user.credential_status in {SystemUser.CredentialStatus.NOT_ISSUED, SystemUser.CredentialStatus.PREPARING}:
         raise CredentialOperationError("再発行には既存認証情報の失効確認が必要です。")
-    prepared = _prepare(target_user_id, actor=actor, evidence=evidence, action=action, allow_reissue=reissue)
-    return _send_and_activate(target_user_id, prepared, action=action, initial=False)
+    prepared = _prepare(target_user_id, actor=actor, evidence=evidence, action=action, allow_reissue=reissue, request=request)
+    return _send_and_activate(target_user_id, prepared, action=action, initial=False, request=request)
 
 
 def _reject_initial_admin_for_manual_delivery(user):
@@ -383,6 +473,7 @@ def prepare_staff_credentials_for_in_person(request, target_user_id, evidence, *
     user = SystemUser.objects.filter(pk=target_user_id).first()
     if user is None or user.account_type != SystemUser.AccountType.STAFF:
         raise CredentialOperationError("対象職員を確認できません。")
+    _reject_staff_self_credential_operation(actor, user)
     _reject_initial_admin_for_manual_delivery(user)
     if not reissue and user.credential_status != SystemUser.CredentialStatus.NOT_ISSUED:
         raise CredentialOperationError("初回発行対象の認証状態ではありません。")
@@ -412,8 +503,10 @@ def confirm_staff_in_person_delivery(request, target_user_id, issuance_id):
     actor = _authorized_actor(request)
     try:
         with transaction.atomic():
+            _lock_management()
             user = SystemUser.objects.select_for_update().get(pk=target_user_id)
             actor = _authorized_actor(request)
+            _reject_staff_self_credential_operation(actor, user)
             _reject_initial_admin_for_manual_delivery(user)
             if user.account_type != SystemUser.AccountType.STAFF:
                 raise CredentialOperationError("職員アカウント以外は対象にできません。")
@@ -471,11 +564,15 @@ def confirm_staff_in_person_delivery(request, target_user_id, issuance_id):
 def revoke_staff_credentials(request, target_user_id, evidence):
     """Revoke a staff credential and invalidate password-derived sessions."""
     actor = _authorized_actor(request)
-    evidence_data = _clean_evidence(evidence)
     with transaction.atomic():
+        _lock_management()
+        before_operators = _management_operator_counts()
         user = SystemUser.objects.select_for_update().get(pk=target_user_id)
+        actor = _authorized_actor(request)
         if user.account_type != SystemUser.AccountType.STAFF:
             raise CredentialOperationError("職員アカウント以外は対象にできません。")
+        _reject_staff_self_credential_operation(actor, user)
+        evidence_data = _clean_evidence(evidence, require_verified_recipient=False)
         if user.credential_status == SystemUser.CredentialStatus.REVOKED and not user.has_usable_password():
             raise CredentialOperationError("認証情報は既に失効しています。")
         before = _snapshot(user)
@@ -484,6 +581,10 @@ def revoke_staff_credentials(request, target_user_id, evidence):
         user.credential_status = SystemUser.CredentialStatus.REVOKED
         user.temporary_expires_at = None
         user.save(update_fields=("password", "credential_status", "temporary_expires_at", "updated_at"))
+        try:
+            _ensure_management_operators_remain(before_operators)
+        except ManagementOperationError as exc:
+            raise CredentialOperationError(str(exc)) from exc
         _write_history(user, before, _snapshot(user), actor=actor, action="staff_emergency_revoke", evidence=evidence_data, issuance_id=issuance_id)
         _write_log(level=SystemLog.LogLevel.INFO, event="Staff credential revoked.", issuance_id=issuance_id, action="staff_emergency_revoke", user_id=user.pk)
     return {"issuance_id": issuance_id, "credential_status": user.credential_status}

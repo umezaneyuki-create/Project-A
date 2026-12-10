@@ -28,6 +28,7 @@ from django.utils.http import content_disposition_header
 
 from core.forms import (
     CredentialManagementForm,
+    StaffCredentialManagementForm,
     FamilyAccountRegistrationForm,
     FamilyAccountListForm,
     FamilyAccountStatusForm,
@@ -166,6 +167,7 @@ from core.services.credential_issuance import CredentialOperationError
 from core.services.credential_issuance import (
     confirm_staff_in_person_delivery,
     prepare_staff_credentials_for_in_person,
+    staff_credential_action_choices,
 )
 from core.services.staff_permissions import has_staff_permission
 from core.services.operation_history_reader import authorized_operation_histories
@@ -405,6 +407,51 @@ PERMISSION_FIELD_OPERATIONS = {
     "manage_permission": "manage",
 }
 
+# DEC-090 approved labels for the 31 staff business functions. Keep database
+# codes and permission checks unchanged; this map is presentation-only.
+STAFF_BUSINESS_FUNCTION_LABELS = {
+    "HEALTH_RECORD": "健康記録",
+    "BATH_RECORD": "入浴記録",
+    "MEAL_RECORD": "食事記録",
+    "WATER_RECORD": "水分記録",
+    "ACTIVITY_RECORD": "活動記録",
+    "ACTIVITY_OBSERVATION": "活動観察",
+    "OTHER_RECORD": "その他記録",
+    "PHOTO_MANAGE": "写真管理",
+    "NOTEBOOK_MANAGE": "連絡帳",
+    "MESSAGE_MANAGE": "家族連絡",
+    "PHOTO_PUBLISH": "写真公開",
+    "ACTIVITY_PLAN": "活動予定",
+    "MEAL_MENU": "食事メニュー",
+    "VISIT_CHANGE": "来所予定・出欠",
+    "BATH_PLAN": "入浴予定",
+    "CALENDAR_EXCEPTION": "臨時営業・休業",
+    "STAFF_ACCOUNT": "職員アカウント",
+    "ROLE_MANAGE": "権限ロール",
+    "OPERATION_HISTORY_VIEW": "操作履歴",
+    "SYSTEM_LOG_VIEW": "システムログ",
+    "RECORD_DATA_EXPORT": "記録データ出力",
+    "NOTEBOOK_SYSTEM_SETTING": "連絡帳設定",
+    "FACILITY_OPERATION_SETTING": "施設運営設定",
+    "BATH_RECORD_SETTING": "入浴・記録設定",
+    "FAMILY_EXPIRY_SETTING": "家族アカウント期限設定",
+    "BATH_SLOT_SETTING": "入浴枠設定",
+    "CLIENT_MANAGE": "施設利用者管理",
+    "BASIC_WEEKLY_PLAN": "基本利用曜日",
+    "FAMILY_ACCOUNT": "家族・本人アカウント",
+    "ACTIVITY_MASTER": "活動マスタ",
+    "PAST_SCHEDULE_CORRECTION": "過去予定例外訂正",
+}
+STAFF_PERMISSION_OPERATION_LABELS = {
+    "view_permission": "閲覧",
+    "create_permission": "作成",
+    "edit_permission": "編集",
+    "delete_permission": "削除",
+    "confirm_permission": "確認・確定",
+    "publish_permission": "公開",
+    "manage_permission": "管理",
+}
+
 
 GENERIC_CREDENTIAL_ERROR = "ログインIDまたは一時パスワードを確認し、もう一度お試しください。"
 GENERIC_LOGIN_ERROR = "ログインIDまたはパスワードを確認し、もう一度お試しください。"
@@ -417,6 +464,12 @@ def _can(request, function, operation):
 def _require_screen_permission(request, function, operation):
     if not _can(request, function, operation):
         raise PermissionDenied("この画面を表示する権限がありません。")
+
+
+def _safe_positive_model_pk(value):
+    if not isinstance(value, str) or not value.isascii() or not value.isdecimal() or len(value) > 19:
+        return False
+    return 0 < int(value) <= 9223372036854775807
 
 
 def _staff_home_links(request):
@@ -5148,7 +5201,14 @@ def temporary_password_change(request):
 @require_http_methods(["GET"])
 def staff_account_list(request):
     _require_screen_permission(request, "STAFF_ACCOUNT", "view")
-    form = StaffAccountListForm(request.GET)
+    search_keys = {"full_name", "name_kana", "position", "permission_role", "status"}
+    explicit_search = "search_submitted" in request.GET or any(key in request.GET for key in search_keys)
+    form_data = request.GET.copy()
+    if not explicit_search:
+        form_data.setlist("status", [SystemUser.AccountStatus.ENABLED])
+    if "search_submitted" not in form_data:
+        form_data["search_submitted"] = "1"
+    form = StaffAccountListForm(form_data)
     users = SystemUser.objects.filter(
         account_type=SystemUser.AccountType.STAFF,
         permission_role__target_account_group=PermissionRole.AccountGroup.STAFF,
@@ -5161,8 +5221,6 @@ def staff_account_list(request):
         statuses = form.cleaned_data["status"]
         if statuses:
             users = users.filter(account_status__in=statuses)
-        else:
-            users = users.filter(account_status=SystemUser.AccountStatus.ENABLED)
         if full_name:
             users = users.filter(full_name__icontains=full_name)
         if name_kana:
@@ -5178,10 +5236,25 @@ def staff_account_list(request):
     else:
         users = users.none()
     page = Paginator(users, 50).get_page(request.GET.get("page"))
+    sort_params = form_data.copy()
+    sort_params["sort"] = "asc" if request.GET.get("sort") == "desc" else "desc"
+    sort_params.pop("page", None)
+    previous_params = form_data.copy()
+    previous_params["page"] = str(page.previous_page_number()) if page.has_previous() else "1"
+    next_params = form_data.copy()
+    next_params["page"] = str(page.next_page_number()) if page.has_next() else str(page.number)
     return render(request, "core/staff_account_list.html", {
         "form": form,
         "page": page,
-        "query": request.GET,
+        "query": form_data,
+        "explicit_search": explicit_search,
+        "role_options": [
+            {"role": role, "selected": str(role.pk) in form_data.getlist("permission_role")}
+            for role in form.fields["permission_role"].queryset
+        ],
+        "sort_query": sort_params.urlencode(),
+        "previous_query": previous_params.urlencode(),
+        "next_query": next_params.urlencode(),
         "can_create": _can(request, "STAFF_ACCOUNT", "create"),
     })
 
@@ -5189,44 +5262,87 @@ def staff_account_list(request):
 @require_http_methods(["GET", "POST"])
 def staff_account_new(request):
     _require_screen_permission(request, "STAFF_ACCOUNT", "create")
-    form = StaffAccountForm(request.POST or None)
+    can_view_staff = _can(request, "STAFF_ACCOUNT", "view")
+    registration_data = request.POST.copy() if request.method == "POST" else None
+    if registration_data is not None and not _safe_positive_model_pk(registration_data.get("permission_role", "")):
+        registration_data["permission_role"] = ""
+    form = StaffAccountForm(registration_data)
     candidates = []
     message = ""
+    duplicate_modal_open = False
     if request.method == "POST" and form.is_valid():
         resolution = form.cleaned_data.get("duplicate_resolution") or None
-        if resolution == "same_person":
+        if can_view_staff and resolution == "same_person":
             candidates = list(find_duplicate_staff_candidates(form.cleaned_data))
             message = "同一人物と判断したため登録していません。既存アカウントの詳細を確認してください。"
-        elif resolution == "undetermined":
+            duplicate_modal_open = bool(candidates)
+        elif can_view_staff and resolution == "undetermined":
             candidates = list(find_duplicate_staff_candidates(form.cleaned_data))
             message = "同一人物か判断できないため、登録を保留しました。"
+            duplicate_modal_open = bool(candidates)
         else:
             try:
                 user = create_staff_account(request, form.cleaned_data, duplicate_resolution=resolution)
-                return redirect("staff-account-detail", user_id=user.pk)
+                if _can(request, "STAFF_ACCOUNT", "view"):
+                    return redirect("staff-account-detail", user_id=user.pk)
+                return render(request, "core/staff_account_operation_result.html", {
+                    "result_message": "職員アカウントの登録が完了しました。",
+                    "can_create": _can(request, "STAFF_ACCOUNT", "create"),
+                })
             except DuplicateStaffCandidates as exc:
-                candidates = exc.candidates
-                message = str(exc)
+                if can_view_staff:
+                    candidates = exc.candidates
+                    message = str(exc)
+                    duplicate_modal_open = bool(candidates)
+                else:
+                    form.add_error(None, "入力内容について管理担当者による確認が必要です。管理担当者に確認を依頼してください。")
             except ManagementOperationError as exc:
                 form.add_error(None, str(exc))
+    role_summaries = []
+    if request.method == "GET" or can_view_staff:
+        from core.models import FunctionPermission
+        permitted = FunctionPermission.PermissionValue.ALLOW
+        for role in form.fields["permission_role"].queryset:
+            function_codes = list(FunctionPermission.objects.filter(
+                permission_role=role, view_permission=permitted,
+            ).order_by("business_function").values_list("business_function", flat=True))
+            functions = [STAFF_BUSINESS_FUNCTION_LABELS[code] for code in function_codes]
+            role_summaries.append({"id": role.pk, "name": role.role_name, "description": role.description, "functions": functions})
     return render(request, "core/staff_account_detail.html", {
         "form": form,
         "is_new": True,
         "candidates": candidates,
         "candidate_message": message,
-        "can_view_staff": _can(request, "STAFF_ACCOUNT", "view"),
+        "duplicate_modal_open": duplicate_modal_open,
+        "role_summaries": role_summaries,
+        "can_view_staff": can_view_staff,
         "can_create": True,
     })
 
 
 @require_http_methods(["GET", "POST"])
 def staff_account_detail(request, user_id):
+    if request.method == "POST":
+        action = request.POST.get("action", "")
+        operation = "edit" if action == "save_basic" else "manage" if action in {
+            "change_role", "initial_enable", "suspend", "resume", "credential", "confirm_in_person_delivery",
+        } else None
+        if operation is None:
+            raise PermissionDenied("操作内容を確認できません。")
+        _require_screen_permission(request, "STAFF_ACCOUNT", operation)
     _require_screen_permission(request, "STAFF_ACCOUNT", "view")
+    if user_id > 9223372036854775807:
+        raise Http404
     user = get_object_or_404(
         SystemUser.objects.select_related("permission_role"),
         pk=user_id,
         account_type=SystemUser.AccountType.STAFF,
     )
+    is_self = user.pk == request.user.pk
+    if request.method == "POST" and is_self and request.POST.get("action") in {
+        "change_role", "suspend", "credential", "confirm_in_person_delivery",
+    }:
+        raise PermissionDenied("自分自身に対するこの管理操作はできません。")
     message = ""
     message_level = "info"
     version_token = user.updated_at.isoformat()
@@ -5238,7 +5354,8 @@ def staff_account_detail(request, user_id):
         "permission_role": user.permission_role_id,
         "expected_updated_at": version_token,
     })
-    credential_form = CredentialManagementForm()
+    credential_action_choices = staff_credential_action_choices(user)
+    credential_form = StaffCredentialManagementForm(action_choices=credential_action_choices)
     delivery_confirm_form = None
     one_time_credentials = None
     reason_form = ReasonForm(initial={"expected_updated_at": version_token})
@@ -5255,7 +5372,13 @@ def staff_account_detail(request, user_id):
                     mark_staff_session_activity(request)
                     message = "職員情報を保存しました。"
             elif action == "change_role":
-                role_form = StaffRoleAssignmentForm(request.POST)
+                role_data = request.POST.copy()
+                safe_role_value = _safe_positive_model_pk(role_data.get("permission_role", ""))
+                if not safe_role_value:
+                    role_data["permission_role"] = ""
+                role_form = StaffRoleAssignmentForm(role_data)
+                if not safe_role_value:
+                    role_form.add_error("permission_role", "変更先ロールを確認できません。")
                 if role_form.is_valid():
                     user = change_staff_role(
                         request, user.pk, role_form.cleaned_data["permission_role"].pk,
@@ -5275,7 +5398,10 @@ def staff_account_detail(request, user_id):
                     mark_staff_session_activity(request)
                     message = "職員アカウントの状態を変更しました。"
             elif action == "credential":
-                credential_form = CredentialManagementForm(request.POST)
+                credential_form = StaffCredentialManagementForm(
+                    request.POST,
+                    action_choices=staff_credential_action_choices(user),
+                )
                 if credential_form.is_valid():
                     evidence = credential_form.to_evidence()
                     if credential_form.cleaned_data["credential_action"] == "revoke":
@@ -5331,31 +5457,62 @@ def staff_account_detail(request, user_id):
             "expected_updated_at": user.updated_at.isoformat(),
         })
         reason_form = ReasonForm(initial={"expected_updated_at": user.updated_at.isoformat()})
-    selected_role_id = (
-        request.POST.get("permission_role")
-        if request.method == "POST" and request.POST.get("action") == "change_role"
-        else request.GET.get("permission_role")
-    ) or user.permission_role_id
-    selected_role = PermissionRole.objects.filter(
-        pk=selected_role_id,
-        target_account_group=PermissionRole.AccountGroup.STAFF,
-        status=PermissionRole.Status.ENABLED,
-    ).first()
+    role_selection_error = ""
+    if request.method == "POST" and request.POST.get("action") == "change_role":
+        selected_role = role_form.cleaned_data.get("permission_role") if role_form.is_valid() else None
+    elif "permission_role" in request.GET:
+        raw_role_id = request.GET.get("permission_role", "")
+        if _safe_positive_model_pk(raw_role_id):
+            selected_role = PermissionRole.objects.filter(
+                pk=int(raw_role_id), target_account_group=PermissionRole.AccountGroup.STAFF,
+                status=PermissionRole.Status.ENABLED,
+            ).first()
+        else:
+            selected_role = None
+        if selected_role is None:
+            role_selection_error = "変更先ロールを確認できません。"
+    else:
+        selected_role = user.permission_role
     if selected_role and not role_form.is_bound:
         role_form.initial["permission_role"] = selected_role.pk
     current_rights = list(FunctionPermission.objects.filter(permission_role=user.permission_role).order_by("business_function"))
+    current_role_function_codes = list(FunctionPermission.objects.filter(
+        permission_role=user.permission_role,
+        view_permission=FunctionPermission.PermissionValue.ALLOW,
+    ).order_by("business_function").values_list("business_function", flat=True))
+    current_role_functions = [STAFF_BUSINESS_FUNCTION_LABELS[code] for code in current_role_function_codes]
     selected_rights = list(FunctionPermission.objects.filter(permission_role=selected_role).order_by("business_function")) if selected_role else []
-    role_comparison = _permission_difference(current_rights, selected_rights)
+    role_comparison = [
+        {
+            **change,
+            "business_function_label": STAFF_BUSINESS_FUNCTION_LABELS[change["business_function"]],
+            "increased_labels": [STAFF_PERMISSION_OPERATION_LABELS[field] for field in change["increased"]],
+            "decreased_labels": [STAFF_PERMISSION_OPERATION_LABELS[field] for field in change["decreased"]],
+        }
+        for change in _permission_difference(current_rights, selected_rights)
+    ]
     try:
         was_enabled = _staff_status_history(user)
     except ManagementOperationError:
         was_enabled = None
+    expanded_panel = ""
+    if request.method == "POST":
+        expanded_panel = {
+            "save_basic": "basic", "change_role": "role", "credential": "credential",
+            "confirm_in_person_delivery": "credential", "initial_enable": "status",
+            "suspend": "status", "resume": "status",
+        }.get(request.POST.get("action", ""), "")
+    if role_selection_error or (role_form.is_bound and role_form.errors) or role_comparison:
+        expanded_panel = "role"
     response = render(request, "core/staff_account_detail.html", {
         "user": user,
         "basic_form": basic_form,
         "role_form": role_form,
         "selected_role": selected_role,
         "role_comparison": role_comparison,
+        "current_role_functions": current_role_functions,
+        "expanded_panel": expanded_panel,
+        "role_selection_error": role_selection_error,
         "version_token": user.updated_at.isoformat(),
         "can_edit": _can(request, "STAFF_ACCOUNT", "edit"),
         "can_manage": _can(request, "STAFF_ACCOUNT", "manage"),
@@ -5365,6 +5522,8 @@ def staff_account_detail(request, user_id):
         "message": message,
         "message_level": message_level,
         "can_manage_credentials": _can(request, "STAFF_ACCOUNT", "manage"),
+        "is_self": is_self,
+        "credential_action_choices": credential_action_choices,
         "credential_form": credential_form,
         "delivery_confirm_form": delivery_confirm_form,
         "one_time_credentials": one_time_credentials,

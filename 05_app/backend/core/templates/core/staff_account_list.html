@@ -1,44 +1,56 @@
-<!doctype html>
+{% load static %}<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>職員アカウント一覧 | Project A</title>
-  <style>
-    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; font-family: system-ui, sans-serif; }
-    main { max-width: 72rem; margin: auto; padding: 1.25rem; background: white; border: 1px solid #d7dde3; border-radius: .5rem; }
-    form.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .75rem; align-items: end; }
-    label { display: grid; gap: .25rem; } input, select, button, a.button { min-height: 2.5rem; padding: .45rem .65rem; font: inherit; }
-    table { width: 100%; border-collapse: collapse; margin-top: 1rem; overflow-wrap: anywhere; }
-    th, td { border-bottom: 1px solid #d7dde3; padding: .6rem; text-align: left; }
-    .scroll { overflow-x: auto; } .muted { color: #59636e; }
-  </style>
+  <link rel="stylesheet" href="{% static 'core/staff-account/staff-account-theme.css' %}?v=1.3">
+  <script defer src="{% static 'core/staff-account/staff-account.js' %}?v=1.3"></script>
 </head>
-<body><main>
-  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p>
-  <h1>職員アカウント一覧</h1>
-  <form class="filters" method="get">
-    {% for field in form %}<label>{{ field.label }}{{ field }}</label>{% endfor %}
-    <input type="hidden" name="sort" value="{{ query.sort }}">
-    <button type="submit">検索・絞り込み</button>
-  </form>
-  <p class="muted">初期表示は有効な職員です。条件を組み合わせて絞り込みます。</p>
-  {% if can_create %}<p><a class="button" href="{% url 'staff-account-new' %}">職員を新規登録</a></p>{% endif %}
-  <p><a href="?{% if query.urlencode %}{{ query.urlencode }}&amp;{% endif %}sort={% if query.sort == 'desc' %}asc{% else %}desc{% endif %}">カナ順の昇降切替</a></p>
-  <div class="scroll"><table>
-    <thead><tr><th>氏名</th><th>氏名カナ</th><th>役職・立場</th><th>ロール</th><th>状態</th><th>最終更新</th><th>詳細</th></tr></thead>
-    <tbody>
-    {% for user in page %}<tr>
-      <td>{{ user.full_name }}</td><td>{{ user.name_kana|default:"－" }}</td><td>{{ user.position|default:"－" }}</td>
-      <td>{{ user.permission_role.role_name }}</td><td>{{ user.account_status }}</td><td>{{ user.updated_at|date:"Y-m-d H:i" }}</td>
-      <td><a href="{% url 'staff-account-detail' user.pk %}">詳細</a></td>
-    </tr>{% empty %}<tr><td colspan="7">該当する職員はありません。</td></tr>{% endfor %}
-    </tbody>
-  </table></div>
-  <nav aria-label="ページ切替">
-    {% if page.has_previous %}<a href="?{% if query.urlencode %}{{ query.urlencode }}&amp;{% endif %}page={{ page.previous_page_number }}">前へ</a>{% endif %}
-    <span>{{ page.number }} / {{ page.paginator.num_pages }}</span>
-    {% if page.has_next %}<a href="?{% if query.urlencode %}{{ query.urlencode }}&amp;{% endif %}page={{ page.next_page_number }}">次へ</a>{% endif %}
-  </nav>
-</main></body>
+<body class="sa-page">
+  <header class="sa-header"><a class="sa-back" href="{% url 'staff-home' %}">職員ページへ戻る</a><h1>職員アカウント管理</h1><span aria-hidden="true"></span></header>
+  <main class="sa-shell">
+    <div class="sa-toolbar"><div><p class="sa-breadcrumb">管理・設定 › 職員アカウント</p><h2>職員アカウント一覧</h2></div>
+      {% if can_create %}<a class="sa-button" href="{% url 'staff-account-new' %}">職員を新規登録</a>{% endif %}
+    </div>
+    <form class="sa-card sa-search" method="get" data-sa-filter-form>
+      {{ form.search_submitted }}
+      <div class="sa-search-top">
+        <label class="sa-field">氏名{{ form.full_name }}</label>
+        <label class="sa-field">氏名カナ{{ form.name_kana }}</label>
+        <label class="sa-field">役職・立場{{ form.position }}</label>
+        <input type="hidden" name="sort" value="{{ query.sort|default:'asc' }}">
+      </div>
+      <div class="sa-search-bottom">
+        <div class="sa-popover" data-sa-popover>
+          <button class="sa-button sa-button--secondary" type="button" aria-expanded="false" aria-controls="sa-role-filter">ロールを選択 <span data-sa-selected-count></span></button>
+          <div class="sa-popover-panel" id="sa-role-filter" hidden>
+            <strong>権限ロール</strong>
+            <div class="sa-option-list">{% for option in role_options %}<label><input type="checkbox" name="permission_role" value="{{ option.role.pk }}" {% if option.selected %}checked{% endif %}>{{ option.role.role_name }}</label>{% empty %}<span>選択できるロールはありません。</span>{% endfor %}</div>
+            {% if form.permission_role.errors %}<p class="sa-error" role="alert">{{ form.permission_role.errors }}</p>{% endif %}
+            <button class="sa-button sa-button--secondary" type="button" data-sa-close>閉じる</button>
+          </div>
+        </div>
+        <fieldset class="sa-status"><legend>状態</legend>
+          {% for choice in form.status %}<label class="sa-status-choice">{{ choice.tag }}<span>{{ choice.choice_label }}</span></label>{% endfor %}
+        </fieldset>
+        <button class="sa-button" type="submit">検索</button>
+        <a class="sa-button sa-button--secondary" href="{% url 'staff-account-list' %}?search_submitted=1">全条件解除</a>
+      </div>
+      {% if form.errors %}<p class="sa-error" role="alert">検索条件を確認してください。安全のため、条件が不正な場合は結果を表示しません。</p>{% endif %}
+    </form>
+    <section class="sa-card sa-results" aria-labelledby="sa-list-heading">
+      <div class="sa-results-heading"><h2 id="sa-list-heading">職員一覧</h2><p>全50件／ページ</p><a class="sa-sort" href="?{{ sort_query }}">カナ順：{% if query.sort == 'desc' %}降順 ↓{% else %}昇順 ↑{% endif %}</a></div>
+      <div class="sa-table-scroll"><table>
+        <thead><tr><th>氏名</th><th>氏名カナ</th><th>役職・立場</th><th>ロール名</th><th>状態</th><th>最終更新</th><th>詳細</th></tr></thead>
+        <tbody>{% for user in page %}<tr>
+          <td>{{ user.full_name }}</td><td>{{ user.name_kana|default:"－" }}</td><td>{{ user.position|default:"－" }}</td>
+          <td>{{ user.permission_role.role_name }}</td><td><span class="sa-status-badge {% if user.account_status == '有効' %}is-enabled{% else %}is-disabled{% endif %}">{{ user.account_status }}</span></td>
+          <td>{{ user.updated_at|date:"Y-m-d H:i" }}</td><td><a class="sa-link" href="{% url 'staff-account-detail' user.pk %}">詳細を見る</a></td>
+        </tr>{% empty %}<tr><td class="sa-empty" colspan="7">該当する職員はありません。</td></tr>{% endfor %}</tbody>
+      </table></div>
+      <nav class="sa-pagination" aria-label="ページ切替">{% if page.has_previous %}<a class="sa-button sa-button--secondary" href="?{{ previous_query }}">前へ</a>{% endif %}<span>{{ page.number }} / {{ page.paginator.num_pages }}</span>{% if page.has_next %}<a class="sa-button sa-button--secondary" href="?{{ next_query }}">次へ</a>{% endif %}</nav>
+    </section>
+  </main>
+</body>
 </html>

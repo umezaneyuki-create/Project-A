@@ -297,6 +297,7 @@ class NotebookPublicDefaultsConfirmForm(forms.Form):
 
 
 class StaffAccountListForm(forms.Form):
+    search_submitted = forms.CharField(required=False, widget=forms.HiddenInput())
     full_name = forms.CharField(required=False, label="氏名", strip=True)
     name_kana = forms.CharField(required=False, label="氏名カナ", strip=True)
     position = forms.CharField(required=False, label="役職・立場", strip=True)
@@ -304,7 +305,8 @@ class StaffAccountListForm(forms.Form):
         queryset=PermissionRole.objects.none(), required=False, label="権限ロール"
     )
     status = forms.MultipleChoiceField(
-        choices=PermissionRole.Status.choices, required=False, label="状態"
+        choices=PermissionRole.Status.choices, required=False, label="状態",
+        widget=forms.CheckboxSelectMultiple,
     )
 
     def __init__(self, *args, **kwargs):
@@ -312,6 +314,17 @@ class StaffAccountListForm(forms.Form):
         self.fields["permission_role"].queryset = PermissionRole.objects.filter(
             target_account_group=PermissionRole.AccountGroup.STAFF
         ).order_by("role_name")
+
+    def clean_search_submitted(self):
+        value = self.cleaned_data.get("search_submitted", "")
+        if value not in {"", "1"}:
+            raise forms.ValidationError("検索条件を確認できません。")
+        return value
+
+
+class StaffPermissionRoleChoiceField(forms.ModelChoiceField):
+    def label_from_instance(self, obj):
+        return obj.role_name
 
 
 class StaffAccountForm(forms.Form):
@@ -323,7 +336,7 @@ class StaffAccountForm(forms.Form):
         validators=[RegexValidator(r"^[0-9-]{0,13}$")], max_length=13, label="電話番号", required=False,
         error_messages={"invalid": "半角数字と半角ハイフンを13文字以内で入力してください。"},
     )
-    permission_role = forms.ModelChoiceField(
+    permission_role = StaffPermissionRoleChoiceField(
         queryset=PermissionRole.objects.none(), label="権限ロール", empty_label="選択してください"
     )
     duplicate_resolution = forms.ChoiceField(
@@ -355,7 +368,7 @@ class StaffBasicEditForm(forms.Form):
 
 class StaffRoleAssignmentForm(forms.Form):
     expected_updated_at = forms.CharField(widget=forms.HiddenInput(), required=True)
-    permission_role = forms.ModelChoiceField(
+    permission_role = StaffPermissionRoleChoiceField(
         queryset=PermissionRole.objects.none(), label="変更後の権限ロール", empty_label="選択してください"
     )
     reason = forms.CharField(label="理由（任意）", required=False, strip=True, max_length=300)
@@ -555,6 +568,56 @@ class CredentialManagementForm(forms.Form):
                 "operator_reference", "reason",
             )
         })
+
+
+class StaffCredentialManagementForm(CredentialManagementForm):
+    """A47 form with explicit, initially blank operation and verification choices."""
+
+    credential_action = forms.ChoiceField(
+        choices=(("", "選択してください"), *CredentialManagementForm.ACTIONS),
+        label="操作",
+        required=True,
+    )
+    verification_result = forms.ChoiceField(
+        choices=(("", "選択してください"), ("一致", "一致"), ("不一致", "不一致"), ("確認不能", "確認不能")),
+        label="本人確認結果",
+        required=False,
+    )
+    recipient_authority_result = forms.ChoiceField(
+        choices=(("", "選択してください"), ("確認済み", "確認済み"), ("未確認", "未確認")),
+        label="受取権限確認",
+        required=False,
+    )
+
+    def __init__(self, *args, action_choices=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        if action_choices is not None:
+            self.fields["credential_action"].choices = action_choices
+        for name in (
+            "verification_method", "recipient_category", "identity_confirmation_reference",
+            "maintenance_record_reference", "facility_approval_reference", "operator_reference",
+        ):
+            self.fields[name].required = False
+        action = self.data.get("credential_action") if self.is_bound else self.initial.get("credential_action")
+        if action == "revoke":
+            self.fields["confirm_change"].label = "対象職員・失効理由・認証情報の利用不能化を確認しました"
+
+    def clean(self):
+        cleaned = super().clean()
+        action = cleaned.get("credential_action")
+        if action in {"issue", "reissue"}:
+            required = (
+                "verification_method", "recipient_category", "identity_confirmation_reference",
+                "maintenance_record_reference", "facility_approval_reference", "operator_reference",
+            )
+            for name in required:
+                if not cleaned.get(name):
+                    self.add_error(name, "発行・交付では必須です。")
+            if cleaned.get("verification_result") != "一致":
+                self.add_error("verification_result", "発行・交付では本人確認結果「一致」が必要です。")
+            if cleaned.get("recipient_authority_result") != "確認済み":
+                self.add_error("recipient_authority_result", "発行・交付では受取権限「確認済み」が必要です。")
+        return cleaned
 
 
 class FamilyCredentialManagementForm(CredentialManagementForm):

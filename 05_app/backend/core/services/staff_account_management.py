@@ -47,6 +47,12 @@ def role_permission_version(role):
 
 
 def _require_permission(request, business_function, operation):
+    if (
+        business_function == "STAFF_ACCOUNT"
+        and operation in {"edit", "manage"}
+        and not has_staff_permission(request, "STAFF_ACCOUNT", "view")
+    ):
+        raise ManagementOperationError("職員アカウントの閲覧権限がありません。")
     if not has_staff_permission(request, business_function, operation):
         raise ManagementOperationError("この操作を実行する権限がありません。")
     try:
@@ -127,23 +133,51 @@ def _complete_role_permissions(role):
 
 
 def _manager_count(function_code):
-    return (
-        SystemUser.objects.filter(
-            account_type=SystemUser.AccountType.STAFF,
-            account_status=SystemUser.AccountStatus.ENABLED,
-            permission_role__target_account_group=PermissionRole.AccountGroup.STAFF,
-            permission_role__status=PermissionRole.Status.ENABLED,
-            permission_role__function_permissions__business_function=function_code,
-            permission_role__function_permissions__manage_permission=FunctionPermission.PermissionValue.ALLOW,
-        )
-        .distinct()
-        .count()
-    )
+    filters = {
+        "account_type": SystemUser.AccountType.STAFF,
+        "account_status": SystemUser.AccountStatus.ENABLED,
+        "permission_role__target_account_group": PermissionRole.AccountGroup.STAFF,
+        "permission_role__status": PermissionRole.Status.ENABLED,
+        "permission_role__function_permissions__business_function": function_code,
+        "permission_role__function_permissions__manage_permission": FunctionPermission.PermissionValue.ALLOW,
+    }
+    if function_code == "STAFF_ACCOUNT":
+        filters["permission_role__function_permissions__view_permission"] = FunctionPermission.PermissionValue.ALLOW
+    return SystemUser.objects.filter(**filters).distinct().count()
 
 
 def _ensure_managers_remain(function_codes=ROLE_MANAGER_PROTECTION):
     if any(_manager_count(code) < 1 for code in function_codes):
         raise ManagementOperationError("職員アカウント管理・権限ロール管理の管理権限者を各1名以上維持できません。")
+
+
+def _management_operator_count(function_code, *, exclude_user_ids=()):
+    filters = {
+        "account_type": SystemUser.AccountType.STAFF,
+        "account_status": SystemUser.AccountStatus.ENABLED,
+        "credential_status": SystemUser.CredentialStatus.REGULAR,
+        "permission_role__target_account_group": PermissionRole.AccountGroup.STAFF,
+        "permission_role__status": PermissionRole.Status.ENABLED,
+        "permission_role__function_permissions__business_function": function_code,
+        "permission_role__function_permissions__manage_permission": FunctionPermission.PermissionValue.ALLOW,
+    }
+    if function_code == "STAFF_ACCOUNT":
+        filters["permission_role__function_permissions__view_permission"] = FunctionPermission.PermissionValue.ALLOW
+    candidates = SystemUser.objects.filter(**filters).exclude(pk__in=exclude_user_ids).only("password").distinct()
+    return sum(1 for user in candidates.iterator() if user.has_usable_password())
+
+
+def _management_operator_counts(function_codes=ROLE_MANAGER_PROTECTION, *, exclude_user_ids=()):
+    return {code: _management_operator_count(code, exclude_user_ids=exclude_user_ids) for code in function_codes}
+
+
+def _ensure_management_operators_remain(before_counts=None, function_codes=ROLE_MANAGER_PROTECTION, *, exclude_user_ids=()):
+    after_counts = _management_operator_counts(function_codes, exclude_user_ids=exclude_user_ids)
+    if any(
+        after_counts[code] < 1 and (before_counts is None or before_counts.get(code, 0) > 0)
+        for code in function_codes
+    ):
+        raise ManagementOperationError("認証可能な職員アカウント・権限ロール管理者を各1名以上維持できません。")
 
 
 def _staff_status_history(user):
@@ -256,6 +290,8 @@ def create_staff_account(request, data, *, duplicate_resolution=None):
         with transaction.atomic():
             _lock_management()
             actor = _require_permission(request, "STAFF_ACCOUNT", "create")
+            if not has_staff_permission(request, "STAFF_ACCOUNT", "view") and find_duplicate_staff_candidates(data).exists():
+                raise DuplicateStaffCandidates(())
             candidates = list(find_duplicate_staff_candidates(data))
             if candidates and duplicate_resolution != "different_person":
                 raise DuplicateStaffCandidates(candidates)
@@ -344,6 +380,7 @@ def change_staff_role(request, target_id, role_id, *, reason="", expected_update
         with transaction.atomic():
             _lock_management()
             actor = _require_permission(request, "STAFF_ACCOUNT", "manage")
+            before_operators = _management_operator_counts()
             user = SystemUser.objects.select_for_update().get(pk=target_id, account_type=SystemUser.AccountType.STAFF)
             _check_version(user, expected_updated_at)
             if actor.pk == user.pk:
@@ -360,6 +397,7 @@ def change_staff_role(request, target_id, role_id, *, reason="", expected_update
             user.permission_role = new_role
             user.save(update_fields=("permission_role", "updated_at"))
             _ensure_managers_remain()
+            _ensure_management_operators_remain(before_operators)
             before_rights = list(FunctionPermission.objects.filter(permission_role=old_role).order_by("business_function"))
             after_rights = list(FunctionPermission.objects.filter(permission_role=new_role).order_by("business_function"))
             _write_history(
@@ -395,6 +433,7 @@ def set_staff_status(request, target_id, *, enabled, reason="", expected_updated
         with transaction.atomic():
             _lock_management()
             actor = _require_permission(request, "STAFF_ACCOUNT", "manage")
+            before_operators = _management_operator_counts()
             user = SystemUser.objects.select_for_update().get(pk=target_id, account_type=SystemUser.AccountType.STAFF)
             _check_version(user, expected_updated_at)
             current = user.account_status
@@ -422,6 +461,7 @@ def set_staff_status(request, target_id, *, enabled, reason="", expected_updated
             user.account_status = desired
             user.save(update_fields=("account_status", "updated_at"))
             _ensure_managers_remain()
+            _ensure_management_operators_remain(before_operators)
             _write_history(
                 entity="No.1", record_id=user.pk, operation=OperationHistory.OperationType.STATUS_CHANGE,
                 before=before, after=_user_snapshot(user), actor=actor, reason=action_reason,
@@ -495,6 +535,7 @@ def set_staff_role_status(request, target_id, *, enabled, reason="", expected_up
         with transaction.atomic():
             _lock_management()
             actor = _require_permission(request, "ROLE_MANAGE", "manage")
+            before_operators = _management_operator_counts()
             role = PermissionRole.objects.select_for_update().get(pk=target_id)
             _check_version(role, expected_updated_at)
             if role.target_account_group != PermissionRole.AccountGroup.STAFF:
@@ -527,6 +568,7 @@ def set_staff_role_status(request, target_id, *, enabled, reason="", expected_up
             role.status = desired
             role.save(update_fields=("status", "updated_at"))
             _ensure_managers_remain()
+            _ensure_management_operators_remain(before_operators)
             _write_history(
                 entity="No.2", record_id=role.pk, operation=OperationHistory.OperationType.STATUS_CHANGE,
                 before=before, after=_role_snapshot(role), actor=actor, reason=action_reason,
@@ -562,6 +604,7 @@ def update_role_permissions(request, target_id, permission_values, *, reason, ex
         with transaction.atomic():
             _lock_management()
             actor = _require_permission(request, "ROLE_MANAGE", "manage")
+            before_operators = _management_operator_counts()
             role = PermissionRole.objects.select_for_update().get(pk=target_id)
             if role.target_account_group != PermissionRole.AccountGroup.STAFF:
                 raise ManagementOperationError("家族・本人固定ロールの権限定義は変更できません。")
@@ -586,6 +629,7 @@ def update_role_permissions(request, target_id, permission_values, *, reason, ex
             if not changed:
                 raise ManagementOperationError("変更内容がありません。")
             _ensure_managers_remain()
+            _ensure_management_operators_remain(before_operators)
             for row, before, after in changed:
                 _write_history(
                     entity="No.3", record_id=row.pk, operation=OperationHistory.OperationType.UPDATE,
