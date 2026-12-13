@@ -171,6 +171,7 @@ from core.services.credential_issuance import (
 )
 from core.services.staff_permissions import has_staff_permission
 from core.services.operation_history_reader import authorized_operation_histories
+from core.services.operation_history_presentation import build_change_presentation, entity_display_name
 from core.services.system_log_reader import safe_error_info_label, system_logs_for_search
 from core.services.visit_schedule import (
     VisitScheduleOperationError,
@@ -1458,6 +1459,7 @@ def operation_history_list(request):
     page_urls = {}
     detail = None
     detail_change_json = ""
+    detail_change_presentation = None
     detail_error = False
     if form.is_valid() and not fetch_error:
         values = form.cleaned_data
@@ -1492,6 +1494,9 @@ def operation_history_list(request):
                     detail_error = True
                 elif detail.change_details is not None:
                     detail_change_json = json.dumps(detail.change_details, ensure_ascii=False, indent=2)
+                    detail_change_presentation = build_change_presentation(
+                        detail.target_entity, detail.operation_type, detail.change_details,
+                    )
             last_page = page_obj.paginator.num_pages
             visible_pages = {1, last_page, *range(max(1, page_obj.number - 2), min(last_page, page_obj.number + 2) + 1)}
             for page_number in sorted(visible_pages):
@@ -1509,6 +1514,7 @@ def operation_history_list(request):
     detail_urls = {}
     if page_obj is not None and not fetch_error:
         for history in page_obj.object_list:
+            history.target_entity_label = entity_display_name(history.target_entity)
             params = request.GET.copy()
             params["detail"] = str(history.pk)
             detail_urls[history.pk] = f"{request.path}?{urlencode(params, doseq=True)}"
@@ -1518,8 +1524,12 @@ def operation_history_list(request):
         "form": form,
         "page_obj": page_obj,
         "page_urls": page_urls,
+        "previous_page_url": page_urls.get(page_obj.previous_page_number()) if page_obj and page_obj.has_previous() else "",
+        "next_page_url": page_urls.get(page_obj.next_page_number()) if page_obj and page_obj.has_next() else "",
         "detail": detail,
         "detail_change_json": detail_change_json,
+        "detail_entity_label": entity_display_name(detail.target_entity) if detail else "",
+        "detail_change_presentation": detail_change_presentation,
         "detail_error": detail_error,
         "detail_urls": detail_urls,
         "fetch_error": fetch_error,

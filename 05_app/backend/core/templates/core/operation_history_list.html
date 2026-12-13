@@ -1,79 +1,184 @@
-<!doctype html>
+{% load static %}<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>変更・操作履歴 | Project A</title>
-  <style>
-    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; font-family: system-ui, sans-serif; }
-    main { max-width: 90rem; margin: auto; padding: 1.25rem; background: #fff; border: 1px solid #d7dde3; border-radius: .5rem; }
-    section { margin: 1rem 0; padding: 1rem; border: 1px solid #d7dde3; border-radius: .4rem; }
-    form.filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .75rem; align-items: end; }
-    label { display: grid; gap: .25rem; } input, select, button { min-height: 2.5rem; padding: .4rem .6rem; font: inherit; }
-    select[multiple] { min-height: 8rem; } table { width: 100%; border-collapse: collapse; min-width: 68rem; }
-    th, td { border: 1px solid #d7dde3; padding: .45rem; text-align: left; vertical-align: top; }
-    .scroll { overflow-x: auto; } .error { color: #a32020; } .muted { color: #59636e; }
-    pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f7f9; padding: .75rem; }
-    .pages { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
-  </style>
+  <link rel="stylesheet" href="{% static 'core/staff-role-experience.css' %}?v=a49-1">
+  <link rel="stylesheet" href="{% static 'core/operation-history.css' %}?v=1">
+  <script defer src="{% static 'core/operation-history.js' %}?v=1"></script>
 </head>
-<body><main>
-  <p><a href="{% url 'staff-home' %}">職員ページ</a></p>
-  <h1>変更・操作履歴</h1>
-  <p class="muted">No.29に保存された履歴のみ表示します。変更内容の再構成、編集、削除、復元、CSV出力はできません。</p>
+<body class="sr-page oh-page">
+  <header class="sr-header oh-header">
+    <a class="sr-back" href="{% url 'staff-home' %}">管理・設定へ戻る</a>
+    <h1>変更・操作履歴</h1>
+    <span aria-hidden="true"></span>
+  </header>
 
-  <section aria-labelledby="search-heading">
-    <h2 id="search-heading">検索条件</h2>
-    <form class="filters" method="get">
-      <label>{{ form.start_date.label }}{{ form.start_date }}{% if form.start_date.errors %}<span class="error">{{ form.start_date.errors }}</span>{% endif %}</label>
-      <label>{{ form.end_date.label }}{{ form.end_date }}{% if form.end_date.errors %}<span class="error">{{ form.end_date.errors }}</span>{% endif %}</label>
-      <label>{{ form.operation_types.label }}{{ form.operation_types }}{% if form.operation_types.errors %}<span class="error">{{ form.operation_types.errors }}</span>{% endif %}</label>
-      <label>{{ form.target_entity.label }}{{ form.target_entity }}{% if form.target_entity.errors %}<span class="error">{{ form.target_entity.errors }}</span>{% endif %}</label>
-      <label>{{ form.actor_name.label }}{{ form.actor_name }}<span class="muted">氏名を入力して候補を検索し、次にIDを選択してください。</span>{% if form.actor_name.errors %}<span class="error">{{ form.actor_name.errors }}</span>{% endif %}</label>
-      <label>{{ form.actor_id.label }}{{ form.actor_id }}{% if form.actor_id.errors %}<span class="error">{{ form.actor_id.errors }}</span>{% endif %}</label>
-      <label>{{ form.actor_type.label }}{{ form.actor_type }}{% if form.actor_type.errors %}<span class="error">{{ form.actor_type.errors }}</span>{% endif %}</label>
-      <label>{{ form.target_record_id.label }}{{ form.target_record_id }}{% if form.target_record_id.errors %}<span class="error">{{ form.target_record_id.errors }}</span>{% endif %}</label>
-      {% if form.non_field_errors %}<div class="error">{{ form.non_field_errors }}</div>{% endif %}
-      <button type="submit">検索</button>
-    </form>
-  </section>
+  <main class="sr-shell oh-shell">
+    <div class="sr-toolbar oh-toolbar">
+      <div>
+        <p class="sr-breadcrumb">管理・設定 › 記録・確認</p>
+        <h2>変更・操作履歴</h2>
+      </div>
+    </div>
+    <p class="oh-lead">施設内の操作や変更の履歴を確認できます。履歴は閲覧専用です。</p>
 
-  {% if fetch_error %}<p class="error" role="alert">履歴を取得できませんでした。時間をおいて再度お試しください。</p>
-  {% elif not search_valid %}<p class="muted">入力内容を確認してください。条件が正しい場合に検索します。</p>
-  {% elif page_obj %}
-    <section aria-labelledby="results-heading">
-      <h2 id="results-heading">検索結果</h2>
-      {% if page_obj.paginator.count == 0 %}<p>該当する履歴はありません。</p>
-      {% else %}
-        <p>{{ page_obj.paginator.count }}件／{{ page_obj.number }}ページ目</p>
-        <div class="scroll"><table>
-          <thead><tr><th>操作日時</th><th>操作種別</th><th>対象Entity</th><th>対象レコードID</th><th>実行主体</th><th>詳細</th></tr></thead>
-          <tbody>{% for row in page_obj %}<tr>
-            <td>{{ row.operated_at|date:"Y-m-d H:i:s" }}</td><td>{{ row.operation_type }}</td>
-            <td>{{ row.target_entity }}</td><td>{{ row.target_record_id }}</td>
-            <td>{% if row.actor_type == 'システム' %}システム{% else %}{{ row.actor.full_name }}（ID: {{ row.actor_id }}）{% endif %}</td>
-            <td><a href="{{ row.detail_url }}">保存内容を確認</a></td>
-          </tr>{% endfor %}</tbody>
-        </table></div>
-        <nav class="pages" aria-label="検索結果ページ">
-          {% for page_number, page_url in page_urls.items %}<a href="{{ page_url }}"{% if page_number == page_obj.number %} aria-current="page"{% endif %}>{{ page_number }}</a>{% endfor %}
-        </nav>
-      {% endif %}
+    {% if fetch_error %}
+      <p class="oh-alert" role="alert">履歴を取得できませんでした。時間をおいて再度お試しください。</p>
+    {% endif %}
+
+    <section class="sr-card oh-filter-card" aria-labelledby="oh-filter-title">
+      <div class="oh-section-heading">
+        <div><span class="oh-section-kicker">条件を指定</span><h2 id="oh-filter-title">検索条件</h2></div>
+        <p>初期表示は直近30日です。条件を指定せず検索すると、期間内の履歴を表示します。</p>
+      </div>
+      <form class="oh-filter-form" method="get" action="{% url 'operation-history-list' %}">
+        <div class="oh-filter-grid">
+          <fieldset class="oh-fieldset oh-date-range">
+            <legend>{{ form.start_date.label }}・{{ form.end_date.label }}</legend>
+            <label class="oh-field"><span>開始</span>{{ form.start_date }}</label>
+            <span class="oh-range-separator" aria-hidden="true">〜</span>
+            <label class="oh-field"><span>終了</span>{{ form.end_date }}</label>
+            {% if form.start_date.errors %}<span class="oh-error">{{ form.start_date.errors }}</span>{% endif %}
+            {% if form.end_date.errors %}<span class="oh-error">{{ form.end_date.errors }}</span>{% endif %}
+          </fieldset>
+
+          <fieldset class="oh-fieldset oh-operation-field">
+            <legend>{{ form.operation_types.label }}</legend>
+            <div class="oh-operation-checks">{{ form.operation_types }}</div>
+            {% if form.operation_types.errors %}<span class="oh-error">{{ form.operation_types.errors }}</span>{% endif %}
+          </fieldset>
+
+          <div class="oh-field-pair">
+            <label class="oh-field"><span>{{ form.target_entity.label }}</span>{{ form.target_entity }}</label>
+            <label class="oh-field"><span>{{ form.target_record_id.label }}</span>{{ form.target_record_id }}</label>
+            {% if form.target_entity.errors %}<span class="oh-error">{{ form.target_entity.errors }}</span>{% endif %}
+            {% if form.target_record_id.errors %}<span class="oh-error">{{ form.target_record_id.errors }}</span>{% endif %}
+          </div>
+
+          <div class="oh-field-pair oh-actor-pair">
+            <label class="oh-field"><span>{{ form.actor_name.label }}</span>{{ form.actor_name }}<small>氏名を入力して検索し、候補から操作者を選択してください。</small></label>
+            <label class="oh-field"><span>{{ form.actor_id.label }}</span>{{ form.actor_id }}</label>
+            {% if form.actor_name.errors %}<span class="oh-error">{{ form.actor_name.errors }}</span>{% endif %}
+            {% if form.actor_id.errors %}<span class="oh-error">{{ form.actor_id.errors }}</span>{% endif %}
+          </div>
+
+          <label class="oh-field oh-actor-type"><span>{{ form.actor_type.label }}</span>{{ form.actor_type }}{% if form.actor_type.errors %}<span class="oh-error">{{ form.actor_type.errors }}</span>{% endif %}</label>
+        </div>
+        {% if form.non_field_errors %}<p class="oh-error" role="alert">{{ form.non_field_errors }}</p>{% endif %}
+        <div class="oh-filter-actions">
+          <button class="sr-button" type="submit">検索する</button>
+          <a class="sr-button sr-button--secondary" href="{% url 'operation-history-list' %}">条件をクリア</a>
+        </div>
+      </form>
     </section>
-  {% endif %}
 
-  {% if detail_error %}<section><p class="error" role="alert">この履歴は表示できません。</p></section>
-  {% elif detail %}<section aria-labelledby="detail-heading">
-    <h2 id="detail-heading">履歴詳細</h2>
-    <dl>
-      <dt>変更操作履歴ID</dt><dd>{{ detail.pk }}</dd>
-      <dt>対象Entity</dt><dd>{{ detail.target_entity }}</dd>
-      <dt>対象レコードID</dt><dd>{{ detail.target_record_id }}</dd>
-      <dt>操作種別</dt><dd>{{ detail.operation_type }}</dd>
-      <dt>実行主体区分</dt><dd>{{ detail.actor_type }}</dd>
-      <dt>操作者</dt><dd>{% if detail.actor_id %}{{ detail.actor.full_name }}（ID: {{ detail.actor_id }}）{% else %}システム{% endif %}</dd>
-      <dt>操作日時</dt><dd>{{ detail.operated_at|date:"Y-m-d H:i:s" }}</dd>
-      <dt>変更内容</dt><dd>{% if detail.change_details is None %}変更内容の記録がありません{% else %}<pre>{{ detail_change_json }}</pre>{% endif %}</dd>
-    </dl>
-  </section>{% endif %}
-</main></body></html>
+    {% if not search_valid and not fetch_error %}
+      <p class="oh-alert" role="alert">検索条件を確認してください。対象レコードIDには対象Entityを指定してください。</p>
+    {% elif page_obj %}
+      <section class="sr-card oh-results" aria-labelledby="oh-results-title">
+        <div class="oh-results-heading">
+          <div><span class="oh-section-kicker">保存済みの記録</span><h2 id="oh-results-title">検索結果</h2></div>
+          <p class="oh-result-count">{% if page_obj.paginator.count %}<strong>{{ page_obj.paginator.count }}</strong>件{% else %}<strong>0</strong>件{% endif %}</p>
+        </div>
+
+        {% if page_obj.paginator.count %}
+          <p class="oh-result-range">{{ page_obj.start_index }}〜{{ page_obj.end_index }}件目を表示（全{{ page_obj.paginator.count }}件）</p>
+          {% if page_obj.paginator.num_pages > 1 %}
+            <nav class="oh-pagination" aria-label="検索結果のページ切替（上）">
+              {% if page_obj.has_previous %}<a class="sr-button sr-button--secondary sr-button--small" href="{{ previous_page_url }}">前へ</a>{% else %}<span class="oh-page-spacer"></span>{% endif %}
+              <span>ページ {{ page_obj.number }}／{{ page_obj.paginator.num_pages }}</span>
+              {% if page_obj.has_next %}<a class="sr-button sr-button--secondary sr-button--small" href="{{ next_page_url }}">次へ</a>{% else %}<span class="oh-page-spacer"></span>{% endif %}
+            </nav>
+          {% endif %}
+        {% endif %}
+
+        {% if page_obj.paginator.count %}
+          <div class="oh-table-scroll" tabindex="0" aria-label="履歴一覧。狭い画面では左右にスクロールできます。">
+            <table class="oh-history-table">
+              <thead><tr><th scope="col">操作日時</th><th scope="col">操作種別</th><th scope="col">対象</th><th scope="col">実行主体</th><th scope="col">詳細</th></tr></thead>
+              <tbody>
+                {% for row in page_obj %}
+                  <tr>
+                    <td class="oh-date-cell">{{ row.operated_at|date:"Y-m-d H:i:s" }}</td>
+                    <td><span class="oh-operation-badge">{{ row.operation_type }}</span></td>
+                    <td><span class="oh-entity-name">{{ row.target_entity_label }}</span><span class="oh-record-id">レコードID：{{ row.target_record_id }}</span></td>
+                    <td>{% if row.actor_type == 'システム' %}<span class="oh-actor-system">システム</span>{% else %}<span class="oh-actor-name">{{ row.actor.full_name }}</span><span class="oh-record-id">利用者ID：{{ row.actor_id }}</span>{% endif %}</td>
+                    <td><a class="sr-button sr-button--secondary sr-button--small oh-detail-link" href="{{ row.detail_url }}" data-history-detail-link>詳細</a></td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          {% if page_obj.paginator.num_pages > 1 %}
+            <nav class="oh-pagination oh-pagination--bottom" aria-label="検索結果のページ切替（下）">
+              {% if page_obj.has_previous %}<a class="sr-button sr-button--secondary sr-button--small" href="{{ previous_page_url }}">前へ</a>{% else %}<span class="oh-page-spacer"></span>{% endif %}
+              <span>ページ {{ page_obj.number }}／{{ page_obj.paginator.num_pages }}</span>
+              {% if page_obj.has_next %}<a class="sr-button sr-button--secondary sr-button--small" href="{{ next_page_url }}">次へ</a>{% else %}<span class="oh-page-spacer"></span>{% endif %}
+            </nav>
+          {% endif %}
+        {% else %}
+          <p class="oh-empty">条件に一致する履歴はありません。</p>
+        {% endif %}
+      </section>
+    {% endif %}
+  </main>
+
+  {% if detail or detail_error %}
+    <dialog class="sr-dialog sr-dialog--wide oh-detail-dialog" open data-history-detail-dialog aria-labelledby="oh-detail-title">
+      <div class="sr-dialog-header oh-dialog-header">
+        <div><span>閲覧専用</span><h2 id="oh-detail-title">履歴詳細</h2></div>
+        <form method="dialog"><button class="sr-dialog-close" type="submit" aria-label="履歴詳細を閉じる">×</button></form>
+      </div>
+      <div class="sr-dialog-body oh-dialog-body">
+        {% if detail_error %}
+          <p class="oh-alert" role="alert">この履歴は表示できません。</p>
+        {% elif detail %}
+          <dl class="oh-detail-facts">
+            <div><dt>変更操作履歴ID</dt><dd>{{ detail.pk }}</dd></div>
+            <div><dt>対象業務</dt><dd>{{ detail_entity_label }}</dd></div>
+            <div><dt>対象レコードID</dt><dd>{{ detail.target_record_id }}</dd></div>
+            <div><dt>操作種別</dt><dd>{{ detail.operation_type }}</dd></div>
+            <div><dt>実行主体区分</dt><dd>{{ detail.actor_type }}</dd></div>
+            <div><dt>操作者</dt><dd>{% if detail.actor_id %}{{ detail.actor.full_name }}（利用者ID：{{ detail.actor_id }}）{% else %}システム{% endif %}</dd></div>
+            <div><dt>操作日時</dt><dd>{{ detail.operated_at|date:"Y-m-d H:i:s" }}</dd></div>
+          </dl>
+
+          <section class="oh-change-section" aria-labelledby="oh-change-title">
+            <div class="oh-change-heading"><span class="oh-section-kicker">No.29に保存された値</span><h3 id="oh-change-title">変更内容</h3></div>
+            {% if detail.change_details is None %}
+              <p class="oh-no-details">変更内容の記録がありません。</p>
+            {% elif detail_change_presentation %}
+              <h4>{{ detail_change_presentation.heading }}</h4>
+              {% if detail_change_presentation.mode == 'comparison' %}
+                <div class="oh-value-table-wrap"><table class="oh-value-table"><thead><tr><th scope="col">項目</th><th scope="col">変更前</th><th scope="col">変更後</th></tr></thead><tbody>
+                  {% for item in detail_change_presentation.rows %}<tr><th scope="row">{{ item.label }}</th><td>{{ item.before }}</td><td>{{ item.after }}</td></tr>{% endfor %}
+                </tbody></table></div>
+              {% else %}
+                <div class="oh-value-table-wrap"><table class="oh-value-table"><thead><tr><th scope="col">項目</th><th scope="col">保存値</th></tr></thead><tbody>
+                  {% for item in detail_change_presentation.rows %}<tr><th scope="row">{{ item.label }}</th><td>{{ item.value }}</td></tr>{% endfor %}
+                </tbody></table></div>
+              {% endif %}
+              {% if detail_change_presentation.extras %}<h4>その他の保存情報</h4><dl class="oh-extra-facts">{% for item in detail_change_presentation.extras %}<div><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div>{% endfor %}</dl>{% endif %}
+            {% else %}
+              <p class="oh-muted">保存形式を安全に表形式へ対応付けできないため、元のJSONを表示します。</p>
+            {% endif %}
+
+            {% if detail.change_details is not None %}
+              <details class="oh-json-details">
+                <summary>保存内容をJSONで確認</summary>
+                <pre>{{ detail_change_json }}</pre>
+              </details>
+            {% endif %}
+          </section>
+        {% endif %}
+      </div>
+      <div class="sr-dialog-footer oh-dialog-footer">
+        <span>履歴は閲覧専用です。保存内容は変更されません。</span>
+        <form method="dialog"><button class="sr-button sr-button--secondary" type="submit" data-history-detail-close>閉じる</button></form>
+      </div>
+    </dialog>
+  {% endif %}
+</body>
+</html>

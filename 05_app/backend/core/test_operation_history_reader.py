@@ -340,6 +340,11 @@ class OperationHistoryReaderTests(TestCase):
         self.assertEqual(first.context["page_obj"].paginator.count, 51)
         self.assertEqual(len(first.context["page_obj"].object_list), 50)
         self.assertEqual(len(second.context["page_obj"].object_list), 1)
+        self.assertEqual(first.context["previous_page_url"], "")
+        self.assertIn("target_entity=No.32", first.context["next_page_url"])
+        self.assertIn("page=2", first.context["next_page_url"])
+        self.assertIn("page=1", second.context["previous_page_url"])
+        self.assertContains(first, 'type="checkbox"')
         ordered_ids = [item.pk for item in first.context["page_obj"].object_list]
         self.assertEqual(ordered_ids, sorted(ordered_ids))
 

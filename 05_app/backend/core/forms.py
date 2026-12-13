@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from core.models import ActivityMaster, ActivityObservationRecord, ActivityPlan, ActivityRecord, BathRecord, FacilityCalendar, FacilityOperationVersion, FacilityUser, FunctionPermission, MealMenu, MealMenuSource, MealRecord, OtherRecord, PermissionRole, Photo, SystemUser, VisitPlanChange, WeeklyPlanVersion
 from core.services.staff_account_management import FUNCTION_CODES, OPERATION_FIELDS
-from core.services.operation_history_reader import ENTITY_CHOICES
+from core.services.operation_history_presentation import ENTITY_DISPLAY_CHOICES
 
 
 class StaffLoginForm(forms.Form):
@@ -72,12 +72,13 @@ class OperationHistorySearchForm(forms.Form):
     end_date = forms.DateField(required=False, input_formats=("%Y-%m-%d",), label="操作日時（終了）")
     operation_types = forms.MultipleChoiceField(
         required=False, label="操作種別",
+        widget=forms.CheckboxSelectMultiple(attrs={"class": "oh-operation-check-list"}),
         choices=tuple((value, value) for value in (
             "登録", "変更", "削除", "状態変更", "関連追加", "関連削除", "確認",
         )),
     )
     target_entity = forms.ChoiceField(
-        required=False, label="対象Entity", choices=(("", "全て"), *ENTITY_CHOICES),
+        required=False, label="対象Entity", choices=(("", "全て"), *ENTITY_DISPLAY_CHOICES),
     )
     actor_name = forms.CharField(required=False, strip=True, max_length=100, label="操作者氏名検索")
     actor_id = forms.ChoiceField(required=False, label="操作者（システム利用者ID）", choices=(("", "全て"),))
