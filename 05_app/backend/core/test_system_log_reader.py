@@ -1,6 +1,7 @@
 from datetime import timedelta
 from unittest.mock import patch
 
+from django import forms
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -109,12 +110,14 @@ class SystemLogReaderTests(TestCase):
         self.assertEqual(response.context["form"].initial["start_date"], today - timedelta(days=6))
         self.assertEqual(response.context["form"].initial["end_date"], today)
         self.assertEqual(response.context["form"].initial["log_levels"], ["WARN", "ERROR"])
+        self.assertIsInstance(response.context["form"].fields["log_levels"].widget, forms.CheckboxSelectMultiple)
+        self.assertContains(response, 'type="checkbox" name="log_levels" value="INFO"')
 
     def test_info_search_and_combined_filters(self):
         self.grant("SYSTEM_LOG_VIEW")
         today = timezone.localdate()
         match = self.log(level="INFO", source="core.alpha", details="target event")
-        self.log(level="WARN", source="core.alpha", details="target event")
+        warn_match = self.log(level="WARN", source="core.alpha", details="target event")
         self.log(level="INFO", source="core.beta", details="target event")
         self.sign_in()
 
@@ -125,6 +128,13 @@ class SystemLogReaderTests(TestCase):
 
         self.assertEqual(response.context["page_obj"].paginator.count, 1)
         self.assertEqual(response.context["page_obj"].object_list[0].pk, match.pk)
+
+        warn_only = self.client.get(reverse("system-log-list"), {
+            "start_date": today.isoformat(), "end_date": today.isoformat(),
+            "log_levels": ["WARN"], "source": "alpha",
+        })
+        self.assertEqual(warn_only.context["page_obj"].paginator.count, 1)
+        self.assertEqual(warn_only.context["page_obj"].object_list[0].pk, warn_match.pk)
 
     def test_invalid_date_reverse_and_id_do_not_query(self):
         self.grant("SYSTEM_LOG_VIEW")
@@ -157,6 +167,44 @@ class SystemLogReaderTests(TestCase):
         self.assertEqual(first_ids, sorted(first_ids))
         self.assertIn("source=batch", first.context["page_urls"][2])
         self.assertEqual(second.context["page_obj"].object_list[0].pk, max(row.pk for row in rows))
+        self.assertIn("source=batch", first.context["next_page_url"])
+        self.assertIn("log_levels=WARN", first.context["next_page_url"])
+        self.assertIn("page=1", second.context["previous_page_url"])
+        self.assertContains(first, 'aria-label="検索結果のページ切替（上）"')
+        self.assertContains(first, 'aria-label="検索結果のページ切替（下）"')
+        self.assertContains(first, 'class="sl-page-number is-current" href="/staff/system-logs/?')
+        self.assertContains(first, 'class="sl-page-number" href="/staff/system-logs/?')
+        self.assertEqual(first.content.decode().count('>2</a>'), 2)
+        self.assertEqual(first.content.decode().count('>1</a>'), 2)
+        self.assertEqual(second.content.decode().count('aria-current="page"'), 2)
+        self.assertIn('page=2', first.content.decode())
+        self.assertIn('page=2', second.content.decode())
+        self.assertEqual(first.content.decode().count('ページ 1 / 2'), 2)
+        self.assertEqual(second.content.decode().count('ページ 2 / 2'), 2)
+        self.assertEqual(first.content.decode().count('sl-pagination-control is-disabled" aria-disabled="true">前へ'), 2)
+        self.assertEqual(second.content.decode().count('sl-pagination-control is-disabled" aria-disabled="true">次へ'), 2)
+        self.assertContains(first, "1〜50件目を表示（全51件）")
+        self.assertContains(second, "51〜51件目を表示（全51件）")
+        self.assertEqual(first.content.decode().count("<tr>"), 51)
+        self.assertEqual(second.content.decode().count("<tr>"), 2)
+
+    def test_detail_is_rendered_in_modal_and_keeps_current_page_filters(self):
+        self.grant("SYSTEM_LOG_VIEW")
+        when = timezone.now()
+        rows = [self.log(level="WARN", when=when, source="batch") for _ in range(51)]
+        self.sign_in()
+        filters = {"start_date": "", "end_date": "", "log_levels": ["WARN"], "source": "batch", "page": "2"}
+
+        response = self.client.get(reverse("system-log-list"), {**filters, "detail": str(rows[-1].pk)})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.context["detail"])
+        self.assertContains(response, '<dialog class="sr-dialog sr-dialog--wide sl-detail-dialog"')
+        detail_url = response.context["detail_urls"][rows[-1].pk]
+        for value in ("page=2", "log_levels=WARN", "source=batch"):
+            self.assertIn(value, detail_url)
+        self.assertIsNone(response.context["next_page_url"])
+        self.assertIn("page=1", response.context["previous_page_url"])
 
     def test_null_attributes_render_as_dash_and_error_formats_are_fail_closed(self):
         self.grant("SYSTEM_LOG_VIEW")
@@ -170,6 +218,7 @@ class SystemLogReaderTests(TestCase):
         unknown_response = self.client.get(reverse("system-log-list"), {"start_date": "", "end_date": "", "detail": str(unknown.pk)})
 
         self.assertContains(response, "祝日CSV処理のエラー（HOLIDAY_IMPORT_ERROR）")
+        self.assertContains(response, "data-system-log-dialog")
         self.assertContains(response, "関連情報</dt><dd>－")
         self.assertContains(old_response, "安全性未確認のため詳細非表示")
         self.assertNotContains(old_response, "legacy secret")

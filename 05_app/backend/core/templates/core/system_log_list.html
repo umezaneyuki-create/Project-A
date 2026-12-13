@@ -1,71 +1,158 @@
-<!doctype html>
+{% load static %}<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>システムログ | Project A</title>
-  <style>
-    body { margin: 0; padding: 1.25rem; color: #20252b; background: #f5f7f9; font-family: system-ui, sans-serif; }
-    main { max-width: 72rem; margin: 2vh auto; padding: 1.5rem; background: #fff; border: 1px solid #d7dde3; border-radius: .5rem; }
-    .error { color: #a32020; } .muted { color: #59636e; } .scroll { overflow-x: auto; }
-    table { border-collapse: collapse; width: 100%; } th, td { padding: .5rem; border-bottom: 1px solid #d7dde3; text-align: left; }
-    pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-    fieldset { margin: 1rem 0; border: 1px solid #d7dde3; }
-  </style>
+  <link rel="stylesheet" href="{% static 'core/staff-role-experience.css' %}?v=a410-1">
+  <link rel="stylesheet" href="{% static 'core/system-log.css' %}?v=1">
+  <script defer src="{% static 'core/system-log.js' %}?v=1"></script>
 </head>
-<body>
-<main>
-  <h1>システムログ</h1>
-  <p>読み取り専用です。ERRORは記録時のログレベルを示し、現在も障害が続いていることを示しません。</p>
-  <form method="get">
-    {{ form.as_p }}
-    {% if form.non_field_errors %}<div class="error">{{ form.non_field_errors }}</div>{% endif %}
-    <button type="submit">検索</button>
-    <button type="button" onclick="window.location.reload()">再読み込み</button>
-  </form>
+<body class="sr-page sl-page">
+  <header class="sr-header sl-header">
+    <a class="sr-back" href="{% url 'staff-home' %}">管理・設定へ戻る</a>
+    <h1>システムログ</h1>
+    <span aria-hidden="true"></span>
+  </header>
 
-  {% if not search_valid %}<p role="alert">検索条件を確認してください。</p>
-  {% elif fetch_error %}<p class="error" role="alert">システムログを取得できませんでした。時間をおいて再度お試しください。</p>
-  {% elif page_obj is not None %}
-    <section aria-labelledby="results-heading">
-      <h2 id="results-heading">検索結果</h2>
-      {% if page_obj.paginator.count == 0 %}<p>該当するログはありません。</p>
-      {% else %}
-        <p>{{ page_obj.paginator.count }}件／{{ page_obj.number }}ページ目</p>
-        <div class="scroll"><table>
-          <thead><tr><th>発生日時</th><th>レベル</th><th>発生箇所・処理</th><th>事象概要</th><th>詳細</th></tr></thead>
-          <tbody>{% for log in page_obj.object_list %}<tr>
-            <td>{{ log.occurred_at|date:"Y-m-d H:i:s" }}</td>
-            <td>{{ log.log_level }}</td>
-            <td>{{ log.source }}</td>
-            <td>{{ log.event_details }}</td>
-            <td><a href="{{ log.detail_url }}">詳細</a></td>
-          </tr>{% endfor %}</tbody>
-        </table></div>
-        <nav aria-label="検索結果ページ">
-          {% for page_number, page_url in page_urls.items %}<a href="{{ page_url }}"{% if page_number == page_obj.number %} aria-current="page"{% endif %}>{{ page_number }}</a> {% endfor %}
-        </nav>
-      {% endif %}
+  <main class="sr-shell sl-shell">
+    <div class="sr-toolbar sl-toolbar">
+      <div>
+        <p class="sr-breadcrumb">管理・設定 › 記録・確認</p>
+        <h2>システムログ</h2>
+      </div>
+      <span class="sl-readonly-badge">閲覧専用</span>
+    </div>
+    <p class="sr-lead sl-lead">システムで発生した事象の記録を確認できます。ログは閲覧専用です。</p>
+    <p class="sl-notice" role="note">ERRORは記録時のログレベルを示し、現在も障害が続いていることを示しません。</p>
+
+    {% if fetch_error %}
+      <p class="sl-alert" role="alert">システムログを取得できませんでした。時間をおいて再度お試しください。</p>
+    {% endif %}
+
+    <section class="sr-card sl-filter-card" aria-labelledby="sl-filter-title">
+      <div class="sl-section-heading">
+        <div><span class="sl-section-kicker">条件を指定</span><h2 id="sl-filter-title">検索条件</h2></div>
+        <p>初期表示は直近7日間のWARN・ERRORです。</p>
+      </div>
+      <form class="sl-filter-form" method="get" action="{% url 'system-log-list' %}">
+        <div class="sl-filter-grid">
+          <fieldset class="sl-fieldset sl-date-range">
+            <legend>発生日</legend>
+            <label class="sl-field"><span>開始</span>{{ form.start_date }}</label>
+            <span class="sl-range-separator" aria-hidden="true">〜</span>
+            <label class="sl-field"><span>終了</span>{{ form.end_date }}</label>
+            {% if form.start_date.errors %}<span class="sl-error">{{ form.start_date.errors }}</span>{% endif %}
+            {% if form.end_date.errors %}<span class="sl-error">{{ form.end_date.errors }}</span>{% endif %}
+          </fieldset>
+
+          <fieldset class="sl-fieldset sl-level-field">
+            <legend>{{ form.log_levels.label }}</legend>
+            <div class="sl-level-options">{{ form.log_levels }}</div>
+            {% if form.log_levels.errors %}<span class="sl-error">{{ form.log_levels.errors }}</span>{% endif %}
+          </fieldset>
+
+          <label class="sl-field"><span>{{ form.source.label }}</span>{{ form.source }}<small>入力した文字を含む発生箇所・処理を検索します。</small>
+            {% if form.source.errors %}<span class="sl-error">{{ form.source.errors }}</span>{% endif %}
+          </label>
+
+          <label class="sl-field"><span>{{ form.system_log_id.label }}</span>{{ form.system_log_id }}<small>ログIDを完全一致で検索します。</small>
+            {% if form.system_log_id.errors %}<span class="sl-error">{{ form.system_log_id.errors }}</span>{% endif %}
+          </label>
+        </div>
+        {% if form.non_field_errors %}<p class="sl-error" role="alert">{{ form.non_field_errors }}</p>{% endif %}
+        {% if not search_valid and not fetch_error %}<p class="sl-alert sl-alert--error" role="alert">検索条件を確認してください。</p>{% endif %}
+        <div class="sl-filter-actions">
+          <button class="sr-button" type="submit">検索する</button>
+          <button class="sr-button sr-button--secondary" type="button" data-system-log-reload>再読み込み</button>
+        </div>
+      </form>
     </section>
-  {% endif %}
 
-  {% if detail_error %}<section><p role="alert">このログ詳細は表示できません。</p></section>
-  {% elif detail %}<section aria-labelledby="detail-heading">
-    <h2 id="detail-heading">ログ詳細</h2>
-    <dl>
-      <dt>システムログID</dt><dd>{{ detail.pk }}</dd>
-      <dt>発生日時</dt><dd>{{ detail.occurred_at|date:"Y-m-d H:i:s" }}</dd>
-      <dt>ログレベル</dt><dd>{{ detail.log_level }}</dd>
-      <dt>発生箇所・処理</dt><dd>{{ detail.source }}</dd>
-      <dt>事象内容</dt><dd>{{ detail.event_details }}</dd>
-      <dt>関連情報</dt><dd>{% if detail.related_info is None %}－{% else %}<pre>{{ related_info_json }}</pre>{% endif %}</dd>
-      <dt>エラー情報</dt><dd>
-        {% if detail.error_info is None %}－
-        {% elif error_info_label %}{{ error_info_label }}
-        {% else %}<span class="muted">安全性未確認のため詳細非表示</span>{% endif %}
-      </dd>
-    </dl>
-  </section>{% endif %}
-</main>
+    {% if page_obj is not None and search_valid and not fetch_error %}
+      <section class="sr-card sl-results" aria-labelledby="sl-results-title">
+        <div class="sl-results-heading">
+          <div><span class="sl-section-kicker">保存済みの記録</span><h2 id="sl-results-title">検索結果</h2></div>
+          <p class="sl-result-count"><strong>{{ page_obj.paginator.count }}</strong>件</p>
+        </div>
+
+        {% if page_obj.paginator.count %}
+          <p class="sl-result-range">{{ page_obj.start_index }}〜{{ page_obj.end_index }}件目を表示（全{{ page_obj.paginator.count }}件）</p>
+          {% if page_obj.paginator.num_pages > 1 %}
+            <nav class="sl-pagination" aria-label="検索結果のページ切替（上）">
+              <div class="sl-pagination-controls">
+                {% if previous_page_url %}<a class="sl-pagination-control" href="{{ previous_page_url }}">前へ</a>{% else %}<span class="sl-pagination-control is-disabled" aria-disabled="true">前へ</span>{% endif %}
+                <span class="sl-page-number-group">
+                {% for page_number, page_url in page_urls.items %}<a class="sl-page-number{% if page_number == page_obj.number %} is-current{% endif %}" href="{{ page_url }}"{% if page_number == page_obj.number %} aria-current="page"{% endif %}>{{ page_number }}</a>{% endfor %}
+                </span>
+                {% if next_page_url %}<a class="sl-pagination-control" href="{{ next_page_url }}">次へ</a>{% else %}<span class="sl-pagination-control is-disabled" aria-disabled="true">次へ</span>{% endif %}
+              </div>
+              <span class="sl-page-status" aria-live="polite">ページ {{ page_obj.number }} / {{ page_obj.paginator.num_pages }}</span>
+            </nav>
+          {% endif %}
+
+          <div class="sl-table-scroll" tabindex="0" aria-label="システムログ一覧。狭い画面では左右にスクロールできます。">
+            <table class="sl-log-table">
+              <thead><tr><th scope="col">発生日時</th><th scope="col">レベル</th><th scope="col">発生箇所・処理</th><th scope="col">事象概要</th><th scope="col">詳細</th></tr></thead>
+              <tbody>
+                {% for log in page_obj.object_list %}
+                  <tr>
+                    <td class="sl-date-cell">{{ log.occurred_at|date:"Y-m-d H:i:s" }}</td>
+                    <td><span class="sl-level-badge sl-level-badge--{{ log.log_level|lower }}">{{ log.log_level }}</span></td>
+                    <td class="sl-source-cell">{{ log.source }}</td>
+                    <td class="sl-event-cell">{{ log.event_details }}</td>
+                    <td><a class="sr-button sr-button--secondary sr-button--small sl-detail-link" href="{{ log.detail_url }}" data-system-log-detail-link>詳細</a></td>
+                  </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+
+          {% if page_obj.paginator.num_pages > 1 %}
+            <nav class="sl-pagination sl-pagination--bottom" aria-label="検索結果のページ切替（下）">
+              <div class="sl-pagination-controls">
+                {% if previous_page_url %}<a class="sl-pagination-control" href="{{ previous_page_url }}">前へ</a>{% else %}<span class="sl-pagination-control is-disabled" aria-disabled="true">前へ</span>{% endif %}
+                <span class="sl-page-number-group">
+                {% for page_number, page_url in page_urls.items %}<a class="sl-page-number{% if page_number == page_obj.number %} is-current{% endif %}" href="{{ page_url }}"{% if page_number == page_obj.number %} aria-current="page"{% endif %}>{{ page_number }}</a>{% endfor %}
+                </span>
+                {% if next_page_url %}<a class="sl-pagination-control" href="{{ next_page_url }}">次へ</a>{% else %}<span class="sl-pagination-control is-disabled" aria-disabled="true">次へ</span>{% endif %}
+              </div>
+              <span class="sl-page-status" aria-live="polite">ページ {{ page_obj.number }} / {{ page_obj.paginator.num_pages }}</span>
+            </nav>
+          {% endif %}
+        {% else %}
+          <p class="sl-empty">該当するログはありません。</p>
+        {% endif %}
+      </section>
+    {% endif %}
+  </main>
+
+  {% if detail or detail_error %}
+    <dialog class="sr-dialog sr-dialog--wide sl-detail-dialog" open data-system-log-dialog aria-labelledby="sl-detail-title">
+      <div class="sr-dialog-header sl-dialog-header">
+        <div><span>閲覧専用</span><h2 id="sl-detail-title">ログ詳細</h2></div>
+        <form method="dialog"><button class="sr-dialog-close" type="submit" aria-label="ログ詳細を閉じる">×</button></form>
+      </div>
+      <div class="sr-dialog-body sl-dialog-body">
+        {% if detail_error %}
+          <p class="sl-alert sl-alert--error" role="alert">このログ詳細は表示できません。</p>
+        {% elif detail %}
+          <dl class="sl-detail-facts">
+            <div><dt>システムログID</dt><dd>{{ detail.pk }}</dd></div>
+            <div><dt>発生日時</dt><dd>{{ detail.occurred_at|date:"Y-m-d H:i:s" }}</dd></div>
+            <div><dt>ログレベル</dt><dd><span class="sl-level-badge sl-level-badge--{{ detail.log_level|lower }}">{{ detail.log_level }}</span></dd></div>
+            <div><dt>発生箇所・処理</dt><dd>{{ detail.source }}</dd></div>
+            <div class="sl-detail-fact--wide"><dt>事象内容</dt><dd>{{ detail.event_details }}</dd></div>
+            <div class="sl-detail-fact--wide"><dt>関連情報</dt><dd>{% if detail.related_info is None %}－{% else %}<pre>{{ related_info_json }}</pre>{% endif %}</dd></div>
+            <div class="sl-detail-fact--wide"><dt>エラー情報</dt><dd>{% if detail.error_info is None %}－{% elif error_info_label %}{{ error_info_label }}{% else %}<span class="sl-muted">安全性未確認のため詳細非表示</span>{% endif %}</dd></div>
+          </dl>
+        {% endif %}
+      </div>
+      <div class="sr-dialog-footer sl-dialog-footer">
+        <span>ログは閲覧専用です。保存内容は変更されません。</span>
+        <form method="dialog"><button class="sr-button sr-button--secondary" type="submit" data-system-log-detail-close>閉じる</button></form>
+      </div>
+    </dialog>
+  {% endif %}
 </body>
 </html>

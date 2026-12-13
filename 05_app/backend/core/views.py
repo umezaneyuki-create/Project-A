@@ -1557,6 +1557,8 @@ def system_log_list(request):
     })
     page_obj = None
     page_urls = {}
+    previous_page_url = None
+    next_page_url = None
     detail = None
     related_info_json = ""
     error_info_label = None
@@ -1587,10 +1589,16 @@ def system_log_list(request):
                 params.pop("detail", None)
                 params["page"] = str(page_number)
                 page_urls[page_number] = f"{request.path}?{urlencode(params, doseq=True)}"
+            if page_obj.has_previous():
+                previous_page_url = page_urls.get(page_obj.previous_page_number())
+            if page_obj.has_next():
+                next_page_url = page_urls.get(page_obj.next_page_number())
         except Exception:
             page_obj = None
             detail = None
             page_urls = {}
+            previous_page_url = None
+            next_page_url = None
             fetch_error = True
 
     detail_urls = {}
@@ -1605,6 +1613,8 @@ def system_log_list(request):
         "form": form,
         "page_obj": page_obj,
         "page_urls": page_urls,
+        "previous_page_url": previous_page_url,
+        "next_page_url": next_page_url,
         "detail": detail,
         "detail_error": detail_error,
         "detail_urls": detail_urls,

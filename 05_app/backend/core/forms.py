@@ -114,6 +114,7 @@ class SystemLogSearchForm(forms.Form):
     log_levels = forms.MultipleChoiceField(
         required=False, label="ログレベル",
         choices=(("INFO", "INFO"), ("WARN", "WARN"), ("ERROR", "ERROR")),
+        widget=forms.CheckboxSelectMultiple,
     )
     source = forms.CharField(required=False, strip=True, max_length=200, label="発生箇所・処理")
     system_log_id = forms.IntegerField(required=False, min_value=1, label="システムログID")
