@@ -1,58 +1,144 @@
-<!doctype html>
+{% load static %}<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% if is_new %}職員ロール登録{% else %}権限ロール詳細{% endif %} | Project A</title>
-  <style>
-    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; font-family: system-ui, sans-serif; }
-    main { max-width: 90rem; margin: auto; padding: 1.25rem; background: white; border: 1px solid #d7dde3; border-radius: .5rem; }
-    section { margin: 1.25rem 0; padding: 1rem; border: 1px solid #d7dde3; border-radius: .4rem; }
-    form.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: .75rem; align-items: end; }
-    label { display: grid; gap: .25rem; } input, select, textarea, button { min-height: 2.5rem; padding: .4rem; font: inherit; }
-    table { width: 100%; border-collapse: collapse; min-width: 64rem; } th, td { border: 1px solid #d7dde3; padding: .35rem; text-align: left; }
-    .scroll { overflow-x: auto; } .muted { color: #59636e; } .error { color: #a32020; }
-  </style>
+  <title>{% if is_result %}登録結果{% elif is_new %}職員系ロール登録{% else %}権限ロール詳細{% endif %} | Project A</title>
+  <link rel="stylesheet" href="{% static 'core/staff-role-experience.css' %}?v=1.1">
+  <script defer src="{% static 'core/staff-role-experience.js' %}?v=1.1"></script>
 </head>
-<body><main>
-  <p><a href="{% url 'staff-home' %}">職員ページ</a> · <a href="{% url 'staff-role-list' %}">権限ロール一覧</a></p>
-  <h1>{% if is_new %}職員系ロール登録{% else %}権限ロール詳細{% endif %}</h1>
-  {% if not is_new and can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}?target_entity=No.2&amp;target_record_id={{ role.pk }}">このロールの変更履歴</a></p>
-    <details><summary>このロールの機能別権限の変更履歴</summary><ul>{% for item in matrix %}{% if item.row %}<li>{{ item.code }}：<a href="{% url 'operation-history-list' %}?target_entity=No.3&amp;target_record_id={{ item.row.pk }}">履歴を確認</a></li>{% endif %}{% endfor %}</ul></details>
-  {% endif %}
-  {% if message %}<p class="{% if message_level == 'error' %}error{% endif %}" role="status">{{ message }}</p>{% endif %}
-  {% if is_new %}
-    <p>新規ロールは職員系・無効・割当なしで登録し、適用操作は不許可、対象外操作は対象外で初期化します。</p>
-    <form class="fields" method="post">{% csrf_token %}<input type="hidden" name="action" value="create_role">
-      {% for field in form %}<label>{{ field.label }}{{ field }}{% if field.errors %}<span class="error">{{ field.errors }}</span>{% endif %}</label>{% endfor %}
-      {% if form.non_field_errors %}<div class="error">{{ form.non_field_errors }}</div>{% endif %}<button type="submit">ロールを登録</button>
-    </form>
-  {% else %}
-    <section><h2>権限ロール基本情報</h2><dl><dt>名称</dt><dd>{{ role.role_name }}</dd><dt>説明</dt><dd>{{ role.description|default:"－" }}</dd><dt>対象グループ</dt><dd>{{ role.target_account_group }}</dd><dt>状態</dt><dd>{{ role.status }}</dd></dl>
-      {% if can_edit %}<form class="fields" method="post">{% csrf_token %}<input type="hidden" name="action" value="save_role">
-        {% for field in form %}<label>{{ field.label }}{{ field }}{% if field.errors %}<span class="error">{{ field.errors }}</span>{% endif %}</label>{% endfor %}<button type="submit">基本情報を保存</button>
-      </form>{% endif %}
-    </section>
-    <section><h2>割当状況・影響範囲</h2><p>割当職員：{{ assignment_count }}名／有効職員：{{ enabled_staff_count }}名</p>
-      {% if can_view_staff and assignment_count %}<p><a href="{% url 'staff-account-list' %}?permission_role={{ role.pk }}">割当職員を一覧で確認</a></p>{% endif %}
-    </section>
-    <section><h2>ロール状態</h2>
-      {% if status_form.is_bound and status_form.errors %}<p class="error">{{ status_form.errors }}</p>{% endif %}
-      {% if can_manage %}
-        {% if role.status == '有効' %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="role_disable">{{ status_form.expected_updated_at }}<label>無効化理由<input name="reason" maxlength="300" required></label><label><input type="checkbox" name="confirm_change" required>割当なし・変更内容を確認しました</label><button type="submit">ロールを無効化</button></form>
-        {% elif was_enabled %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="role_reactivate">{{ status_form.expected_updated_at }}<label>再有効化理由<input name="reason" maxlength="300" required></label><label><input type="checkbox" name="confirm_change" required>権限定義・変更内容を確認しました</label><button type="submit">ロールを再有効化</button></form>
-        {% elif was_enabled == False %}<form method="post">{% csrf_token %}<input type="hidden" name="action" value="role_enable">{{ status_form.expected_updated_at }}<label><input type="checkbox" name="confirm_change" required>権限定義・適用範囲を確認しました</label><button type="submit">初回有効化</button></form>
-        {% else %}<p class="error">状態履歴を確認できないため操作を保留します。</p>{% endif %}
+<body class="sr-page sr-detail-page">
+  <header class="sr-header"><a class="sr-back" href="{% url 'staff-home' %}">職員ページへ戻る</a><h1>権限ロール管理</h1><span aria-hidden="true"></span></header>
+  <main class="sr-shell sr-shell--detail">
+    {% if is_result %}
+      <section class="sr-card sr-result" aria-labelledby="result-title">
+        <span class="sr-result-mark" aria-hidden="true">✓</span><p class="sr-breadcrumb">登録結果</p><h2 id="result-title">登録が完了しました</h2>
+        <p role="status">{{ result_message }}</p>
+        <div class="sr-actions"><a class="sr-button" href="{% url 'staff-role-new' %}">続けて登録する</a><a class="sr-button sr-button--secondary" href="{% url 'staff-home' %}">職員ページへ戻る</a></div>
+      </section>
+    {% else %}
+      <div class="sr-toolbar"><div><p class="sr-breadcrumb">{% if not is_new or can_view_roles %}<a href="{% url 'staff-role-list' %}">権限ロール一覧</a> › {% endif %}{% if is_new %}新規登録{% else %}詳細{% endif %}</p><h2>{% if is_new %}職員系ロールの新規登録{% else %}{{ role.role_name }}{% endif %}</h2></div>
+        {% if not is_new and can_view_operation_history %}<a class="sr-button sr-button--secondary" href="{% url 'operation-history-list' %}?target_entity=No.2&amp;target_record_id={{ role.pk }}">変更履歴を見る</a>{% endif %}
+      </div>
+      {% if message %}<p class="sr-alert {% if message_level == 'error' %}sr-alert--error{% else %}sr-alert--success{% endif %}" role="status">{{ message }}</p>{% endif %}
+
+      {% if is_new %}
+        <p class="sr-lead">ロール名と説明を入力し、登録時の初期設定を確認してください。</p>
+        <form method="post" class="sr-card sr-new-form" data-registration-form>
+          {% csrf_token %}<input type="hidden" name="action" value="create_role">
+          {% if form.non_field_errors %}<div class="sr-alert sr-alert--error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+          <section class="sr-new-section"><div class="sr-section-heading"><span class="sr-section-number">01</span><div><h3>基本情報</h3><p>ロール名は必須、説明は任意です。</p></div></div>
+            <div class="sr-form-grid">
+              <label class="sr-field sr-field--wide">{{ form.role_name.label }}<span class="sr-required">必須</span>{{ form.role_name }}{% if form.role_name.errors %}<span class="sr-error">{{ form.role_name.errors }}</span>{% endif %}</label>
+              <label class="sr-field sr-field--wide">{{ form.description.label }}<span class="sr-optional">任意</span>{{ form.description }}{% if form.description.errors %}<span class="sr-error">{{ form.description.errors }}</span>{% endif %}</label>
+            </div>
+          </section>
+          <section class="sr-new-section"><div class="sr-section-heading"><span class="sr-section-number">02</span><div><h3>登録時の初期設定</h3><p>登録後も、既存の権限・状態変更条件が適用されます。</p></div></div>
+            <dl class="sr-facts"><dt>対象グループ</dt><dd>職員系</dd><dt>状態</dt><dd><span class="sr-badge is-disabled">無効</span></dd><dt>割当人数</dt><dd>0名</dd><dt>適用対象の権限</dt><dd>不許可</dd><dt>対象外の操作</dt><dd>対象外（変更不可）</dd></dl>
+          </section>
+          <div class="sr-form-actions"><a class="sr-button sr-button--secondary" href="{% if can_view_roles %}{% url 'staff-role-list' %}{% else %}{% url 'staff-home' %}{% endif %}">戻る</a><button class="sr-button" type="button" data-open-dialog="registration-dialog">登録内容を確認</button></div>
+          <dialog class="sr-dialog" id="registration-dialog" aria-labelledby="registration-dialog-title">
+            <div class="sr-dialog-header"><h2 id="registration-dialog-title">権限ロールの登録確認</h2><button class="sr-dialog-close" type="button" aria-label="閉じる" data-dialog-close>×</button></div>
+            <div class="sr-dialog-body"><p>次の内容と初期設定を確認してください。</p><dl class="sr-facts"><dt>ロール名</dt><dd data-review-role-name>未入力</dd><dt>説明</dt><dd data-review-role-description>なし</dd><dt>対象・状態</dt><dd>職員系・無効・割当なし</dd><dt>権限</dt><dd>適用対象は不許可、対象外は対象外</dd></dl></div>
+            <div class="sr-dialog-footer"><label class="sr-confirm">{{ form.confirm_change }}<span>登録内容を確認しました</span></label><button class="sr-button" type="submit" data-confirm-submit disabled>確認して登録</button></div>
+          </dialog>
+        </form>
+      {% else %}
+        {% if is_family_role %}<div class="sr-fixed-notice"><span aria-hidden="true">🔒</span><div><strong>固定ロール・参照専用</strong><p>施設管理画面から名称・状態・権限定義を変更することはできません。</p></div></div>{% endif %}
+        <div class="sr-detail-grid">
+          <section class="sr-card sr-section" aria-labelledby="basic-title">
+            <div class="sr-section-heading"><span class="sr-section-number">01</span><div><h3 id="basic-title">権限ロール基本情報</h3><p>名称・説明・対象グループ・状態</p></div></div>
+            <dl class="sr-facts"><dt>ロール名</dt><dd>{{ role.role_name }}{% if is_family_role %}<span class="sr-fixed-tag">固定ロール</span>{% endif %}</dd><dt>説明</dt><dd>{{ role.description|default:"説明はありません" }}</dd><dt>対象グループ</dt><dd>{% if role.target_account_group == '職員系' %}職員系{% else %}家族・本人系{% endif %}</dd><dt>状態</dt><dd><span class="sr-badge {% if role.status == '有効' %}is-enabled{% else %}is-disabled{% endif %}">{{ role.status }}</span></dd><dt>作成日時</dt><dd>{{ role.created_at|date:"Y-m-d H:i" }}</dd><dt>更新日時</dt><dd>{{ role.updated_at|date:"Y-m-d H:i" }}</dd></dl>
+            {% if not is_family_role %}
+              {% if can_edit %}<button class="sr-button sr-button--secondary sr-section-action" type="button" data-open-dialog="basic-edit-dialog">基本情報を編集</button>{% endif %}
+              <div class="sr-state-block"><div class="sr-state-heading"><h4>状態変更</h4><span class="sr-badge {% if role.status == '有効' %}is-enabled{% else %}is-disabled{% endif %}">{{ role.status }}</span></div>
+                {% if can_manage %}
+                  {% if role.status == '有効' %}
+                    {% if assignment_count %}<p class="sr-alert sr-alert--warning">割当職員が存在するため無効化できません。先に別の有効な職員系ロールへ割当変更してください。</p>
+                    {% else %}<button class="sr-button sr-button--danger" type="button" data-open-dialog="disable-dialog">ロールを無効化</button>{% endif %}
+                  {% elif was_enabled %}<button class="sr-button sr-button--secondary" type="button" data-open-dialog="reactivate-dialog">ロールを再有効化</button>
+                  {% elif was_enabled == False %}<button class="sr-button sr-button--secondary" type="button" data-open-dialog="enable-dialog">初回有効化</button>
+                  {% else %}<p class="sr-alert sr-alert--warning">状態履歴を確認できないため操作を保留しています。</p>{% endif %}
+                {% else %}<p class="sr-muted">状態を変更するには閲覧・管理権限が必要です。</p>{% endif %}
+              </div>
+            {% else %}<p class="sr-muted">固定ロールのため変更操作はありません。</p>{% endif %}
+          </section>
+
+          <section class="sr-card sr-section" aria-labelledby="assignment-title">
+            <div class="sr-section-heading"><span class="sr-section-number">02</span><div><h3 id="assignment-title">割当状況・影響範囲</h3><p>現在このロールを使用しているアカウント</p></div></div>
+            <div class="sr-count-grid"><div><span>{% if is_family_role %}割当アカウント数{% else %}割当職員数{% endif %}</span><span class="sr-count-value"><strong>{{ assignment_count }}</strong><small>{% if is_family_role %}アカウント{% else %}名{% endif %}</small></span></div>{% if not is_family_role %}<div><span>有効職員数</span><span class="sr-count-value"><strong>{{ enabled_staff_count }}</strong><small>名</small></span></div>{% endif %}</div>
+            {% if not is_family_role and can_view_staff and assignment_count %}<a class="sr-button sr-button--secondary" href="{% url 'staff-account-list' %}?permission_role={{ role.pk }}">割当職員を確認</a>{% endif %}
+            {% if not is_family_role and assignment_count and role.status == '有効' %}<p class="sr-muted">割当がある間は、このロールを無効化できません。</p>{% endif %}
+          </section>
+        </div>
+
+        {% if can_edit %}<dialog class="sr-dialog" id="basic-edit-dialog" aria-labelledby="basic-edit-title" {% if form.is_bound and form.errors %}data-autoshow="true"{% endif %}>
+          <div class="sr-dialog-header"><h2 id="basic-edit-title">基本情報の編集</h2><button class="sr-dialog-close" type="button" aria-label="閉じる" data-dialog-close>×</button></div>
+          <form method="post" data-basic-edit-form>{% csrf_token %}<input type="hidden" name="action" value="save_role">{{ form.expected_updated_at }}
+              <div class="sr-dialog-body"><p>変更前後を確認してから保存します。</p>{% if form.non_field_errors %}<div class="sr-alert sr-alert--error">{{ form.non_field_errors }}</div>{% endif %}
+              <div class="sr-form-grid"><label class="sr-field sr-field--wide">ロール名<span class="sr-required">必須</span>{{ form.role_name }}{% if form.role_name.errors %}<span class="sr-error">{{ form.role_name.errors }}</span>{% endif %}</label><label class="sr-field sr-field--wide">説明<span class="sr-optional">任意</span>{{ form.description }}{% if form.description.errors %}<span class="sr-error">{{ form.description.errors }}</span>{% endif %}</label></div>
+              <div class="sr-review-grid"><section><h3>変更前</h3><p>{{ role.role_name }}</p><p>{{ role.description|default:"説明はありません" }}</p></section><section><h3>変更後</h3><p data-basic-after-name>{% if form.is_bound %}{{ form.role_name.value|default:"未入力" }}{% else %}{{ role.role_name }}{% endif %}</p><p data-basic-after-description>{% if form.is_bound %}{{ form.description.value|default:"説明はありません" }}{% else %}{{ role.description|default:"説明はありません" }}{% endif %}</p></section></div>
+            </div>
+            <div class="sr-dialog-footer"><label class="sr-confirm">{{ form.confirm_change }}<span>{{ form.confirm_change.label }}</span></label><button class="sr-button" type="submit" data-confirm-submit disabled>確認して保存</button></div>
+          </form>
+        </dialog>{% endif %}
+
+        {% if can_manage and role.status == '有効' and not assignment_count %}<dialog class="sr-dialog sr-dialog--narrow" id="disable-dialog" aria-labelledby="disable-title" data-state-dialog data-autoshow="{% if state_action == 'role_disable' and message_level == 'error' %}true{% endif %}">
+          <div class="sr-dialog-header"><h2 id="disable-title">ロール無効化の確認</h2><button class="sr-dialog-close" type="button" aria-label="閉じる" data-dialog-close>×</button></div><form method="post">{% csrf_token %}<input type="hidden" name="action" value="role_disable">{{ status_form.expected_updated_at }}
+            <div class="sr-dialog-body"><p>このロールを無効化します。対象と理由を確認してください。</p><label class="sr-field">無効化理由<input name="reason" maxlength="300" required value="{% if state_action == 'role_disable' %}{{ status_form.reason.value|default:'' }}{% endif %}"></label>{% if state_action == 'role_disable' and status_form.errors %}<p class="sr-error">{{ status_form.errors }}</p>{% endif %}</div>
+            <div class="sr-dialog-footer"><label class="sr-confirm"><input type="checkbox" name="confirm_change" required><span>対象ロールと無効化理由を確認しました</span></label><button class="sr-button sr-button--danger" type="submit" data-confirm-submit disabled>無効化する</button></div>
+          </form></dialog>{% endif %}
+        {% if can_manage and role.status == '無効' and was_enabled %}<dialog class="sr-dialog sr-dialog--narrow" id="reactivate-dialog" aria-labelledby="reactivate-title" data-state-dialog data-autoshow="{% if state_action == 'role_reactivate' and message_level == 'error' %}true{% endif %}">
+          <div class="sr-dialog-header"><h2 id="reactivate-title">再有効化の確認</h2><button class="sr-dialog-close" type="button" aria-label="閉じる" data-dialog-close>×</button></div><form method="post">{% csrf_token %}<input type="hidden" name="action" value="role_reactivate">{{ status_form.expected_updated_at }}
+            <div class="sr-dialog-body"><p>再有効化理由を入力してください。</p><label class="sr-field">再有効化理由<input name="reason" maxlength="300" required value="{% if state_action == 'role_reactivate' %}{{ status_form.reason.value|default:'' }}{% endif %}"></label>{% if state_action == 'role_reactivate' and status_form.errors %}<p class="sr-error">{{ status_form.errors }}</p>{% endif %}</div>
+            <div class="sr-dialog-footer"><label class="sr-confirm"><input type="checkbox" name="confirm_change" required><span>ロールと権限定義を確認しました</span></label><button class="sr-button" type="submit" data-confirm-submit disabled>再有効化する</button></div>
+          </form></dialog>{% endif %}
+        {% if can_manage and role.status == '無効' and was_enabled == False %}<dialog class="sr-dialog sr-dialog--narrow" id="enable-dialog" aria-labelledby="enable-title" data-state-dialog data-autoshow="{% if state_action == 'role_enable' and message_level == 'error' %}true{% endif %}">
+          <div class="sr-dialog-header"><h2 id="enable-title">初回有効化の確認</h2><button class="sr-dialog-close" type="button" aria-label="閉じる" data-dialog-close>×</button></div><form method="post">{% csrf_token %}<input type="hidden" name="action" value="role_enable">{{ status_form.expected_updated_at }}
+            <div class="sr-dialog-body"><p>このロールを初回有効化します。理由入力は不要です。</p>{% if state_action == 'role_enable' and status_form.errors %}<p class="sr-error">{{ status_form.errors }}</p>{% endif %}</div>
+            <div class="sr-dialog-footer"><label class="sr-confirm"><input type="checkbox" name="confirm_change" required><span>ロールの権限定義と適用範囲を確認しました</span></label><button class="sr-button" type="submit" data-confirm-submit disabled>初回有効化する</button></div>
+          </form></dialog>{% endif %}
+
+        <section class="sr-card sr-matrix-section" aria-labelledby="matrix-title">
+          <div class="sr-section-heading sr-section-heading--matrix"><span class="sr-section-number">03</span><div><h3 id="matrix-title">機能別権限設定</h3><p>31業務機能 × 7操作{% if is_family_role %} · 固定定義の参照{% else %} · 初期表示は参照モード{% endif %}</p></div>
+            {% if can_manage and not is_family_role and all_permissions_exist %}<button class="sr-button sr-button--secondary" type="button" data-permission-mode-toggle>{% if permission_edit_mode %}参照に戻る{% else %}権限を変更{% endif %}</button>{% endif %}
+          </div>
+          {% if is_family_role and not fixed_permissions_valid %}<p class="sr-alert sr-alert--error" role="alert">固定権限定義を確認できないため、表の表示を保留しています。既存データの不足・不整合を自動修復していません。</p>
+          {% elif not all_permissions_exist %}<p class="sr-alert sr-alert--error" role="alert">権限定義が不足または不整合のため、表の表示・変更を保留しています。</p>
+          {% else %}
+            <div class="sr-legend" aria-label="権限値の凡例"><span class="is-allow">✓ 許可</span><span class="is-deny">× 不許可</span><span class="is-na">— 対象外</span></div>
+            <div class="sr-matrix-scroll"><table class="sr-matrix"><thead><tr><th scope="col" class="sr-function-column">業務機能</th>{% for label in operation_labels %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead><tbody>
+              {% for item in matrix %}<tr data-function-row><th scope="row" class="sr-function-column"><span>{{ item.label }}</span></th>{% for field in item.fields %}<td class="{% if field.value == 'ALLOW' %}is-allow{% elif field.value == 'DENY' %}is-deny{% else %}is-na{% endif %}" data-permission-cell data-code="{{ item.code }}" data-code-label="{{ item.label }}" data-operation="{{ field.label }}" data-original="{{ field.value }}">
+                <span class="sr-permission-display" aria-label="{{ item.label }}・{{ field.label }}：{% if field.value == 'ALLOW' %}許可{% elif field.value == 'DENY' %}不許可{% else %}対象外{% endif %}">{% if field.value == 'ALLOW' %}✓ 許可{% elif field.value == 'DENY' %}× 不許可{% else %}— 対象外{% endif %}</span>
+              </td>{% endfor %}</tr>{% endfor %}
+            </tbody></table></div>
+            {% if can_manage and not is_family_role %}
+              <form method="post" class="sr-permission-editor {% if permission_edit_mode %}is-editing{% endif %}" data-permission-form {% if not permission_edit_mode %}hidden{% endif %}>
+                {% csrf_token %}<input type="hidden" name="action" value="save_permissions">{{ permission_form.permission_version }}
+                <div class="sr-editor-heading"><div><strong>権限の編集</strong><p>対象外は固定です。変更箇所と理由を確認してから保存してください。</p></div><button class="sr-button sr-button--secondary sr-button--small" type="button" data-permission-cancel>変更を取り消す</button></div>
+                {% if permission_form.non_field_errors %}<p class="sr-alert sr-alert--error">{{ permission_form.non_field_errors }}</p>{% endif %}
+                <div class="sr-matrix-scroll sr-matrix-edit-scroll"><table class="sr-matrix sr-matrix--edit"><thead><tr><th scope="col" class="sr-function-column">業務機能</th>{% for label in operation_labels %}<th scope="col">{{ label }}</th>{% endfor %}</tr></thead><tbody>
+                  {% for item in matrix %}<tr data-function-row><th scope="row" class="sr-function-column">{{ item.label }}</th>{% for field in item.fields %}<td data-permission-cell data-code="{{ item.code }}" data-code-label="{{ item.label }}" data-operation="{{ field.label }}" data-original="{{ field.value }}">
+                    {% if field.applicable %}<label class="sr-control-label" for="id_{{ item.code }}__{{ field.name }}"><span class="sr-visually-hidden">{{ item.label }}：{{ field.label }}</span><select id="id_{{ item.code }}__{{ field.name }}" name="{{ field.bound.html_name }}" data-permission-choice data-code="{{ item.code }}" data-code-label="{{ item.label }}" data-operation="{{ field.label }}" data-original="{{ field.value }}"><option value="ALLOW" {% if field.bound.value == 'ALLOW' %}selected{% endif %}>✓ 許可</option><option value="DENY" {% if field.bound.value == 'DENY' %}selected{% endif %}>× 不許可</option></select></label>
+                    {% else %}<input type="hidden" name="{{ field.bound.html_name }}" value="{{ field.value }}"><span class="sr-na-fixed">— 対象外</span>{% endif %}
+                  </td>{% endfor %}</tr>{% endfor %}
+                </tbody></table></div>
+                <div class="sr-editor-bottom"><p data-permission-error class="sr-error" role="alert" hidden></p><label class="sr-field sr-reason-field">変更理由{{ permission_form.reason }}{% if permission_form.reason.errors %}<span class="sr-error">{{ permission_form.reason.errors }}</span>{% endif %}</label><div class="sr-form-actions"><span data-change-count>変更はありません</span><button class="sr-button" type="button" data-open-permission-review>変更内容を確認</button></div></div>
+                <dialog class="sr-dialog sr-dialog--wide" data-permission-review aria-labelledby="permission-review-title">
+                  <div class="sr-dialog-header"><h2 id="permission-review-title">権限定義の変更確認</h2><button class="sr-dialog-close" type="button" aria-label="閉じる" data-dialog-close>×</button></div>
+                  <div class="sr-dialog-body"><dl class="sr-review-meta"><dt>対象ロール</dt><dd>{{ role.role_name }}</dd><dt>変更理由</dt><dd data-review-reason>未入力</dd><dt>影響範囲</dt><dd>{{ assignment_count }}名／有効職員 {{ enabled_staff_count }}名</dd></dl><p><strong data-review-count>変更項目：0件</strong></p><div class="sr-review-table-wrap"><table class="sr-review-table"><thead><tr><th>業務機能</th><th>操作</th><th>変更前</th><th>変更後</th></tr></thead><tbody data-review-rows></tbody></table></div><p class="sr-muted">確認後に入力を変更すると、確認状態は解除されます。</p></div>
+                  <div class="sr-dialog-footer"><label class="sr-confirm">{{ permission_form.confirm_change }}<span>{{ permission_form.confirm_change.label }}</span></label><div class="sr-dialog-actions"><button class="sr-button sr-button--secondary" type="button" data-dialog-close>戻って修正</button><button class="sr-button" type="submit" data-confirm-submit disabled>変更を確定する</button></div></div>
+                </dialog>
+              </form>
+            {% elif can_manage and not is_family_role %}<p class="sr-muted">完全な31機能分の定義を確認できないため、編集できません。</p>
+            {% endif %}
+          {% endif %}
+          {% if can_view_operation_history %}{% if not is_family_role or all_permissions_exist %}<details class="sr-history"><summary>機能別権限の変更履歴</summary><ul>{% for item in matrix %}{% if item.row %}<li>{{ item.label }}：<a href="{% url 'operation-history-list' %}?target_entity=No.3&amp;target_record_id={{ item.row.pk }}">履歴を見る</a></li>{% endif %}{% endfor %}</ul></details>{% endif %}{% endif %}
+        </section>
+
+        {% if can_view_operation_history %}<p class="sr-history-link"><a class="sr-link" href="{% url 'operation-history-list' %}?target_entity=No.2&amp;target_record_id={{ role.pk }}">このロールの変更履歴を見る</a></p>{% endif %}
+        {% if can_edit and not is_family_role %}<script type="application/json" data-role-initial>{"name":"{{ role.role_name|escapejs }}","description":"{{ role.description|escapejs }}"}</script>{% endif %}
       {% endif %}
-    </section>
-    <section><h2>機能別権限設定</h2><p>31機能×7操作。対象外は固定です。保存理由を入力し、変更後の内容を確認してから保存してください。</p>
-      {% if can_manage and role.target_account_group == '職員系' and all_permissions_exist %}<div class="scroll"><form method="post">{% csrf_token %}<input type="hidden" name="action" value="save_permissions">
-        {{ permission_form.permission_version }}
-        <table><thead><tr><th>業務機能</th><th>閲覧</th><th>作成</th><th>編集</th><th>削除</th><th>確認・確定</th><th>公開</th><th>管理</th></tr></thead><tbody>
-        {% for item in matrix %}<tr><th>{{ item.code }}</th>{% for label, field in item.fields %}<td><label>{{ label }}{{ field }}</label></td>{% endfor %}</tr>{% endfor %}
-        </tbody></table><p><label>変更理由{{ permission_form.reason }}{% if permission_form.reason.errors %}<span class="error">{{ permission_form.reason.errors }}</span>{% endif %}</label></p>
-        <label>{{ permission_form.confirm_change }}{{ permission_form.confirm_change.label }}{% if permission_form.confirm_change.errors %}<span class="error">{{ permission_form.confirm_change.errors }}</span>{% endif %}</label>
-        {% if permission_form.non_field_errors %}<p class="error">{{ permission_form.non_field_errors }}</p>{% endif %}<button type="submit">権限定義を確認して保存</button>
-      </form></div>{% elif not all_permissions_exist %}<p class="error">権限定義に不足があるため変更を保留しています。</p>{% else %}<p class="muted">このロールの権限定義は表示のみです。</p>{% endif %}
-    </section>
-  {% endif %}
-</main></body></html>
+    {% endif %}
+  </main>
+</body>
+</html>

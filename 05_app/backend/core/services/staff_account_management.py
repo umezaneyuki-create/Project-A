@@ -48,11 +48,11 @@ def role_permission_version(role):
 
 def _require_permission(request, business_function, operation):
     if (
-        business_function == "STAFF_ACCOUNT"
+        business_function in {"STAFF_ACCOUNT", "ROLE_MANAGE"}
         and operation in {"edit", "manage"}
-        and not has_staff_permission(request, "STAFF_ACCOUNT", "view")
+        and not has_staff_permission(request, business_function, "view")
     ):
-        raise ManagementOperationError("職員アカウントの閲覧権限がありません。")
+        raise ManagementOperationError("対象機能の閲覧権限がありません。")
     if not has_staff_permission(request, business_function, operation):
         raise ManagementOperationError("この操作を実行する権限がありません。")
     try:
@@ -141,7 +141,7 @@ def _manager_count(function_code):
         "permission_role__function_permissions__business_function": function_code,
         "permission_role__function_permissions__manage_permission": FunctionPermission.PermissionValue.ALLOW,
     }
-    if function_code == "STAFF_ACCOUNT":
+    if function_code in ROLE_MANAGER_PROTECTION:
         filters["permission_role__function_permissions__view_permission"] = FunctionPermission.PermissionValue.ALLOW
     return SystemUser.objects.filter(**filters).distinct().count()
 
@@ -161,7 +161,7 @@ def _management_operator_count(function_code, *, exclude_user_ids=()):
         "permission_role__function_permissions__business_function": function_code,
         "permission_role__function_permissions__manage_permission": FunctionPermission.PermissionValue.ALLOW,
     }
-    if function_code == "STAFF_ACCOUNT":
+    if function_code in ROLE_MANAGER_PROTECTION:
         filters["permission_role__function_permissions__view_permission"] = FunctionPermission.PermissionValue.ALLOW
     candidates = SystemUser.objects.filter(**filters).exclude(pk__in=exclude_user_ids).only("password").distinct()
     return sum(1 for user in candidates.iterator() if user.has_usable_password())

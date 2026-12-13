@@ -413,6 +413,72 @@ class OperationHistoryReaderTests(TestCase):
         role_page = self.client.get(reverse("staff-role-detail", args=(self.role.pk,)))
         self.assertContains(role_page, f"target_record_id={permission.pk}")
 
+    def test_p04_r02_incomplete_role_history_links_are_limited_to_existing_rows(self):
+        self.grant("OPERATION_HISTORY_VIEW", "ROLE_MANAGE")
+        other = PermissionRole.objects.create(role_name="別の履歴ロール", target_account_group=PermissionRole.AccountGroup.STAFF, status=PermissionRole.Status.DISABLED)
+        other_row = FunctionPermission.objects.create(permission_role=other, business_function="HEALTH_RECORD", **{field: "NOT_APPLICABLE" for field in ("view_permission", "create_permission", "edit_permission", "delete_permission", "confirm_permission", "publish_permission", "manage_permission")})
+        self.sign_in()
+        response = self.client.get(reverse("staff-role-detail", args=(self.role.pk,)))
+        self.assertContains(response, "権限定義が不足または不整合")
+        self.assertNotContains(response, 'class="sr-matrix-scroll"')
+        self.assertNotContains(response, 'data-permission-form')
+        self.assertContains(response, f"target_entity=No.2&amp;target_record_id={self.role.pk}")
+        for row in FunctionPermission.objects.filter(permission_role=self.role):
+            self.assertContains(response, f"target_entity=No.3&amp;target_record_id={row.pk}", count=1)
+        self.assertNotContains(response, f"target_entity=No.3&amp;target_record_id={other_row.pk}")
+
+    def test_p04_r02_complete_role_has_one_history_link_per_definition(self):
+        from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
+        self.grant("OPERATION_HISTORY_VIEW", "ROLE_MANAGE")
+        role = PermissionRole.objects.create(role_name="完全定義履歴ロール", target_account_group=PermissionRole.AccountGroup.STAFF, status=PermissionRole.Status.DISABLED)
+        for code, applicable in APPLICABLE_OPERATIONS.items():
+            FunctionPermission.objects.create(permission_role=role, business_function=code, **{field: "DENY" if field in applicable else "NOT_APPLICABLE" for field in OPERATION_FIELDS})
+        self.sign_in()
+        response = self.client.get(reverse("staff-role-detail", args=(role.pk,)))
+        self.assertContains(response, 'class="sr-matrix-scroll"')
+        self.assertContains(response, f"target_entity=No.2&amp;target_record_id={role.pk}")
+        self.assertEqual(response.content.count(b'target_entity=No.3&amp;target_record_id='), 31)
+        for row in FunctionPermission.objects.filter(permission_role=role):
+            self.assertContains(response, f"target_entity=No.3&amp;target_record_id={row.pk}", count=1)
+
+    def test_p04_r02_history_permissions_and_empty_or_fixed_role(self):
+        self.grant("ROLE_MANAGE")
+        empty = PermissionRole.objects.create(role_name="空定義履歴ロール", target_account_group=PermissionRole.AccountGroup.STAFF, status=PermissionRole.Status.DISABLED)
+        fixed = PermissionRole.objects.create(role_name="家族・本人", target_account_group=PermissionRole.AccountGroup.FAMILY_AND_PERSON, status=PermissionRole.Status.ENABLED)
+        FunctionPermission.objects.create(permission_role=fixed, business_function="HEALTH_RECORD", **{field: "NOT_APPLICABLE" for field in ("view_permission", "create_permission", "edit_permission", "delete_permission", "confirm_permission", "publish_permission", "manage_permission")})
+        self.sign_in()
+        response = self.client.get(reverse("staff-role-detail", args=(self.role.pk,)))
+        self.assertNotContains(response, "target_entity=No.2")
+        self.assertNotContains(response, "target_entity=No.3")
+        self.assertEqual(self.client.get(reverse("operation-history-list")).status_code, 403)
+        self.grant("OPERATION_HISTORY_VIEW")
+        response = self.client.get(reverse("staff-role-detail", args=(empty.pk,)))
+        self.assertContains(response, f"target_entity=No.2&amp;target_record_id={empty.pk}")
+        self.assertNotContains(response, "target_entity=No.3")
+        response = self.client.get(reverse("staff-role-detail", args=(fixed.pk,)))
+        self.assertContains(response, "固定権限定義を確認できない")
+        self.assertNotContains(response, 'class="sr-matrix-scroll"')
+        self.assertNotContains(response, "target_entity=No.3")
+        self.assertNotContains(response, 'data-permission-form')
+        FunctionPermission.objects.filter(permission_role=self.role, business_function="ROLE_MANAGE").update(view_permission="DENY")
+        self.assertEqual(self.client.get(reverse("staff-role-detail", args=(empty.pk,))).status_code, 403)
+        response = self.client.get(reverse("operation-history-list"), {"target_entity": "No.3", "start_date": "", "end_date": ""})
+        self.assertEqual(response.context["page_obj"].paginator.count, 0)
+
+    def test_p04_r02_incomplete_role_server_rejects_permission_update(self):
+        from django.test import RequestFactory
+        from core.management.commands.initialize_facility import APPLICABLE_OPERATIONS, OPERATION_FIELDS
+        from core.services.staff_account_management import ManagementOperationError, update_role_permissions
+        self.grant("ROLE_MANAGE")
+        FunctionPermission.objects.filter(permission_role=self.role, business_function="ROLE_MANAGE").update(manage_permission="ALLOW")
+        role = PermissionRole.objects.create(role_name="不足定義更新拒否", target_account_group=PermissionRole.AccountGroup.STAFF, status=PermissionRole.Status.DISABLED)
+        values = {code: {field: "DENY" if field in applicable else "NOT_APPLICABLE" for field in OPERATION_FIELDS} for code, applicable in APPLICABLE_OPERATIONS.items()}
+        request = RequestFactory().post("/")
+        request.user = self.staff
+        with self.assertRaisesMessage(ManagementOperationError, "31業務機能の権限定義に不足または重複があります"):
+            update_role_permissions(request, role.pk, values, reason="検証")
+        self.assertFalse(FunctionPermission.objects.filter(permission_role=role).exists())
+
     def test_staff_home_link_is_permission_gated_and_revocation_blocks_detail(self):
         self.grant("OPERATION_HISTORY_VIEW", "BATH_RECORD_SETTING")
         setting = self.setting("WATER_CUP_STANDARD_ML")

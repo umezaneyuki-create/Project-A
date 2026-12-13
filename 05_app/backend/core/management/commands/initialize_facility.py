@@ -465,7 +465,9 @@ class Command(BaseCommand):
             raise SetupStateError("初回管理者が認証可能な状態になっています。")
 
         required_management = {
+            ("STAFF_ACCOUNT", "view_permission"),
             ("STAFF_ACCOUNT", "manage_permission"),
+            ("ROLE_MANAGE", "view_permission"),
             ("ROLE_MANAGE", "manage_permission"),
         }
         manager_permissions = {

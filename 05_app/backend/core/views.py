@@ -5540,17 +5540,34 @@ def staff_account_detail(request, user_id):
 @require_http_methods(["GET"])
 def staff_role_list(request):
     _require_screen_permission(request, "ROLE_MANAGE", "view")
-    form = StaffRoleListForm(request.GET)
+    form_data = request.GET.copy()
+    if "group" not in form_data:
+        form_data["group"] = StaffRoleListForm.GROUP_STAFF
+    raw_statuses = request.GET.getlist("status")
+    if not raw_statuses or raw_statuses == [""]:
+        # Keep the initial choice and result unfiltered unless status is explicit.
+        form_data["status"] = StaffRoleListForm.STATUS_ALL
+    elif len(raw_statuses) > 1:
+        legacy_statuses = set(raw_statuses)
+        valid_statuses = {value for value, _label in PermissionRole.Status.choices}
+        if legacy_statuses == valid_statuses:
+            form_data["status"] = StaffRoleListForm.STATUS_ALL
+        elif len(legacy_statuses) == 1:
+            form_data["status"] = raw_statuses[-1]
+        else:
+            form_data["status"] = "__invalid_legacy_status__"
+    form = StaffRoleListForm(form_data)
     roles = PermissionRole.objects.all().annotate()
     if form.is_valid():
         name = form.cleaned_data["name"]
         group = form.cleaned_data["group"]
-        statuses = form.cleaned_data["status"]
-        roles = roles.filter(target_account_group=group or PermissionRole.AccountGroup.STAFF)
-        if statuses:
-            roles = roles.filter(status__in=statuses)
-        else:
-            roles = roles.filter(status=PermissionRole.Status.ENABLED)
+        status = form.cleaned_data["status"]
+        if group != StaffRoleListForm.GROUP_ALL:
+            if group == StaffRoleListForm.GROUP_STAFF:
+                group = PermissionRole.AccountGroup.STAFF
+            roles = roles.filter(target_account_group=group)
+        if status != StaffRoleListForm.STATUS_ALL:
+            roles = roles.filter(status=status)
         if name:
             roles = roles.filter(role_name__icontains=name)
         roles = roles.order_by("role_name", "pk")
@@ -5558,11 +5575,25 @@ def staff_role_list(request):
         roles = roles.none()
     page = Paginator(roles, 50).get_page(request.GET.get("page"))
     for role in page.object_list:
-        role.assignment_count = role.system_users.count()
-        role.enabled_staff_count = role.system_users.filter(
-            account_type=SystemUser.AccountType.STAFF,
-            account_status=SystemUser.AccountStatus.ENABLED,
-        ).count()
+        if role.target_account_group == PermissionRole.AccountGroup.STAFF:
+            role.group_label = "職員系"
+            role.assignment_count = role.system_users.filter(
+                account_type=SystemUser.AccountType.STAFF,
+            ).count()
+            role.enabled_staff_count = role.system_users.filter(
+                account_type=SystemUser.AccountType.STAFF,
+                account_status=SystemUser.AccountStatus.ENABLED,
+            ).count()
+        else:
+            role.group_label = "家族・本人系"
+            role.assignment_count = role.system_users.filter(
+                account_type__in=(SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON),
+            ).count()
+            role.enabled_staff_count = None
+        role.is_family_fixed = (
+            role.target_account_group == PermissionRole.AccountGroup.FAMILY_AND_PERSON
+            and role.role_name == "家族・本人"
+        )
     return render(request, "core/staff_role_list.html", {
         "form": form,
         "page": page,
@@ -5574,15 +5605,25 @@ def staff_role_list(request):
 @require_http_methods(["GET", "POST"])
 def staff_role_new(request):
     _require_screen_permission(request, "ROLE_MANAGE", "create")
+    success_key = "staff_role_create_success"
+    if request.method == "GET" and request.session.pop(success_key, False) and not _can(request, "ROLE_MANAGE", "view"):
+        return render(request, "core/staff_role_detail.html", {
+            "is_result": True,
+            "result_message": "権限ロールの登録が正常に完了しました。",
+            "can_create": True,
+        })
     form = StaffRoleForm(request.POST or None)
     message = ""
     if request.method == "POST" and form.is_valid():
-        if not request.POST.get("confirm_change"):
+        if not form.cleaned_data["confirm_change"]:
             form.add_error(None, "ロール名・説明・初期状態を確認してから登録してください。")
         else:
             try:
                 role = create_staff_role(request, form.cleaned_data)
-                return redirect("staff-role-detail", role_id=role.pk)
+                if _can(request, "ROLE_MANAGE", "view"):
+                    return redirect("staff-role-detail", role_id=role.pk)
+                request.session[success_key] = True
+                return redirect("staff-role-new")
             except ManagementOperationError as exc:
                 form.add_error(None, str(exc))
     return render(request, "core/staff_role_detail.html", {
@@ -5591,25 +5632,38 @@ def staff_role_new(request):
         "message": message,
         "can_edit": False,
         "can_manage": False,
+        "can_view_roles": _can(request, "ROLE_MANAGE", "view"),
     })
 
 
 @require_http_methods(["GET", "POST"])
 def staff_role_detail(request, role_id):
     _require_screen_permission(request, "ROLE_MANAGE", "view")
+    if request.method == "POST":
+        action = request.POST.get("action", "")
+        if action == "save_role":
+            _require_screen_permission(request, "ROLE_MANAGE", "edit")
+        elif action in {"role_enable", "role_disable", "role_reactivate", "save_permissions"}:
+            _require_screen_permission(request, "ROLE_MANAGE", "manage")
     role = get_object_or_404(PermissionRole, pk=role_id)
     message = ""
     message_level = "info"
-    version_token = role.updated_at.isoformat()
+    def fresh_role_forms(current_role):
+        current_version = current_role.updated_at.isoformat()
+        return (
+            StaffRoleForm(initial={
+                "role_name": current_role.role_name,
+                "description": current_role.description,
+                "expected_updated_at": current_version,
+            }),
+            ReasonForm(initial={"expected_updated_at": current_version}),
+            RolePermissionForm(initial={"permission_version": role_permission_version(current_role)}),
+        )
+
+    role_form, status_form, permission_form = fresh_role_forms(role)
     current_rows = list(FunctionPermission.objects.filter(permission_role=role).order_by("business_function"))
-    permission_version = role_permission_version(role)
-    role_form = StaffRoleForm(initial={
-        "role_name": role.role_name,
-        "description": role.description,
-        "expected_updated_at": version_token,
-    })
-    status_form = ReasonForm(initial={"expected_updated_at": version_token})
-    permission_form = RolePermissionForm(initial={"permission_version": permission_version})
+    state_action = ""
+    save_succeeded = False
     if request.method == "POST":
         action = request.POST.get("action", "")
         try:
@@ -5623,7 +5677,9 @@ def staff_role_detail(request, role_id):
                         expected_updated_at=role_form.cleaned_data["expected_updated_at"],
                     )
                     message = "ロール情報を保存しました。"
+                    save_succeeded = True
             elif action in {"role_enable", "role_disable", "role_reactivate"}:
+                state_action = action
                 status_form = ReasonForm(request.POST)
                 if status_form.is_valid():
                     role = set_staff_role_status(
@@ -5632,6 +5688,7 @@ def staff_role_detail(request, role_id):
                         expected_updated_at=status_form.cleaned_data["expected_updated_at"],
                     )
                     message = "ロール状態を変更しました。"
+                    save_succeeded = True
             elif action == "save_permissions":
                 permission_form = RolePermissionForm(request.POST)
                 if permission_form.is_valid():
@@ -5645,12 +5702,15 @@ def staff_role_detail(request, role_id):
                         expected_version=permission_form.cleaned_data["permission_version"],
                     )
                     message = f"機能別権限定義を保存しました（変更 {changed_count} 件）。"
+                    save_succeeded = True
             else:
                 raise ManagementOperationError("操作内容を確認できません。")
         except ManagementOperationError as exc:
             message = str(exc)
             message_level = "error"
         role.refresh_from_db()
+        if save_succeeded:
+            role_form, status_form, permission_form = fresh_role_forms(role)
     rows = list(FunctionPermission.objects.filter(permission_role=role).order_by("business_function"))
     permission_map = {row.business_function: row for row in rows}
     if request.method != "POST" or not permission_form.is_bound:
@@ -5666,11 +5726,19 @@ def staff_role_detail(request, role_id):
     }
     matrix = []
     for code in FUNCTION_CODES:
+        row = permission_map.get(code)
         matrix.append({
             "code": code,
-            "row": permission_map.get(code),
+            "label": STAFF_BUSINESS_FUNCTION_LABELS.get(code, code),
+            "row": row,
             "applicable": APPLICABLE_OPERATIONS.get(code, frozenset()),
-            "fields": [(labels[field], permission_form[f"{code}__{field}"]) for field in OPERATION_FIELDS],
+            "fields": [{
+                "name": field,
+                "label": labels[field],
+                "bound": permission_form[f"{code}__{field}"],
+                "value": getattr(row, field) if row else None,
+                "applicable": field in APPLICABLE_OPERATIONS.get(code, frozenset()),
+            } for field in OPERATION_FIELDS],
         })
     try:
         from core.services.staff_account_management import _role_was_enabled
@@ -5678,7 +5746,35 @@ def staff_role_detail(request, role_id):
         was_enabled = _role_was_enabled(role)
     except ManagementOperationError:
         was_enabled = None
-    assignment_count = role.system_users.count()
+    is_family_role = role.target_account_group == PermissionRole.AccountGroup.FAMILY_AND_PERSON
+    fixed_permissions_valid = False
+    if is_family_role:
+        from core.services.family_roles import get_valid_family_role
+
+        valid_family_role = get_valid_family_role()
+        fixed_permissions_valid = bool(valid_family_role and valid_family_role.pk == role.pk)
+        assignment_count = role.system_users.filter(
+            account_type__in=(SystemUser.AccountType.FAMILY, SystemUser.AccountType.PERSON),
+        ).count()
+        enabled_staff_count = None
+    else:
+        assignment_count = role.system_users.filter(account_type=SystemUser.AccountType.STAFF).count()
+        enabled_staff_count = role.system_users.filter(
+            account_type=SystemUser.AccountType.STAFF,
+            account_status=SystemUser.AccountStatus.ENABLED,
+        ).count()
+    all_permissions_exist = (
+        len(rows) == len(FUNCTION_CODES)
+        and {row.business_function for row in rows} == set(FUNCTION_CODES)
+    )
+    if is_family_role:
+        all_permissions_exist = fixed_permissions_valid
+    permission_edit_mode = (
+        request.method == "POST"
+        and request.POST.get("action") == "save_permissions"
+        and permission_form.is_bound
+        and message_level == "error"
+    )
     return render(request, "core/staff_role_detail.html", {
         "role": role,
         "is_new": False,
@@ -5692,11 +5788,9 @@ def staff_role_detail(request, role_id):
         }),
         "permission_form": permission_form,
         "matrix": matrix,
+        "operation_labels": tuple(STAFF_PERMISSION_OPERATION_LABELS.values()),
         "assignment_count": assignment_count,
-        "enabled_staff_count": role.system_users.filter(
-            account_type=SystemUser.AccountType.STAFF,
-            account_status=SystemUser.AccountStatus.ENABLED,
-        ).count(),
+        "enabled_staff_count": enabled_staff_count,
         "can_edit": _can(request, "ROLE_MANAGE", "edit") and role.target_account_group == PermissionRole.AccountGroup.STAFF,
         "can_manage": _can(request, "ROLE_MANAGE", "manage") and role.target_account_group == PermissionRole.AccountGroup.STAFF,
         "can_view_staff": _can(request, "STAFF_ACCOUNT", "view"),
@@ -5704,7 +5798,11 @@ def staff_role_detail(request, role_id):
         "was_enabled": was_enabled,
         "message": message,
         "message_level": message_level,
-        "all_permissions_exist": len(rows) == len(FUNCTION_CODES),
+        "all_permissions_exist": all_permissions_exist,
+        "is_family_role": is_family_role,
+        "fixed_permissions_valid": fixed_permissions_valid,
+        "permission_edit_mode": permission_edit_mode,
+        "state_action": state_action or (request.POST.get("action", "") if request.method == "POST" else ""),
         "version_token": role.updated_at.isoformat(),
         "permission_version": role_permission_version(role),
     })

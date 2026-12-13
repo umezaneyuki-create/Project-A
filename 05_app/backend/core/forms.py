@@ -510,11 +510,23 @@ class FacilityCalendarForm(forms.Form):
 
 
 class StaffRoleListForm(forms.Form):
+    GROUP_STAFF = "__staff__"
+    GROUP_ALL = "__all__"
+    STATUS_ALL = "__all__"
     name = forms.CharField(required=False, label="名称", strip=True)
     group = forms.ChoiceField(
-        choices=(("", "すべて"), *PermissionRole.AccountGroup.choices), required=False, label="対象グループ"
+        choices=(
+            (GROUP_STAFF, "職員系"),
+            (GROUP_ALL, "すべて"),
+            (PermissionRole.AccountGroup.FAMILY_AND_PERSON, "家族・本人系"),
+        ), required=True, initial=GROUP_STAFF, label="対象グループ"
     )
-    status = forms.MultipleChoiceField(choices=PermissionRole.Status.choices, required=False, label="状態")
+    status = forms.ChoiceField(
+        choices=((STATUS_ALL, "すべて"), *PermissionRole.Status.choices),
+        required=True,
+        initial=STATUS_ALL,
+        label="状態",
+    )
 
 
 class StaffRoleForm(forms.Form):

@@ -1,23 +1,43 @@
-<!doctype html>
+{% load static %}<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>権限ロール一覧 | Project A</title>
-  <style>
-    body { margin: 0; padding: 1rem; color: #20252b; background: #f5f7f9; font-family: system-ui, sans-serif; }
-    main { max-width: 72rem; margin: auto; padding: 1.25rem; background: white; border: 1px solid #d7dde3; border-radius: .5rem; }
-    form.filters { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; } label { display: grid; gap: .25rem; }
-    input, select, button, a.button { min-height: 2.5rem; padding: .45rem .65rem; font: inherit; }
-    table { width: 100%; border-collapse: collapse; margin-top: 1rem; } th, td { border-bottom: 1px solid #d7dde3; padding: .6rem; text-align: left; }
-  </style>
+  <link rel="stylesheet" href="{% static 'core/staff-role-experience.css' %}?v=1.1">
 </head>
-<body><main>
-  <p><a href="{% url 'staff-home' %}">職員ページへ戻る</a></p><h1>権限ロール一覧</h1>
-  <form class="filters" method="get">{% for field in form %}<label>{{ field.label }}{{ field }}</label>{% endfor %}<button type="submit">検索・絞り込み</button></form>
-  {% if can_create %}<p><a class="button" href="{% url 'staff-role-new' %}">職員系ロールを新規登録</a></p>{% endif %}
-  <table><thead><tr><th>名称</th><th>説明</th><th>グループ</th><th>状態</th><th>割当人数</th><th>有効職員</th><th>更新日時</th><th>詳細</th></tr></thead><tbody>
-  {% for role in page %}<tr><td>{{ role.role_name }}</td><td>{{ role.description|default:"－" }}</td><td>{{ role.target_account_group }}</td><td>{{ role.status }}</td><td>{{ role.assignment_count }}</td><td>{{ role.enabled_staff_count }}</td><td>{{ role.updated_at|date:"Y-m-d H:i" }}</td><td><a href="{% url 'staff-role-detail' role.pk %}">詳細</a></td></tr>
-  {% empty %}<tr><td colspan="8">該当するロールはありません。</td></tr>{% endfor %}
-  </tbody></table>
-  <nav aria-label="ページ切替">{% if page.has_previous %}<a href="?{% if query.urlencode %}{{ query.urlencode }}&amp;{% endif %}page={{ page.previous_page_number }}">前へ</a>{% endif %}<span>{{ page.number }} / {{ page.paginator.num_pages }}</span>{% if page.has_next %}<a href="?{% if query.urlencode %}{{ query.urlencode }}&amp;{% endif %}page={{ page.next_page_number }}">次へ</a>{% endif %}</nav>
-</main></body></html>
+<body class="sr-page sr-list-page">
+  <header class="sr-header"><a class="sr-back" href="{% url 'staff-home' %}">職員ページへ戻る</a><h1>権限ロール管理</h1><span aria-hidden="true"></span></header>
+  <main class="sr-shell">
+    <div class="sr-toolbar"><div><p class="sr-breadcrumb">管理・設定 › アカウント管理</p><h2>権限ロール一覧</h2></div>
+      {% if can_create %}<a class="sr-button" href="{% url 'staff-role-new' %}">＋ 職員系ロールを新規登録</a>{% endif %}
+    </div>
+    <form class="sr-card sr-filter" method="get" action="{% url 'staff-role-list' %}">
+      <div class="sr-filter-grid">
+        <label class="sr-field">ロール名{{ form.name }}</label>
+        <label class="sr-field">対象グループ{{ form.group }}</label>
+        <label class="sr-field">状態{{ form.status }}</label>
+        <div class="sr-filter-actions"><button class="sr-button" type="submit">検索する</button><a class="sr-button sr-button--secondary" href="{% url 'staff-role-list' %}?group=__staff__&amp;status=__all__">条件をクリア</a></div>
+      </div>
+      {% if form.errors %}<p class="sr-alert sr-alert--error" role="alert">検索条件を確認してください。</p>{% endif %}
+    </form>
+
+    <section class="sr-card sr-results" aria-labelledby="sr-results-title">
+      <div class="sr-results-head"><div><h2 id="sr-results-title">検索結果</h2><p>{% if page.paginator.count %}{{ page.start_index }}–{{ page.end_index }}件／全{{ page.paginator.count }}件{% else %}0件{% endif %}</p></div></div>
+      <div class="sr-table-wrap"><table class="sr-role-table"><thead><tr><th scope="col">ロール</th><th scope="col">対象グループ</th><th scope="col">状態</th><th scope="col">割当</th><th scope="col">有効職員</th><th scope="col">更新日時</th><th scope="col">詳細</th></tr></thead>
+        <tbody>{% for role in page %}<tr>
+          <th scope="row"><span class="sr-role-name">{% if role.is_family_fixed %}<span class="sr-lock" aria-label="固定ロール">🔒</span>{% endif %}{{ role.role_name }}{% if role.is_family_fixed %}<span class="sr-fixed-tag">固定ロール</span>{% endif %}</span><span class="sr-description">{{ role.description|default:"説明はありません" }}</span></th>
+          <td>{{ role.group_label }}</td><td><span class="sr-badge {% if role.status == '有効' %}is-enabled{% else %}is-disabled{% endif %}">{{ role.status }}</span></td>
+          <td>{{ role.assignment_count }}{% if role.target_account_group == '職員系' %}名{% else %}アカウント{% endif %}</td>
+          <td>{% if role.enabled_staff_count != None %}{{ role.enabled_staff_count }}名{% else %}—{% endif %}</td>
+          <td>{{ role.updated_at|date:"Y-m-d H:i" }}</td><td><a class="sr-button sr-button--small sr-button--secondary" href="{% url 'staff-role-detail' role.pk %}">詳細を見る</a></td>
+        </tr>{% empty %}<tr><td class="sr-empty" colspan="7">条件に一致する権限ロールはありません。</td></tr>{% endfor %}</tbody>
+      </table></div>
+      <nav class="sr-pagination" aria-label="権限ロール一覧のページ切替">
+        {% if page.has_previous %}<a class="sr-button sr-button--secondary" href="?{% if query.urlencode %}{{ query.urlencode }}&amp;{% endif %}page={{ page.previous_page_number }}">前のページ</a>{% else %}<span></span>{% endif %}
+        <span>ページ {{ page.number }}／{{ page.paginator.num_pages }}</span>
+        {% if page.has_next %}<a class="sr-button sr-button--secondary" href="?{% if query.urlencode %}{{ query.urlencode }}&amp;{% endif %}page={{ page.next_page_number }}">次のページ</a>{% else %}<span></span>{% endif %}
+      </nav>
+    </section>
+  </main>
+</body>
+</html>
