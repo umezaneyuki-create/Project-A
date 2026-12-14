@@ -1301,6 +1301,7 @@ class ActivityPlanForm(forms.Form):
         elif category not in ActivityMaster.Category.values:
             activities = ActivityMaster.objects.none()
         self.fields["activity_master"].queryset = activities
+        self.fields["activity_master"].label_from_instance = lambda row: row.activity_name
         self.fields["assigned_staff"].queryset = SystemUser.objects.filter(
             account_type=SystemUser.AccountType.STAFF,
             account_status=SystemUser.AccountStatus.ENABLED,

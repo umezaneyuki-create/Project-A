@@ -9245,6 +9245,44 @@ class StaffLoginViewTests(TestCase):
         self.assertEqual(response.content.count(b"<input"), 3)
         self.assertEqual(set(response.context["form"].fields), {"login_identifier", "password"})
 
+    def _allow_view(self, function):
+        from core.services.staff_permissions import APPLICABLE_OPERATIONS, OPERATION_FIELDS
+
+        values = {
+            field: "DENY" if op in APPLICABLE_OPERATIONS[function] else "NOT_APPLICABLE"
+            for op, field in OPERATION_FIELDS.items()
+        }
+        values["view_permission"] = "ALLOW"
+        FunctionPermission.objects.create(permission_role=self.role, business_function=function, **values)
+
+    def test_a1_login_opens_today_with_permitted_menu_only(self):
+        for function in ("HEALTH_RECORD", "ACTIVITY_RECORD", "ACTIVITY_MASTER"):
+            self._allow_view(function)
+        response = self.client.post("/staff/login/", self._login_payload())
+        self.assertRedirects(response, "/staff/today/", fetch_redirect_response=False)
+        today = self.client.get(response.url)
+        self.assertContains(today, 'id="staff-menu"')
+        self.assertContains(today, 'href="/staff/"')
+        self.assertContains(today, "利用者別記録（当日・過去）")
+        self.assertContains(today, ">活動記録</a>")
+        self.assertContains(today, "当日業務・記録")
+        self.assertContains(today, "管理・設定")
+        self.assertContains(today, "活動マスタ管理")
+        self.assertNotContains(today, "予定運営")
+        self.assertNotContains(today, "システムログ")
+
+    def test_non_a1_login_shows_only_permitted_groups_and_denies_today(self):
+        for function in ("MESSAGE_MANAGE", "ACTIVITY_PLAN"):
+            self._allow_view(function)
+        response = self.client.post("/staff/login/", self._login_payload(), follow=True)
+        self.assertRedirects(response, "/staff/")
+        self.assertContains(response, "連絡帳・家族連絡")
+        self.assertContains(response, "予定運営")
+        self.assertNotContains(response, "当日業務・記録")
+        self.assertNotContains(response, "管理・設定")
+        self.assertNotContains(response, "/staff/today/")
+        self.assertEqual(self.client.get("/staff/today/").status_code, 403)
+
     def test_regular_login_issues_existing_session_and_shows_only_minimal_staff_page(self):
         response = self.client.post("/staff/login/", self._login_payload())
         self.assertRedirects(response, "/staff/", fetch_redirect_response=False)
@@ -17553,6 +17591,22 @@ class ActivityPlanRegressionAdditionalTests(ActivityPlanRegressionTests):
         self.assertContains(response, 'data-title="週夜の活動"')
         self.assertContains(response, "＋予定")
 
+    def test_activity_choices_keep_names_and_ids_after_validation_error(self):
+        from core.forms import ActivityPlanForm
+
+        choices = self.client.get("/staff/activity-plans/activity-options/", {"category": "体操"})
+        self.assertEqual(choices.json()["activities"], [
+            {"id": master.pk, "name": master.activity_name} for master in (self.master_b, self.master_a)
+        ])
+        data = {"activity_category": "体操", "activity_master": self.master_b.pk,
+                "target_date": "2026-11-09", "place": ""}
+        form = ActivityPlanForm(data)
+        self.assertIn("place", form.errors)
+        self.assertIn(f'<option value="{self.master_b.pk}" selected>体操B</option>', str(form["activity_master"]))
+        self.assertNotIn("ActivityMaster object", str(form["activity_master"]))
+        form = ActivityPlanForm({**data, "place": "施設内", "activity_category": "創作"})
+        self.assertIn("activity_master", form.errors)
+
     def test_activity_plan_staff_choice_shows_name_preserves_id_and_saves_selection(self):
         from core.forms import ActivityPlanForm
         from core.services.activity_plans import issue_create_token
@@ -17560,6 +17614,7 @@ class ActivityPlanRegressionAdditionalTests(ActivityPlanRegressionTests):
         form = ActivityPlanForm(initial={
             "activity_category": "体操", "activity_master": self.master_a.pk,
         })
+        self.assertIn(f'<option value="{self.master_a.pk}" selected>体操A</option>', str(form["activity_master"]))
         choice_html = str(form["assigned_staff"])
         self.assertIn(f'value="{self.staff.pk}"', choice_html)
         self.assertIn(self.staff.full_name, choice_html)
@@ -17579,6 +17634,9 @@ class ActivityPlanRegressionAdditionalTests(ActivityPlanRegressionTests):
         edit_response = self.client.get("/staff/activity-plans/", {
             "mode": "day", "date": "2026-11-09", "plan_id": plan.pk, "edit": "1",
         })
+        self.assertEqual(plan.activity_master_id, self.master_a.pk)
+        self.assertContains(edit_response, f'<option value="{self.master_a.pk}" selected>体操A</option>')
+        self.assertNotContains(edit_response, "ActivityMaster object")
         self.assertEqual(edit_response.status_code, 200)
         self.assertContains(edit_response, f'<option value="{self.staff.pk}" selected>{self.staff.full_name}</option>')
         self.assertNotContains(edit_response, self.staff.login_identifier)

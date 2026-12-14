@@ -1,51 +1,18 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>職員ページ | Project A</title>
-  <style>
-    :root { color-scheme: light; font-family: system-ui, sans-serif; }
-    body { margin: 0; padding: 1.25rem; color: #20252b; background: #f5f7f9; }
-    main { max-width: 30rem; margin: 3vh auto; padding: 1.5rem; background: #fff; border: 1px solid #d7dde3; border-radius: .5rem; }
-    h1 { font-size: 1.4rem; margin-top: 0; }
-    button { min-height: 2.75rem; padding: .55rem 1rem; font: inherit; cursor: pointer; }
-  </style>
+  <title>職員メニュー | ひだより</title>
+  <link rel="stylesheet" href="{% static 'core/staff-today/staff-today-theme.css' %}">
+  <link rel="stylesheet" href="{% static 'core/staff-menu.css' %}">
 </head>
-<body>
-  <main>
-    <h1>職員ページ</h1>
+<body class="staff-today">
+  <main class="drawer fallback">
+    <h1 class="drawer-head">職員メニュー</h1>
     <p role="status">職員としてログイン中です。</p>
-    <nav aria-label="職員管理">
-      {% if can_access_messages %}<p><a href="{% url 'staff-message-list' %}">家族連絡・メッセージ</a></p>{% endif %}
-      {% if can_view_staff %}<p><a href="{% url 'staff-account-list' %}">職員アカウント管理</a></p>{% elif can_create_staff %}<p><a href="{% url 'staff-account-new' %}">職員アカウント登録</a></p>{% endif %}
-      {% if can_view_family_accounts %}<p><a href="{% url 'family-account-list' %}">家族・本人アカウント管理</a></p>{% endif %}
-      {% if can_view_roles %}<p><a href="{% url 'staff-role-list' %}">権限ロール管理</a></p>{% elif can_create_roles %}<p><a href="{% url 'staff-role-new' %}">職員系ロール登録</a></p>{% endif %}
-      {% if can_view_operation_history %}<p><a href="{% url 'operation-history-list' %}">変更・操作履歴</a></p>{% endif %}
-      {% if can_view_system_logs %}<p><a href="{% url 'system-log-list' %}">システムログ</a></p>{% endif %}
-      {% if can_view_operation_settings %}<p><a href="{% url 'facility-operation-settings' %}">施設運営設定</a></p>{% endif %}
-      {% if can_view_notebook_system_settings %}<p><a href="{% url 'notebook-public-settings' %}">連絡帳・公開設定</a></p>{% endif %}
-      {% if can_view_bath_settings %}<p><a href="{% url 'water-cup-setting' %}">入浴・記録設定（水分・健康基準値）</a></p>{% endif %}
-      {% if can_view_bath_slot_settings %}<p><a href="{% url 'bath-slot-settings' %}">入浴枠設定</a></p>{% endif %}
-      {% if can_view_facility_users %}<p><a href="{% url 'facility-user-list' %}">施設利用者管理</a></p>{% elif can_create_facility_users %}<p><a href="{% url 'facility-user-new' %}">施設利用者登録</a></p>{% endif %}
-      {% if can_access_a1 %}<p><a href="{% url 'today-facility-users' %}">本日の利用者一覧</a></p>{% endif %}
-      {% if can_access_meal_menus %}<p><a href="{% url 'meal-menu-list' %}">食事メニュー管理</a></p>{% endif %}
-      {% if can_access_meal_records %}<p><a href="{% url 'meal-record-list' %}">食事記録</a></p>{% endif %}
-      {% if can_access_insights %}<p><a href="{% url 'insight-record-list' %}">気づき記録</a></p>{% endif %}
-      {% if can_access_activity_master %}<p><a href="{% url 'activity-master-list' %}">活動マスタ管理</a></p>{% endif %}
-      {% if can_access_activity_plans %}<p><a href="{% url 'activity-plan-calendar' %}">活動予定・カレンダー</a></p>{% endif %}
-      {% if can_access_visit_schedule %}<p><a href="{% url 'visit-schedule' %}">来所予定・出欠管理</a></p>{% endif %}
-      {% if can_access_bath_plans %}<p><a href="{% url 'bath-plan-calendar' %}">入浴予定管理</a></p>{% endif %}
-      {% if can_access_bath_records %}<p><a href="{% url 'bath-record-list' %}">本日の入浴</a></p>{% endif %}
-      {% if can_access_calendar_exceptions %}<p><a href="{% url 'facility-calendar-exceptions' %}">臨時営業・休業日設定</a></p>{% endif %}
-      {% if can_access_activity_observations %}<p><a href="{% url 'activity-observation-list' %}">活動観察記録</a></p>{% endif %}
-      {% if can_access_photos %}<p><a href="{% url 'photo-list' %}">写真管理</a></p>{% endif %}
-      {% if can_access_notebooks %}<p><a href="{% url 'notebook-list' %}">連絡帳一覧・進捗管理</a></p>{% endif %}
-    </nav>
-    <form method="post" action="{% url 'staff-logout' %}">
-      {% csrf_token %}
-      <button type="submit">ログアウト</button>
-    </form>
+    {% include "core/staff_menu.html" %}
   </main>
 </body>
 </html>

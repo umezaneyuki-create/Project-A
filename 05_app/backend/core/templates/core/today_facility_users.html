@@ -1,5 +1,15 @@
-{% load static %}<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>本日の利用者一覧 | Project A</title><link rel="stylesheet" href="{% static 'core/staff-today/staff-today-theme.css' %}"></head>
-<body class="staff-today"><header class="today-header"><a href="{% url 'staff-home' %}" aria-label="職員ページへ戻る"><img src="{% static 'core/notebook/icons/svg/back.svg' %}" alt=""></a><h1>本日の利用者一覧</h1></header><main class="today-shell">
+{% load static %}<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>本日の利用者一覧 | Project A</title><link rel="stylesheet" href="{% static 'core/staff-today/staff-today-theme.css' %}"><link rel="stylesheet" href="{% static 'core/staff-menu.css' %}"><script src="{% static 'core/staff-menu.js' %}" defer></script></head>
+<body class="staff-today"><header class="today-header"><a href="{% url 'staff-home' %}" aria-label="職員ページへ戻る"><img src="{% static 'core/notebook/icons/svg/back.svg' %}" alt=""></a><h1>本日の利用者一覧</h1>
+<button type="button" id="staff-menu-open" aria-label="職員メニュー" aria-expanded="false" aria-controls="staff-menu" aria-haspopup="dialog"><span aria-hidden="true">☰</span><span>メニュー</span></button>
+</header>
+<dialog id="staff-menu" class="drawer" aria-labelledby="staff-menu-title">
+  <div class="drawer-head">
+    <strong id="staff-menu-title">職員メニュー</strong>
+    <button type="button" id="staff-menu-close" aria-label="閉じる" autofocus>×</button>
+  </div>
+  {% include "core/staff_menu.html" %}
+</dialog>
+<main class="today-shell">
 <div class="today-meta"><div class="today-meta-info"><div class="today-date"><img src="{% static 'core/notebook/icons/svg/calendar.svg' %}" alt=""><div><span class="today-date-label">対象日</span><strong>{{ today|date:"Y年n月j日" }}（{{ today|date:"D" }}）</strong></div></div><strong class="today-count"><img src="{% static 'core/notebook/icons/svg/person.svg' %}" alt="">対象 {{ rows|length }}名</strong></div><a href="{% url 'a1-user-records' %}">利用者別記録（当日・過去）</a></div>
 <div class="today-search-block"><form method="get" action="{% url 'today-facility-users' %}" class="today-search"><label for="facility-user-search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"></circle><path d="m15 15 6 6"></path></svg>在籍利用者を検索</label><input id="facility-user-search" type="search" name="q" value="{{ search_query }}" placeholder="氏名または氏名カナを入力"><button type="submit">検索</button>{% if is_searching %}<a href="{% url 'today-facility-users' %}">検索を解除</a>{% endif %}</form><p>本日の来所予定者を表示しています。在籍利用者は氏名または氏名カナで検索できます。</p></div>
 {% if result_message %}<p role="status">{{ result_message }}</p>{% endif %}{% if setting_message %}<p role="status" class="today-alert">{{ setting_message }}</p>{% endif %}

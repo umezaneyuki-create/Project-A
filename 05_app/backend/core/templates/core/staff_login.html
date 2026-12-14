@@ -1,28 +1,21 @@
+{% load static %}
 <!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>職員ログイン | Project A</title>
-  <style>
-    :root { color-scheme: light; font-family: system-ui, sans-serif; }
-    body { margin: 0; padding: 1.25rem; color: #20252b; background: #f5f7f9; }
-    main { max-width: 30rem; margin: 3vh auto; padding: 1.5rem; background: #fff; border: 1px solid #d7dde3; border-radius: .5rem; }
-    h1 { font-size: 1.4rem; margin-top: 0; }
-    .field { margin: 1rem 0; }
-    label { display: block; margin-bottom: .35rem; font-weight: 600; }
-    input { box-sizing: border-box; width: 100%; min-height: 2.75rem; padding: .55rem; font: inherit; }
-    button { min-height: 2.75rem; padding: .55rem 1rem; font: inherit; cursor: pointer; }
-    .error { padding: .75rem; border-radius: .25rem; color: #7b1515; background: #fff0f0; }
-    ul.errorlist { color: #7b1515; padding-left: 1.25rem; }
-  </style>
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>職員ログイン | ひだより</title>
+  <link rel="stylesheet" href="{% static 'core/staff-today/staff-today-theme.css' %}">
+  <link rel="stylesheet" href="{% static 'core/login.css' %}">
 </head>
-<body>
-  <main>
-    <h1>職員ログイン</h1>
+<body class="staff-today">
+<main class="login staff">
+  <header class="today-header"><h1>ひだより</h1></header>
+  <section class="today-card login-box">
+    <h2><img src="{% static 'core/notebook/icons/svg/person.svg' %}" alt="">職員ログイン</h2>
     {% if requires_password_change %}
       <p role="status">一時パスワードで認証しました。通常の利用を始める前に、パスワードを変更してください。</p>
-      <p><a href="{% url 'temporary-password-change' %}">初回・再発行後のパスワード変更はこちら</a></p>
+      <a id="change" href="{% url 'temporary-password-change' %}">初回・再発行後のパスワード変更はこちら</a>
     {% else %}
       {% if form.non_field_errors %}
         <div class="error" role="alert">{{ form.non_field_errors }}</div>
@@ -31,15 +24,17 @@
         {% csrf_token %}
         {% for field in form %}
           <div class="field">
-            <label for="{{ field.id_for_label }}">{{ field.label }}</label>
-            {{ field }}
+            <label for="{{ field.id_for_label }}">{{ field.label }}
+              {{ field }}
+            </label>
             {{ field.errors }}
           </div>
         {% endfor %}
-        <button type="submit">ログイン</button>
+        <button class="nb-reply" type="submit">ログイン</button>
       </form>
-      <p><a href="{% url 'temporary-password-change' %}">初回・再発行後のパスワード変更はこちら</a></p>
+      <a id="change" href="{% url 'temporary-password-change' %}">初回・再発行後のパスワード変更はこちら</a>
     {% endif %}
-  </main>
+  </section>
+</main>
 </body>
 </html>

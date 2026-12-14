@@ -494,6 +494,8 @@ def _staff_home_links(request):
         "can_create_facility_users": _can(request, "CLIENT_MANAGE", "create"),
         "can_view_family_accounts": _can(request, "FAMILY_ACCOUNT", "view"),
         "can_access_a1": _has_a1_access(request),
+        "can_access_activity_records": any(_can(request, "ACTIVITY_RECORD", op)
+                                            for op in ("view", "create", "edit", "delete")),
         "can_access_meal_menus": (
             _can(request, "MEAL_MENU", "view") or _can(request, "MEAL_MENU", "create")
         ),
@@ -645,7 +647,7 @@ def staff_login(request):
         form.cleaned_data["password"],
     )
     if result == LoginResult.AUTHENTICATED:
-        return redirect("staff-home")
+        return redirect("today-facility-users" if _has_a1_access(request) else "staff-home")
     if result == LoginResult.TEMPORARY_PASSWORD_CHANGE_REQUIRED:
         return render(
             request,
@@ -4626,6 +4628,7 @@ def today_facility_users(request):
         "error": "水分を記録できませんでした。対象利用者・利用期間・換算量設定を確認してください。",
     }
     return render(request, "core/today_facility_users.html", {
+        **_staff_home_links(request),
         "rows": rows,
         "is_searching": is_searching,
         "search_query": search_query,
@@ -4635,19 +4638,8 @@ def today_facility_users(request):
         "can_view_water": can_view_water,
         "can_view_health": _can(request, "HEALTH_RECORD", "view"),
         "can_create_health": _can(request, "HEALTH_RECORD", "create"),
-        "can_access_insights": bool(allowed_insight_categories(request, "view") or
-                                     allowed_insight_categories(request, "create")),
         "can_create_insights": bool(allowed_insight_categories(request, "create")),
-        "can_access_activity_records": any(_can(request, "ACTIVITY_RECORD", op)
-                                            for op in ("view", "create", "edit", "delete")),
-        "can_access_activity_observations": any(
-            _can(request, "ACTIVITY_OBSERVATION", operation)
-            for operation in ("view", "create", "edit", "delete")
-        ) or (_can(request, "ACTIVITY_OBSERVATION", "view")
-              and _can(request, "ACTIVITY_OBSERVATION", "publish")),
         "can_access_photo_create": _can(request, "PHOTO_MANAGE", "create"),
-        "can_access_bath_records": any(_can(request, "BATH_RECORD", operation)
-                                        for operation in ("view", "create", "edit", "delete", "confirm", "publish")),
         "result_message": result_messages.get(request.GET.get("result")),
         "setting_message": "水分1杯の換算量が未設定または無効です。初回登録または設定確認を行ってください。" if cup_ml is None else None,
     })
