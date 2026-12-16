@@ -1,0 +1,35 @@
+FROM python:3.14-slim
+USER root
+# Render manages SSH keys and the SSH server. Discard the random account
+# password immediately so root is unlocked without a reusable login secret.
+RUN install -d -m 0700 /root/.ssh && \
+    python -I -c "import secrets, subprocess; subprocess.run(['chpasswd'], input=b'root:'+secrets.token_hex(48).encode()+b'\\n', check=True)" && \
+    passwd -S root | grep -q '^root P '
+
+RUN <<'BUILD'
+set -eu
+cat > /health.py <<'PY'
+import os
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class Health(BaseHTTPRequestHandler):
+    def setup(self):
+        self.request.settimeout(5)
+        super().setup()
+
+    def do_GET(self):
+        self.send_response_only(200 if self.path == "/healthz" else 404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_HEAD = do_GET
+
+    def log_message(self, *args):
+        pass
+
+
+ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Health).serve_forever()
+PY
+BUILD
+CMD ["python", "-I", "-B", "/health.py"]
