@@ -19,7 +19,7 @@
       <ol class="mx-history-list">
       {% for draft in drafts %}
         <li class="mx-history-item">
-          <div class="mx-history-item__meta"><span class="mx-draft-type">{% if draft.notebook_id %}公開済み連絡帳への返信{% elif draft.reply_to_message_id %}メッセージへの返信{% else %}新しい連絡{% endif %}</span><time datetime="{{ draft.last_updated_at|date:'c' }}">最終更新：{{ draft.last_updated_at|date:"Y年n月j日 H:i" }}</time></div>
+          <div class="mx-history-item__meta"><span class="mx-draft-type">{% if draft.notebook_id %}連絡帳への返信{% elif draft.reply_to_message_id %}メッセージへの返信{% else %}新しい連絡{% endif %}</span><time datetime="{{ draft.last_updated_at|date:'c' }}">最終更新：{{ draft.last_updated_at|date:"Y年n月j日 H:i" }}</time></div>
           <div class="mx-history-item__body"><span class="mx-history-item__preview">{{ draft.content|default:"（本文未入力）"|truncatechars:100 }}</span></div>
           <a class="mx-history-item__open" href="{% url 'family-message-draft-detail' draft.pk %}" aria-label="下書きを開く">›</a>
         </li>

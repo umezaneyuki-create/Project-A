@@ -13,7 +13,7 @@
       <a class="mx-back" href="{% url 'family-message-list' %}">‹ メッセージへ戻る</a>
       <div class="mx-heading">
         <h1>{{ page_title }}</h1>
-        {% if notebook %}<p>返信先：{{ notebook.target_date|date:"Y年n月j日" }}の公開済み連絡帳</p>{% endif %}
+        {% if notebook %}<p>返信先：{{ notebook.target_date|date:"Y年n月j日" }}の連絡帳</p>{% endif %}
         {% if reply_to_message %}<p>施設からのメッセージへの返信です。</p>{% endif %}
       </div>
     </div>
@@ -31,7 +31,7 @@
             <p>送信日時：{{ reply_to_message.sent_at|date:"Y年n月j日 H:i" }}</p>
             <p class="mx-compose-source__content">{{ reply_to_message.content }}</p>
           </details>
-        {% elif notebook %}<p class="mx-compose-source__title">返信先：{{ notebook.target_date|date:"Y年n月j日" }}の公開済み連絡帳</p>{% endif %}
+        {% elif notebook %}<p class="mx-compose-source__title">返信先：{{ notebook.target_date|date:"Y年n月j日" }}の連絡帳</p>{% endif %}
         <div class="mx-detail-message"><p class="mx-detail-message__content">{{ review_payload.content|linebreaksbr }}</p></div>
         <form method="post" class="mx-compose-stack">
           {% csrf_token %}
@@ -56,7 +56,7 @@
             <p>送信日時：{{ reply_to_message.sent_at|date:"Y年n月j日 H:i" }}</p>
             <p class="mx-compose-source__content">{{ reply_to_message.content }}</p>
           </details>
-        {% elif notebook %}<p class="mx-compose-source__title">返信先：{{ notebook.target_date|date:"Y年n月j日" }}の公開済み連絡帳</p>{% endif %}
+        {% elif notebook %}<p class="mx-compose-source__title">返信先：{{ notebook.target_date|date:"Y年n月j日" }}の連絡帳</p>{% endif %}
         <form method="post" class="mx-compose-stack">
           {% csrf_token %}
           <input type="hidden" name="notebook_id" value="{{ notebook_id }}">

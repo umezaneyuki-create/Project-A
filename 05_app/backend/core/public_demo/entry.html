@@ -1,0 +1,41 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ひだより｜体験型デモ</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#faf9f5;color:#49534c;font:16px/1.65 "Yu Gothic",Meiryo,sans-serif}
+h1,h2,h3,p{margin:0}h1,h2,h3{color:#365e49}header{text-align:center;background:#faf9ef url(/static/core/staff-notebook/decor/sunlight-green-page.webp) center 35%/cover;padding:24px 12px 32px;position:relative;isolation:isolate;overflow:hidden}
+header:before,header:after{content:"";position:absolute;top:0;width:min(32vw,430px);height:100%;background:url(/static/core/staff-notebook/decor/leaf-branch.webp) top right/contain no-repeat;right:0;z-index:-1}header:before{left:0;transform:scaleX(-1)}
+header svg{position:absolute;left:0;bottom:-1px;width:100%;height:24px}h1,header b{font-family:"Noto Serif JP","Yu Mincho",serif;color:#365e49}h1{font-size:clamp(38px,5vw,54px);line-height:1.25;letter-spacing:.1em}header b{display:block;font-size:21px;margin:6px 0 3px}header small{display:inline-block;border:1px solid #d6decd;border-radius:30px;background:#fffdf7d9;padding:3px 16px;margin-top:8px}
+main{width:min(1120px,93%);margin:12px auto}h2{text-align:center;font-size:22px;margin:12px auto 18px}
+form,.steps{display:grid;gap:16px;grid-template-columns:repeat(4,minmax(0,1fr))}
+article{--accent:#48795d;--ink:#365e49;--tint:#e7f0e4;border:1px solid #cdded0;border-radius:21px;background:white;box-shadow:0 5px 14px #654d2e0b;overflow:hidden;display:flex;flex-direction:column}
+article:nth-of-type(n+3){--accent:#a66374;--ink:#8a4d5d;--tint:#f8e9ec;border-color:#e6cfd5}
+h3{background:var(--tint);text-align:center;font-size:19px;padding:16px 4px 12px;color:var(--ink)}
+h3 img{display:block;margin:0 auto 7px;width:44px;height:44px;background:white;padding:8px;border-radius:50%}
+article:last-of-type img{background:var(--accent)}
+article p{padding:15px 17px 10px;font-size:15px;flex:1}
+article div{padding:0 16px 16px;text-align:center;font-size:14px}
+article span{display:table;margin:0 auto 6px;font-size:13px;color:var(--ink);background:var(--tint);border-radius:20px;font-weight:bold;padding:2px 12px}
+button{display:block;position:relative;background:var(--accent);border:none;width:100%;min-height:50px;font:inherit;font-size:17px;font-weight:bold;color:white;border-radius:25px;margin-top:12px;cursor:pointer}
+button:after{content:"›";position:absolute;right:18px}button:hover{filter:brightness(.91)}button:focus-visible{outline:3px solid #714614;outline-offset:3px}
+section{margin:28px 0 16px;background:white;border-radius:20px;padding:18px 25px;border:1px solid #e7e5d9}
+section h2{font-size:19px;margin:0 0 14px}.steps{grid-template-columns:1fr 1.3fr 1.2fr;gap:25px;font-size:14px}
+.steps b{display:block;font-size:16px;color:#365e49;margin-bottom:6px}i{display:inline-grid;place-items:center;font-style:normal;background:#e7f0e4;border-radius:50%;width:27px;height:27px;margin-right:8px}
+aside{font-size:14px;margin-top:18px;border-top:1px solid #eeeadf;padding-top:13px;text-align:center}aside b{margin-right:12px}
+footer{text-align:center;padding:6px 0 20px;color:#586853;font:14px/1.6 Georgia,serif}footer small{display:block}
+@media(max-width:1000px){form{grid-template-columns:1fr 1fr}.steps{grid-template-columns:1fr;gap:14px}main{max-width:740px}}
+@media(max-width:600px){form{grid-template-columns:1fr}h2,header b{font-size:18px}header{font-size:14px}main{width:91%}h3 img{display:inline-block;vertical-align:middle;margin:0 10px 0 0}h3{padding:10px}aside b{display:block}section{padding:17px}header:before,header:after{width:22vw}}
+</style>
+<header><h1>ひだより</h1><b>介護の記録を、家族の安心へ。</b>
+<p>介護施設向け連絡帳・記録支援アプリ</p><small>体験型デモ｜さくらデイサービス</small>
+<svg viewBox="0 0 1000 30" preserveAspectRatio="none" aria-hidden="true"><path fill="#faf9f5" d="M0 8Q200 35 500 13T1000 9V30H0Z"/></svg></header>
+<main><h2>体験したい役割をお選びください</h2>
+<form method="post" action="/">{% csrf_token %}<input type="hidden" name="device" value="desktop">
+{% for role,card in cards %}<article><h3><img src="/static/core/{% if role == 'self' %}notebook/icons/svg/book.svg{% else %}staff-notebook/icons/{{ card.2 }}.svg{% endif %}" alt="">{{ card.0 }}</h3>
+<p>{{ card.1 }}</p><div><span>{% if role == 'check' %}PC{% else %}スマートフォン{% endif %}推奨</span>初期体験日　{% if role == 'self' %}2027年1月7日{% else %}2026年12月25日{% endif %}
+<button name="role" value="{{ role }}" aria-label="{{ card.0 }}を体験する">体験する</button></div></article>{% endfor %}</form>
+<section><h2>体験のしかた</h2><div class="steps"><p><b><i>1</i>役割を選ぶ</b>体験したい役割を選択してください。</p>
+<p><b><i>2</i>体験日を切り替える</b>画面上部の「体験日」を変更すると、2026年12月1日〜2027年2月28日の90日間にわたる施設での様子を確認できます。</p>
+<p><b><i>3</i>アプリを操作する</b>日中記録の入力や連絡帳の閲覧、メッセージ送信など、選択した役割に応じた操作をお試しいただけます。</p></div>
+<aside><b>デモ体験について</b>登場する施設・人物・記録はすべて架空です。入力した内容は保存されず、外部へのメッセージ送信も行われません。<br>登録や送信などは、画面上部の「操作体験」と一部の入力画面でお試しいただけます。</aside></section></main>
+<footer>Yuki Umezane Works<small>DX・業務改善ポートフォリオ</small></footer>
+<script>document.querySelector('form').onsubmit=e=>{e.target.elements.device.value=matchMedia('(max-width: 600px)').matches?'mobile':'desktop'};onpageshow=e=>{if(e.persisted)location.reload()}</script></html>

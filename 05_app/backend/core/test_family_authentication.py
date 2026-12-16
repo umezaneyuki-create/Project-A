@@ -80,7 +80,7 @@ class FamilyAuthenticationTests(TestCase):
                 self.assertContains(home, "家族・本人としてログインしています")
                 self.assertNotContains(home, user.full_name)
                 self.assertContains(home, "連絡帳一覧")
-                self.assertContains(home, "公開済みの連絡帳はありません")
+                self.assertContains(home, "連絡帳はありません")
                 self.assertFalse(OperationHistory.objects.filter(target_record_id=str(user.pk)).exists())
                 self.assertEqual(client.post("/family/logout/").status_code, 302)
                 self.assertNotIn("_auth_user_id", client.session)

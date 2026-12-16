@@ -1,7 +1,11 @@
 # Project A｜現在のフォルダ・ファイル構成
 
-更新日：2026-11-13
+更新日：2026-12-15（公開デモ構成追記）
 対象：`C:\Project A\` のローカル正本
+
+## 公開デモ専用構成（DEC-237）
+
+`05_app/backend/core/public_demo/` 配下に Dockerfile、Dockerfile.dockerignore、requirements-public.txt（Linuxビルド）、cloud.py、cloud_gate.py、launch.py（読取専用起動）、check_cloud.py、tour_check.cjs（限定検証）、[DEPLOY.md](05_app/backend/core/public_demo/DEPLOY.md)（移行手順）を配置。秘密、写真、バックアップはリポジトリ外。
 
 この図は、設計チームが現行の成果物と実装位置を把握しやすいように、主要ファイルを用途別に示したものです。`99_chat-archive/`内の個別ファイルは履歴資料のため、一覧を圧縮して表示しています。
 

@@ -1,0 +1,26 @@
+<style>
+.mx-family-home .nb-header .nb-logout button{box-sizing:border-box;width:100%;padding:0}
+#fixed-demo{font:14px/1.5 "Yu Gothic",sans-serif;background:#fffdf4;color:#365e49;padding:6px;border-bottom:1px solid #dfded2;text-align:center}
+#fixed-demo div{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px}
+#fixed-demo form,#fixed-demo label{margin:0;display:inline-flex;align-items:center;gap:4px;width:auto}
+#fixed-demo button,#fixed-demo input,#fixed-form button{margin:0;padding:4px 9px;font:inherit;border:1px solid #cdded0;border-radius:10px;background:white;color:#365e49;min-height:48px;width:auto;box-sizing:border-box;cursor:pointer}
+#fixed-demo button[aria-pressed=true],#fixed-demo #fixed-open{background:#48795d;color:white}
+#fixed-demo #fixed-day{font-size:16px;padding:3px;width:143px}
+#fixed-demo div+div{margin-top:4px}#fixed-demo button[type=submit]{border:none;background:transparent;text-decoration:underline}
+#fixed-demo [hidden]{display:none}#fixed-form{box-sizing:border-box}#fixed-form textarea{box-sizing:border-box}
+#fixed-status{text-align:center;background:#fff5de;color:#365e49}
+@media(max-width:415px){#fixed-demo{font-size:13px;padding:4px}#fixed-demo button{padding:3px 6px}#fixed-demo div{gap:3px}}
+</style>
+<aside id="fixed-demo"><div><form action="/" method="post" target="_top">{% csrf_token %}<button type="submit" name="leave" value="1">体験入口へ戻る</button></form><strong>体験中：{{ label }}</strong></div>
+<div><label>体験日<input id="fixed-day" type="date" value="{{ day }}" min="2026-12-01" max="2027-02-28"></label>
+<span id="screens" hidden><button type="button">スマホ</button><button type="button">PC</button></span>
+<button id="fixed-open" type="button">操作体験</button></div></aside>
+<script>
+if(window!==top && parent.displayAs){
+ const controls=document.getElementById('screens');
+ controls.hidden=false;
+ function reflect(){Array.from(controls.children).forEach((b,i)=>b.setAttribute('aria-pressed',String(frameElement.classList.contains('phone')===(i===0))))}
+ Array.from(controls.children).forEach((b,i)=>b.onclick=()=>{parent.displayAs(i===0);reflect()});
+ reflect();
+}
+</script>

@@ -28,11 +28,11 @@
         {% for notebook in notebooks %}
           <li class="mx-home-record">
             <h3><img class="nb-icon" src="{% static 'core/notebook/icons/svg/calendar.svg' %}" alt="" aria-hidden="true">{{ notebook.target_date|date:"Y年n月j日" }}</h3>
-            <p>公開済みの連絡帳</p>
+            <p>連絡帳</p>
             <a class="nb-reply mx-home-read" href="{% url 'family-notebook-detail' notebook.pk %}">連絡帳を読む</a>
           </li>
         {% empty %}
-          <li class="mx-home-empty" role="status">{% if search_active and not date_error %}選択した日付の公開済み連絡帳はありません。{% elif not search_active %}公開済みの連絡帳はありません。{% endif %}</li>
+          <li class="mx-home-empty" role="status">{% if search_active and not date_error %}選択した日付の連絡帳はありません。{% elif not search_active %}連絡帳はありません。{% endif %}</li>
         {% endfor %}
         </ol>
       </section>
@@ -49,7 +49,7 @@
           </div>
         </form>
         {% if date_error %}<p class="mx-home-error" role="alert">日付を確認して、もう一度検索してください。</p>{% endif %}
-        {% if requested_date and not date_error %}<p class="mx-home-search-note">{{ requested_date }}の公開済み連絡帳</p>{% endif %}
+        {% if requested_date and not date_error %}<p class="mx-home-search-note">{{ requested_date }}の連絡帳</p>{% endif %}
       </section>
     </div>
   </main>

@@ -6,6 +6,21 @@ node_modules/
 05_app/backend/private_photos/
 05_app/backend/private_meal_menu_sources/
 
+# Public demo runtime material stays outside Git
+05_app/backend/**/public_demo/**/.env*
+05_app/backend/**/public_demo/**/*.key
+05_app/backend/**/public_demo/**/*.pem
+05_app/backend/**/public_demo/**/*.dump
+05_app/backend/**/public_demo/**/media/
+05_app/backend/**/public_demo/**/snapshot-*/
+05_app/backend/**/public_demo/**/secrets/
+05_app/backend/.env*
+!05_app/backend/.env.example
+05_app/backend/*.dump
+05_app/backend/*.pem
+05_app/backend/*.key
+05_app/backend/media/
+
 # Generated preview images
 *_preview.png
 

@@ -513,7 +513,7 @@ class FamilyMessageViewTests(TestCase):
     def test_direct_published_notebook_reply_is_notebook_reply_type(self):
         notebook = self.make_published_notebook()
         response = self.client.get(f"/family/messages/new/?notebook_id={notebook.pk}")
-        self.assertContains(response, "公開済み連絡帳")
+        self.assertContains(response, "連絡帳")
         self.assertEqual(ContactMessageDraft.objects.count(), 0)
         response = self.review_new_message("連絡帳への返信", notebook_id=notebook.pk)
         self.assertEqual(ContactMessageDraft.objects.count(), 0)

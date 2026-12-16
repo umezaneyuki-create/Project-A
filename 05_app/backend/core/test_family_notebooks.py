@@ -290,13 +290,13 @@ class FamilyNotebookTests(TestCase):
 
         response = self.client.get("/family/")
 
-        self.assertContains(response, "公開済みの連絡帳はありません")
+        self.assertContains(response, "連絡帳はありません")
         self.assertNotContains(response, "連絡帳を読む")
 
     def test_date_search_with_no_rows_shows_empty_state_without_other_counts(self):
         self.make_notebook()
         response = self.client.get("/family/?date=2020-01-01")
-        self.assertContains(response, "選択した日付の公開済み連絡帳はありません")
+        self.assertContains(response, "選択した日付の連絡帳はありません")
         self.assertNotContains(response, "1件")
 
     def test_invalid_date_is_rejected_without_falling_back_to_latest_rows(self):
@@ -324,7 +324,7 @@ class FamilyNotebookTests(TestCase):
         response = self.client.get(f"/family/notebooks/{notebook.pk}/")
 
         self.assertEqual(response.status_code, 200)
-        for expected in ("家族向け本文", "確認時の健康情報", "36.5", "120/70", "公開時点の健康メモ",
+        for expected in ("家族向け本文", "健康のようす", "36.5", "120/70", "公開時点の健康メモ",
                          "公開時点の活動", "公開時点の気づき", "350"):
             self.assertContains(response, expected)
         self.assertNotContains(response, "内部の訂正理由")

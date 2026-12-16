@@ -40,12 +40,12 @@
       <details class="nb-card health">
         <summary>
           <span class="nb-icon-tile"><img class="nb-icon" src="{% static 'core/notebook/icons/svg/health.svg' %}" alt="" aria-hidden="true"></span>
-          <span class="nb-summary-text"><strong>健康</strong><span>{% if has_confirmed %}確認時の健康情報{% elif payload.health_notes %}公開された健康メモ{% else %}詳細をご覧ください{% endif %}</span></span>
+          <span class="nb-summary-text"><strong>健康</strong><span>{% if has_confirmed %}健康のようす{% elif payload.health_notes %}健康メモ{% else %}詳細をご覧ください{% endif %}</span></span>
           <span class="nb-chevron" aria-hidden="true"></span>
         </summary>
         <div class="nb-detail">
           {% if has_confirmed %}
-            <h3>確認時の健康情報</h3>
+            <h3>健康のようす</h3>
             <div class="nb-vitals">
               {% if confirmed.temperature is not None %}<div class="nb-vital"><span>体温</span><b>{{ confirmed.temperature }}</b> ℃</div>{% endif %}
               {% if confirmed.systolic is not None and confirmed.diastolic is not None %}<div class="nb-vital"><span>血圧</span><b>{{ confirmed.systolic }}/{{ confirmed.diastolic }}</b> mmHg</div>{% endif %}
@@ -54,14 +54,14 @@
             </div>
           {% endif %}
           {% for note in payload.health_notes %}<p><b>{{ note.label }}</b><br>{{ note.text }}</p>{% endfor %}
-          {% if not has_confirmed and not payload.health_notes %}<p>公開対象の健康情報はありません。</p>{% endif %}
+          {% if not has_confirmed and not payload.health_notes %}<p>お知らせする健康情報はありません。</p>{% endif %}
         </div>
       </details>
 
       <details class="nb-card meal">
         <summary>
           <span class="nb-icon-tile"><img class="nb-icon" src="{% static 'core/notebook/icons/svg/meal.svg' %}" alt="" aria-hidden="true"></span>
-          <span class="nb-summary-text"><strong>食事・水分</strong><span>{% if payload.meals.items %}食事の公開情報{% else %}詳細をご覧ください{% endif %}</span></span>
+          <span class="nb-summary-text"><strong>食事・水分</strong><span>{% if payload.meals.items %}お食事{% else %}詳細をご覧ください{% endif %}</span></span>
           <span class="nb-chevron" aria-hidden="true"></span>
         </summary>
         <div class="nb-detail">
@@ -75,22 +75,22 @@
               {% endif %}
               {% for note in item.notes %}<p><b>{{ note.label }}</b><br>{{ note.text }}</p>{% endfor %}
             </article>
-          {% empty %}<p>公開対象の食事情報はありません。</p>{% endfor %}
+          {% empty %}<p>お知らせする食事情報はありません。</p>{% endfor %}
           {% if payload.water.state == "recorded" %}
-            <div class="nb-record nb-water"><h3><img class="nb-inline-icon" src="{% static 'core/notebook/icons/svg/water.svg' %}" alt="" aria-hidden="true">水分</h3>
-              {% if payload.water.estimated_ml %}<p>推定水分量：{{ payload.water.estimated_ml }} {{ payload.water.unit }}</p>{% else %}<p>水分の公開記録があります。</p>{% endif %}
+            <div class="nb-record nb-water"><h3><img class="nb-inline-icon" src="{% static 'core/notebook/icons/svg/water.svg' %}" alt="" aria-hidden="true">水分補給</h3>
+              {% if payload.water.estimated_ml %}<p>推定水分量：{{ payload.water.estimated_ml }} {{ payload.water.unit }}</p>{% else %}<p>水分補給の記録があります。</p>{% endif %}
               {% for note in payload.water.notes %}<p>{% if note.drink_type %}{{ note.drink_type }}／{% endif %}<b>{{ note.label }}</b><br>{{ note.text }}</p>{% endfor %}
             </div>
           {% elif payload.water.notes %}
-            <div class="nb-record nb-water"><h3>水分</h3>{% for note in payload.water.notes %}<p>{% if note.drink_type %}{{ note.drink_type }}／{% endif %}<b>{{ note.label }}</b><br>{{ note.text }}</p>{% endfor %}</div>
-          {% else %}<p class="nb-muted">水分の公開記録はありません。</p>{% endif %}
+            <div class="nb-record nb-water"><h3>水分補給</h3>{% for note in payload.water.notes %}<p>{% if note.drink_type %}{{ note.drink_type }}／{% endif %}<b>{{ note.label }}</b><br>{{ note.text }}</p>{% endfor %}</div>
+          {% else %}<p class="nb-muted">水分補給の記録はありません。</p>{% endif %}
         </div>
       </details>
 
       <details class="nb-card bath">
         <summary>
           <span class="nb-icon-tile"><img class="nb-icon" src="{% static 'core/notebook/icons/svg/bath.svg' %}" alt="" aria-hidden="true"></span>
-          <span class="nb-summary-text"><strong>入浴</strong><span>{% if payload.bath.items %}入浴の公開情報{% else %}詳細をご覧ください{% endif %}</span></span>
+          <span class="nb-summary-text"><strong>入浴</strong><span>{% if payload.bath.items %}お風呂{% else %}詳細をご覧ください{% endif %}</span></span>
           <span class="nb-chevron" aria-hidden="true"></span>
         </summary>
         <div class="nb-detail">
@@ -102,24 +102,24 @@
               {% endif %}
               {% for note in item.notes %}<p><b>{{ note.label }}</b><br>{{ note.text }}</p>{% endfor %}
             </article>
-          {% empty %}<p>公開対象の入浴情報はありません。</p>{% endfor %}
+          {% empty %}<p>お知らせする入浴情報はありません。</p>{% endfor %}
         </div>
       </details>
 
       <details class="nb-card activity">
         <summary>
           <span class="nb-icon-tile"><img class="nb-icon" src="{% static 'core/notebook/icons/svg/activity.svg' %}" alt="" aria-hidden="true"></span>
-          <span class="nb-summary-text"><strong>活動</strong><span>{% if payload.observations %}公開された活動観察{% else %}詳細をご覧ください{% endif %}</span></span>
+          <span class="nb-summary-text"><strong>活動</strong><span>{% if payload.observations %}活動のようす{% else %}詳細をご覧ください{% endif %}</span></span>
           <span class="nb-chevron" aria-hidden="true"></span>
         </summary>
         <div class="nb-detail">
-          {% for item in payload.observations %}<article class="nb-record"><h3>{{ item.category }}</h3><p>{{ item.content }}</p></article>{% empty %}<p>公開対象の活動観察はありません。</p>{% endfor %}
+          {% for item in payload.observations %}<article class="nb-record"><h3>{{ item.category }}</h3><p>{{ item.content }}</p></article>{% empty %}<p>お知らせする活動の記録はありません。</p>{% endfor %}
         </div>
       </details>
 
       {% if payload.insights %}
         <details class="nb-panel nb-insights">
-          <summary><h2>公開された気づき</h2><span class="nb-chevron" aria-hidden="true"></span></summary>
+          <summary><h2>今日のご様子</h2><span class="nb-chevron" aria-hidden="true"></span></summary>
           <div class="nb-detail">
             {% for item in payload.insights %}<article class="nb-record"><h3>{{ item.category }}</h3><p>{{ item.content }}</p></article>{% endfor %}
           </div>
@@ -132,7 +132,7 @@
           <div class="nb-photo-list">
             {% for relation in photos %}
               <figure>
-                <img class="nb-scene" src="{% url 'family-notebook-photo-image' relation.pk %}?notebook_id={{ notebook.pk }}" alt="公開済み写真">
+                <img class="nb-scene" src="{% url 'family-notebook-photo-image' relation.pk %}?notebook_id={{ notebook.pk }}" alt="思い出の写真">
                 <figcaption>撮影日時：{{ relation.photo.captured_at|default:relation.photo.created_at|date:"Y年n月j日 H:i" }}</figcaption>
               </figure>
             {% endfor %}
