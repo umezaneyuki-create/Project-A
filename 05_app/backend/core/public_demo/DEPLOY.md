@@ -1,6 +1,68 @@
-# ひだより公開デモ｜移行・切替手順（DEC-237、DEC-238）
+# ひだより公開デモ｜構成・運用・検証記録（DEC-239）
 
-2026-12-16現在はローカル検証まで。実サービス作成、GitHub反映、データ移送と一般公開は別承認。既存の医院・ポートフォリオ用サービスや通常版の設定は使わない。
+2026-12-17、STEP 6-5 B6承認済み・正本反映。設計担当の更新結果レビュー待ち。恒久的な一般公開は未承認。以下の現行手順を優先し、既存環境への初期投入は繰り返さない。
+
+## 現行のB-2構成と運用
+
+| 対象 | 確定構成 | 月額基本料金 |
+|---|---|---|
+| Render | Singapore、Starter 1台、hidayori-demo、Docker、Auto-Deploy Off、Maintenance Mode Enabled | 7ドル |
+| Aiven | DigitalOcean Singapore、Developer-1、portfolio-demos / hidayori-demo-pg、PostgreSQL 18.7 | 5ドル |
+| 写真専用永続ディスク | 1GB、`/var/data/hidayori` | 0.25ドル |
+| 合計 | 承認時の月額基本料金 | 12.25ドル |
+
+公開予定URLは https://hidayori-demo.onrender.com/ 。検証時のブランチは `redesign-202610`、稼働コミットは `a16f44e6f693068025e4985619d92bad7c62d946`。通常のDockerfile Pathは `05_app/backend/core/public_demo/Dockerfile`、ビルドコンテキストは `05_app/backend`。起動コマンドの上書き・Pre-Deploy Commandなし。
+
+1. **復元・権限**　下記「固定版からの一回限りの移行」の手順を使用。空の専用DB `hidayori_r1` に非特権ロールで復元し、全36モデル、外部キー・インデックスを照合した。閲覧ロール `hd_reader` は読取り専用。書込み・権限昇格を拒否。SEC-04合格。SEC-02は `74.220.52.0/24` と `74.220.60.0/24` のみ許可。全IP許可なし、復元用PCの一時許可は削除済み。
+2. **秘密情報・通信**　接続先は HD_HOST、HD_PG_HOST、HD_PG_PORT で指定。CA・閲覧パスワード・署名鍵は別々のSecret Files（ca.pem、reader、django）で管理し、実値は記録しない。管理・復元資格をアプリに渡さない。DBはCA付きTLS verify-full。外部HTTPSを強制し、正式Host、署名付きセッション、Secure・SameSite Strict、セッションのHttpOnly、CSRF、4役割と利用者別の閲覧制限を維持する。
+3. **初期配置実績（INIT-01〜13）**　閉鎖中に同じサービスのDockerfile Pathを同階層の `Dockerfile.init` に一時変更。通常アプリを起動せず、公式ホスト鍵を照合したSSHで空のマウント先へ固定版の `media/photos/` を相対パスのまま転送した。マウント先・media・写真配下のディレクトリはroot:root 0555、写真はroot:root 0444、上位の /var/data はroot:root 0755。リンク・余剰なし、UID 10001で読取り可能、書込み・権限変更拒否、親の権限で削除・置換を防止。SEC-03合格。
+4. **通常構成への復帰**　通常Dockerfileへ戻し、同じコミットを手動起動。初期配置用コンテナを終了し、UID 10001のGunicornを確認した。Renderの一時SSH公開鍵とローカル鍵ペアを削除済み。初期配置用root構成は復旧先に使わない。
+5. **再起動時**　事前に閉鎖・Live・稼働SHA・通常設定・ディスク・基準値を確認。承認された再起動にはManual Deploy → Restart serviceを使用。復帰後、同じSHA、UID、PID 1、内部GET `/healthz` の200と外部3経路の503を確認する。内部は127.0.0.1:10000へ正式Hostと X-Forwarded-Proto: https を付け、転送を追わない。起動時とヘルスチェック時のガードがTLS使用・接続先・ロール・読取り専用・禁止権限を検査する。Web Shellで下記の照合を行い、親を含む所有者・権限も確認する。
+
+```sh
+python -B -c 'import django;django.setup();from core.public_demo.validate import fingerprint;print(fingerprint())'
+ls -ld /var/data /var/data/hidayori /var/data/hidayori/media
+find /var/data/hidayori/media/photos -printf '%u:%g %m %y\n' | sort | uniq -c
+find /var/data/hidayori/media/photos -type f -printf '%s\n' | awk '{s+=$1}END{print NR,s}'
+```
+
+固定版SHA256SUMSの掲載対象は63/63件一致。写真は25枚、8,434,953 bytes、写真ディレクトリ6個。写真の集計は各相対パスとSHA-256を使用し、Linuxでは区切りを / にそろえる。
+
+- DB全36モデル　`89fdb95d6fb6aa25eae0dc8b783ec24d45b484de008480ee874d474332846df7`
+- Linux形式写真　`ee95202a95ec79d2ec9572fd03bd5a50f25952b9e282a7fa1703dfe0d626d825`
+
+## STEP 6-5の検証結果（2026-12-17）
+
+B1でSEC-01〜04を確定。B2は未認証の内部7/7件合格。/healthz と / は200、/experience/・/staff/today/・/family/ は302、/admin/・/media/photos/ は404。B3は設定3/3件合格。B4は xvptf から nljbr へ交代し、通常構成・保護状態と上記ハッシュを維持した。
+
+SEC-01は承認済み代替検証で合格。DEC-238のローカル監視、クラウドのAIキー無効・ダミーメール・対象送信認証情報なし、起動ガード、専用Cron Job・Background Workerなし、B5の通信と固定データ一致を採用。実AI・実メールは禁止。クラウドのサーバー外向き通信は網羅的に監視しておらず、送信試行ゼロの実測とは扱わない。
+
+### B5 公開経路のブラウザー検証（12/12項目合格）
+
+| 項目 | 合格の根拠と範囲 |
+|---|---|
+| 1 開始前 | Live、同一SHA、外部3経路503、固定版63件一致を確認 |
+| 2 体験開始 | フロアスタッフ・記録確認担当者・家族・本人の独立セッションで入場、退出、再入場に成功 |
+| 3 職員権限 | 本検証で一般職員の水分登録、記録確認担当者のAI文例・公開の疑似操作に成功。一般職員は定義どおりAI文例あり・公開なし。追加検証で記録確認担当者の選択肢を取得できず、JavaScript生成完了前の取得が有力だが原因未確定 |
+| 4 家族・本人 | 対象の公開連絡帳・写真は200、相互の他利用者データは404 |
+| 5 未認証・権限外 | 未認証は入口へ転送、職員・家族間は403、管理・メディア直アクセスは404 |
+| 6 非公開写真 | 家族・本人とも非公開の写真関連ID 19・9は404 |
+| 7 Cookie・CSRF | 独立した4セッションでCookie属性を確認。CSRFなしの入口POSTは403 |
+| 8 更新・アップロード | 空の更新・アップロード要求は各403。実データ入りの不正要求は試さず、既存のDB・写真保護証跡を併用 |
+| 9 疑似操作・日付 | 水分、AI文例、公開、家族の連絡送信等の疑似操作と体験日変更が成功。固定データを維持 |
+| 10 ブラウザー通信 | 本検証272件＋追加45件の計317件。外部宛て要求、予定外の更新要求、WebSocket接続の検出は各0件 |
+| 11 閉鎖 | 18:24〜18:28 JSTの約4分間のみ一時公開（上限30分）。Maintenance Mode復帰後、外部 /・/healthz・/experience/ は全て503 |
+| 12 終了後 | DB・写真ハッシュ、件数、容量、所有者、親を含む権限が基準と一致 |
+
+非公開連絡帳は固定版に対象データがなくクラウド未検証。既存ローカル証跡を採用。全権限パターンは網羅せず、全件回帰テストは対象外。ポートフォリオ用デモに限定した判定で、介護施設の実運用に必要な安全性を全面的に保証しない。
+
+証跡はGit管理外の `C:\Project A Data\public-demo\r1\photos-r1` に保管。固定版は `snapshot-photos/` の SHA256SUMS・run.json、ブラウザー記録は `evidence/` の B5-preflight-1797497865543.json、B5-live-1797499525643.json、B5-empty-1797499555789.json。Web Shell実測と判定はDEC-239に基づく上記記録を参照。
+
+**公開・再公開**　異常時は下記「異常時の停止・切戻し」を適用する。閉鎖中も内部接続を管理者に限定し、Maintenance Modeだけで送信停止と判断しない。復旧後は設定・権限・固定版一致を再確認し、設計レビューとユーザーの明示承認後に限り解除する。B5の承認は終了済みの一時公開に限る。
+
+## 初回構築時の計画（2026-12-16、履歴）
+
+以下の初回作業順序と契約前の条件は当時の記録。実施結果とSEC-01の代替検証範囲は上記DEC-239を適用する。既存の医院・ポートフォリオ用サービスや通常版の設定は使わない。
 
 ## 作業順序と公開判定（2026-12-16）
 
