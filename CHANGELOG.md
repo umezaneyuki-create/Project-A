@@ -1,3 +1,11 @@
+# 2026-12-17｜STEP 6・STEP 7 正式公開と掲載（DEC-240）
+
+2026-12-17 20:00 JST、[ひだより](https://hidayori-demo.onrender.com/) をポートフォリオ用に正式公開した。ユーザー最終受入7/7、公開直前5/5、公開直後8/8合格。アプリは `a16f44e6f693068025e4985619d92bad7c62d946` のまま、追加改修・再デプロイなし。公開時はLive、Maintenance Mode：Disabled、Auto-Deploy：Off。
+
+同日20:25:06 JST、[ポートフォリオTOP](https://yuki-umezane-works.onrender.com/) と[作品紹介](https://yuki-umezane-works.onrender.com/works/hidayori/index.html) に反映（`a7cff20a30439e0e99360e0edea947f14d422690`）。デモ導線4か所を含む技術検証22/22、ユーザー最終受入6/6合格。操作紹介動画は「公開準備中」。
+
+公開優先ロードマップのSTEP 1〜7は実施完了。STEP 6・STEP 7の正式終了は、本更新の設計レビュー、ChatGPT情報源同期、GitHubへのコミット・Push完了後とする。DEC-239の安全条件と残存リスク5件、通常版の保留課題、実運用向けの残工程と完成条件を維持する。Project A全体の完成・実運用承認は含まない。
+
 # 2026-12-17｜STEP 6-5 B6 公開前検証結果の採用（DEC-239）
 
 - 12月16日、Render StarterとAiven PostgreSQL 18.7にB-2構成を構築。固定版63/63件と復元DB全36モデルを照合。初期配置専用Docker構成で写真25枚を配置し、通常構成に復帰。一時SSH鍵を廃止した。

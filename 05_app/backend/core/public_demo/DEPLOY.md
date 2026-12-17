@@ -1,17 +1,23 @@
-# ひだより公開デモ｜構成・運用・検証記録（DEC-239）
+# ひだより公開デモ｜構成・運用・検証記録（DEC-240）
 
-2026-12-17、STEP 6-5 B6承認済み・正本反映。設計担当の更新結果レビュー待ち。恒久的な一般公開は未承認。以下の現行手順を優先し、既存環境への初期投入は繰り返さない。
+2026-12-17 20:00 JST、[ひだより](https://hidayori-demo.onrender.com/) をポートフォリオ用に正式公開した。ユーザー最終受入7/7、公開直前5/5、公開直後8/8合格。アプリは `a16f44e6f693068025e4985619d92bad7c62d946` のまま、追加改修・再デプロイなし。公開時はLive、Maintenance Mode：Disabled、Auto-Deploy：Off。
+
+同日20:25:06 JST、[ポートフォリオTOP](https://yuki-umezane-works.onrender.com/) と[作品紹介](https://yuki-umezane-works.onrender.com/works/hidayori/index.html) に反映（`a7cff20a30439e0e99360e0edea947f14d422690`）。デモ導線4か所を含む技術検証22/22、ユーザー最終受入6/6合格。操作紹介動画は「公開準備中」。
+
+公開前のDEC-239検証終了時はMaintenance Mode：Enabled。恒久公開はDEC-240で承認した。yuki-umezane-works のみ手動デプロイで掲載。既存環境への初期投入は繰り返さない。
+
+公開優先ロードマップのSTEP 1〜7は実施完了。STEP 6・STEP 7の正式終了は、本更新の設計レビュー、ChatGPT情報源同期、GitHubへのコミット・Push完了後とする。DEC-239の安全条件と残存リスク5件、通常版の保留課題、実運用向けの残工程と完成条件を維持する。Project A全体の完成・実運用承認は含まない。
 
 ## 現行のB-2構成と運用
 
 | 対象 | 確定構成 | 月額基本料金 |
 |---|---|---|
-| Render | Singapore、Starter 1台、hidayori-demo、Docker、Auto-Deploy Off、Maintenance Mode Enabled | 7ドル |
+| Render | Singapore、Starter 1台、hidayori-demo、Docker、Auto-Deploy Off、Maintenance Mode Disabled | 7ドル |
 | Aiven | DigitalOcean Singapore、Developer-1、portfolio-demos / hidayori-demo-pg、PostgreSQL 18.7 | 5ドル |
 | 写真専用永続ディスク | 1GB、`/var/data/hidayori` | 0.25ドル |
 | 合計 | 承認時の月額基本料金 | 12.25ドル |
 
-公開予定URLは https://hidayori-demo.onrender.com/ 。検証時のブランチは `redesign-202610`、稼働コミットは `a16f44e6f693068025e4985619d92bad7c62d946`。通常のDockerfile Pathは `05_app/backend/core/public_demo/Dockerfile`、ビルドコンテキストは `05_app/backend`。起動コマンドの上書き・Pre-Deploy Commandなし。
+公開URLは https://hidayori-demo.onrender.com/ 。検証時のブランチは `redesign-202610`、稼働コミットは `a16f44e6f693068025e4985619d92bad7c62d946`。通常のDockerfile Pathは `05_app/backend/core/public_demo/Dockerfile`、ビルドコンテキストは `05_app/backend`。起動コマンドの上書き・Pre-Deploy Commandなし。
 
 1. **復元・権限**　下記「固定版からの一回限りの移行」の手順を使用。空の専用DB `hidayori_r1` に非特権ロールで復元し、全36モデル、外部キー・インデックスを照合した。閲覧ロール `hd_reader` は読取り専用。書込み・権限昇格を拒否。SEC-04合格。SEC-02は `74.220.52.0/24` と `74.220.60.0/24` のみ許可。全IP許可なし、復元用PCの一時許可は削除済み。
 2. **秘密情報・通信**　接続先は HD_HOST、HD_PG_HOST、HD_PG_PORT で指定。CA・閲覧パスワード・署名鍵は別々のSecret Files（ca.pem、reader、django）で管理し、実値は記録しない。管理・復元資格をアプリに渡さない。DBはCA付きTLS verify-full。外部HTTPSを強制し、正式Host、署名付きセッション、Secure・SameSite Strict、セッションのHttpOnly、CSRF、4役割と利用者別の閲覧制限を維持する。
@@ -58,7 +64,7 @@ SEC-01は承認済み代替検証で合格。DEC-238のローカル監視、ク�
 
 証跡はGit管理外の `C:\Project A Data\public-demo\r1\photos-r1` に保管。固定版は `snapshot-photos/` の SHA256SUMS・run.json、ブラウザー記録は `evidence/` の B5-preflight-1797497865543.json、B5-live-1797499525643.json、B5-empty-1797499555789.json。Web Shell実測と判定はDEC-239に基づく上記記録を参照。
 
-**公開・再公開**　異常時は下記「異常時の停止・切戻し」を適用する。閉鎖中も内部接続を管理者に限定し、Maintenance Modeだけで送信停止と判断しない。復旧後は設定・権限・固定版一致を再確認し、設計レビューとユーザーの明示承認後に限り解除する。B5の承認は終了済みの一時公開に限る。
+**公開・再公開**　異常時はMaintenance Modeを有効化する。情報漏えい・不正送信・侵入の疑いがあれば直ちにSuspendし、原因確認と安全性の再検証を行う。下記「異常時の停止・切戻し」を適用する。閉鎖中も内部接続を管理者に限定し、Maintenance Modeだけで送信停止と判断しない。復旧後は設定・権限・固定版一致を再確認し、設計レビューとユーザーの明示承認後に限り解除する。B5の承認は終了済みの一時公開に限る。
 
 ## 初回構築時の計画（2026-12-16、履歴）
 

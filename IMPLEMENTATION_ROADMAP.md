@@ -1,17 +1,21 @@
 # Project A｜実装完了までの基準計画（正式採用）
 
-## 2026-12-17｜公開優先ルート（DEC-239）
+## 2026-12-17｜公開優先ルート（DEC-240）
+
+2026-12-17 20:00 JST、[ひだより](https://hidayori-demo.onrender.com/) をポートフォリオ用に正式公開した。ユーザー最終受入7/7、公開直前5/5、公開直後8/8合格。アプリは `a16f44e6f693068025e4985619d92bad7c62d946` のまま、追加改修・再デプロイなし。公開時はLive、Maintenance Mode：Disabled、Auto-Deploy：Off。
+
+同日20:25:06 JST、[ポートフォリオTOP](https://yuki-umezane-works.onrender.com/) と[作品紹介](https://yuki-umezane-works.onrender.com/works/hidayori/index.html) に反映（`a7cff20a30439e0e99360e0edea947f14d422690`）。デモ導線4か所を含む技術検証22/22、ユーザー最終受入6/6合格。操作紹介動画は「公開準備中」。
 
 | 工程 | 到達状況 |
 |---|---|
 | STEP 1〜5 | 完了 |
 | STEP 6-1〜6-4 | 完了。クラウド構築、DB復元、写真初期配置、通常コンテナ復帰を確認 |
 | STEP 6-5 B1〜B5 | 完了。SEC-01〜04を承認済み条件で合格と判定。B5は12/12項目合格、一時公開終了 |
-| STEP 6-5 B6 | B6-01〜06承認済み。正本更新実施。設計担当の更新結果レビュー後にSTEP 6-5を正式終了 |
-| STEP 6-6 | ユーザー最終レビュー・公開承認待ち。恒久公開は未承認 |
-| STEP 7 | ポートフォリオ掲載待ち |
+| STEP 6-5 B6 | 正本更新・設計レビュー・Git反映を終え正式完了 |
+| STEP 6-6 | 受入・恒久公開・公開直後確認を完了。STEP 6完了 |
+| STEP 7 | 掲載・設計レビュー・ユーザー受入完了 |
 
-Maintenance ModeはEnabled、Auto-DeployはOffを維持する。[検証範囲と残存リスク](05_app/backend/core/public_demo/DEPLOY.md)を最終レビューに引き継ぐ。通常版の残課題、保留事項、第30作業単位およびProject A全体の完成条件は維持する。以下は各日付時点の記録。
+公開優先ロードマップのSTEP 1〜7は実施完了。STEP 6・STEP 7の正式終了は、本更新の設計レビュー、ChatGPT情報源同期、GitHubへのコミット・Push完了後とする。DEC-239の安全条件と残存リスク5件、通常版の保留課題、実運用向けの残工程と完成条件を維持する。Project A全体の完成・実運用承認は含まない。 第30作業単位の完了条件も維持する。[検証範囲と残存リスク](05_app/backend/core/public_demo/DEPLOY.md)。以下は各日付時点の記録。
 
 ## 2026-12-16｜STEP 6-3A 設計レビュー待ち（DEC-238）
 
